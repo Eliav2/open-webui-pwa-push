@@ -2253,7 +2253,7 @@ def test_a_chat_opened_before_shows_at_once_and_the_fresh_copy_replaces_it(owui,
 
 
 SWITCHES = 6   # A to B and back, this many times, each click as the last one's chat starts to load
-SWITCH_SETTLE_MS = 4000   # the network's copy is local here: a pill that lasts this long is stuck (the hard stop is 8 s)
+SWITCH_SETTLE_MS = 12000   # Open WebUI may never read the network copy: the page ends the mark at its 8 s hard stop (and loads that copy)
 
 
 @needs_chats
