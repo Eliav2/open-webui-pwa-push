@@ -2277,7 +2277,7 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
     sidebar_link(page, a)
     go = "(c) => document.querySelector(`a[href=\"/c/${c}\"]`).click()"
     # A slow network, as on a phone: the switches cut reads that are still waiting, and the network answers
-    # only after the last one.
+    # only after the last one (the gate stays routed to the end: the worker's own reads go through it too).
     loads, stop_loads = page_loads(page)
     gate, undo = slow_network(ctx, token, a)
     try:
@@ -2286,9 +2286,6 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
             page.evaluate(go, a)
         page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=a, timeout=WAIT_MS)
         gate.set()
-    finally:
-        undo()
-    try:
         try:
             page.locator(UPDATING_PILL).wait_for(state="detached", timeout=SWITCH_SETTLE_MS)
             page.locator("#chat-input").wait_for(timeout=WAIT_MS)   # the load the hard stop made, drawn
@@ -2300,6 +2297,7 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
                   "| kept state:", page.evaluate("() => JSON.stringify(window.ocPushKept)"))
             raise
     finally:
+        undo()
         stop_loads()
         ctx.close()
 
