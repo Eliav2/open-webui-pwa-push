@@ -2278,6 +2278,7 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
     go = "(c) => document.querySelector(`a[href=\"/c/${c}\"]`).click()"
     # A slow network, as on a phone: the switches cut reads that are still waiting, and the network answers
     # only after the last one.
+    loads, stop_loads = page_loads(page)
     gate, undo = slow_network(ctx, token, a)
     try:
         for _ in range(SWITCHES):
@@ -2293,9 +2294,12 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
             page.locator("#chat-input").wait_for(timeout=WAIT_MS)   # the load the hard stop made, drawn
             page.wait_for_function("() => !document.getElementById('chat-input')?.closest('form')?.inert", timeout=SWITCH_SETTLE_MS)
         except Exception:
-            print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(), "| path:", page.evaluate("() => location.pathname"))
+            print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(), "| path:", page.evaluate("() => location.pathname"),
+                  "| loads since the switches:", loads,
+                  "| fresh marker:", page.evaluate("() => sessionStorage.getItem('ocReloadedForFreshChat')"))
             raise
     finally:
+        stop_loads()
         ctx.close()
 
 
