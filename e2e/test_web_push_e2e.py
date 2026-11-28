@@ -2257,13 +2257,14 @@ SWITCH_SETTLE_MS = 12000   # Open WebUI may never read the network copy: the pag
 
 
 @needs_chats
-def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(owui, browser):
+def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(owui, pw):
     """ELI-561 (Open WebUI 0.13.5): A to B to A a few times, quickly. Each open is answered from the kept copy and
     marks the chat updating until Open WebUI reads the network's copy; a read cut by the next switch never gets
     its body read, and the chat the user ends on stayed on "Updating…" with the box locked for good."""
-    ctx, page = browser
     token = owui
-    page.bring_to_front()
+    ctx = chrome(pw)
+    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
     a, a_msg = new_chat(token, "stub", "Chat Switch A")
     b, b_msg = new_chat(token, "stub", "Chat Switch B")
     for chat, msg in ((a, a_msg), (b, b_msg)):
@@ -2287,11 +2288,15 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
     finally:
         undo()
     try:
-        page.locator(UPDATING_PILL).wait_for(state="detached", timeout=SWITCH_SETTLE_MS)
-        page.wait_for_function("() => !document.getElementById('chat-input')?.closest('form')?.inert", timeout=SWITCH_SETTLE_MS)
-    except Exception:
-        print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(), "| path:", page.evaluate("() => location.pathname"))
-        raise
+        try:
+            page.locator(UPDATING_PILL).wait_for(state="detached", timeout=SWITCH_SETTLE_MS)
+            page.locator("#chat-input").wait_for(timeout=WAIT_MS)   # the load the hard stop made, drawn
+            page.wait_for_function("() => !document.getElementById('chat-input')?.closest('form')?.inert", timeout=SWITCH_SETTLE_MS)
+        except Exception:
+            print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(), "| path:", page.evaluate("() => location.pathname"))
+            raise
+    finally:
+        ctx.close()
 
 
 @needs_chats
