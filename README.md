@@ -253,7 +253,7 @@ With `OFFLINE` on, the message box stays open with no network. A message you sen
 
 ### Instant chat open
 
-With `CHAT_CACHE` on (it needs `OFFLINE` on), a chat you opened before on that device opens from the copy kept of it, at once: Open WebUI otherwise downloads the whole chat on every open and shows none of it before the last byte. The network's copy is fetched behind it and replaces it by itself when it arrives (Open WebUI reads the chat again once it has joined the chat's live updates). Until then a pill says "Updating…" and the message box is locked: a message sent on an old copy could branch off an old point of the chat.
+With `CHAT_CACHE` on (it needs `OFFLINE` on), a chat you opened before on that device opens from the copy kept of it, at once: Open WebUI otherwise downloads the whole chat on every open and shows none of it before the last byte. The network's copy is fetched behind it and replaces it by itself when it arrives (Open WebUI reads the chat again once it has joined the chat's live updates). Until then a pill says "Updating…" and the message box is locked: a message sent on an old copy could branch off an old point of the chat. The pill also ends by itself: when you leave the chat, and 8 s after the kept copy was shown if Open WebUI never read the network's copy (Open WebUI 0.13.5 can skip that read after a quick switch between two chats). The page then loads the chat once, from the network. A read still on its way, on a slow network, is waited for.
 
 <p align="center"><img src="./docs/img/updating.png" alt="A chat opened from the kept copy on a slow network: an Updating… pill, the message box greyed out" width="220"></p>
 
