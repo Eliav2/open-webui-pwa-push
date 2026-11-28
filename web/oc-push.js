@@ -234,6 +234,9 @@
     clearTimeout(keptStops.get(id));
     keptStops.delete(id);
   }
+  Object.defineProperty(window, "ocPushKept", {   // for tests and tools, like ocPushState
+    get: () => ({ kept: [...keptChats], reading: Object.fromEntries(reading), stops: [...keptStops.keys()], refreshed: [...refreshedKept] }),
+  });
   function keptStop(id) {
     keptStops.delete(id);
     if (!keptChats.has(id)) return;

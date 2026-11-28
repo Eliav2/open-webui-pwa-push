@@ -2296,7 +2296,8 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
         except Exception:
             print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(), "| path:", page.evaluate("() => location.pathname"),
                   "| loads since the switches:", loads,
-                  "| fresh marker:", page.evaluate("() => sessionStorage.getItem('ocReloadedForFreshChat')"))
+                  "| fresh marker:", page.evaluate("() => sessionStorage.getItem('ocReloadedForFreshChat')"),
+                  "| kept state:", page.evaluate("() => JSON.stringify(window.ocPushKept)"))
             raise
     finally:
         stop_loads()
