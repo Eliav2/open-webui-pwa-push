@@ -217,6 +217,33 @@
   let notSaved = "";   // the chat whose read was just answered so, its "not found" not yet seen
   let parked = "";
   const keptChats = new Set();   // chats whose kept copy Open WebUI has, not yet the network's
+  // The mark ends when Open WebUI reads the network's copy. Open WebUI 0.13.5 does not always ask again (a fast
+  // switch between two chats cuts its refresh), which left the chat "Updating…" with the box locked for good
+  // (ELI-561). So it also ends on leaving the chat, and at this hard stop: the network's copy is then loaded
+  // by a reload, once, unless a read of the chat is still on its way (a slow network is waited for).
+  const KEPT_STOP_MS = 8000;
+  const keptStops = new Map();   // chat -> the timer of its hard stop
+  function keptMark(id) {
+    keptChats.add(id);
+    clearTimeout(keptStops.get(id));
+    keptStops.set(id, setTimeout(() => keptStop(id), KEPT_STOP_MS));
+  }
+  function keptClear(id) {
+    keptChats.delete(id);
+    refreshedKept.delete(id);
+    clearTimeout(keptStops.get(id));
+    keptStops.delete(id);
+  }
+  function keptStop(id) {
+    keptStops.delete(id);
+    if (!keptChats.has(id)) return;
+    if (reading.get(id) > 0) return keptMark(id);   // a read is on its way: its body ends the mark
+    keptClear(id);
+    readOnly();
+    if (id !== chatIdNow() || !navigator.onLine) return;
+    try { sessionStorage.setItem(FRESH_RELOAD, id); } catch (_) { return; }
+    location.reload();   // that load's first read is not an open: the worker answers it with the network's copy
+  }
   const updating = () => keptChats.has(chatIdNow());
   // Open WebUI draws a new message box on each chat, and its first render can
   // replace what is in the page: both again while locked.
@@ -285,7 +312,9 @@
   // A change of route within the same chat (a query changed) is no new open.
   function wentTo() {
     if (chatIdNow() === onChat) return;
+    keptClear(onChat);   // the chat left shows nothing now: its mark must not wait for a read that is not coming
     onChat = opening = chatIdNow();
+    readOnly();
   }
   const pageFetch = window.fetch;
   window.fetch = function (input, init) {
@@ -306,14 +335,14 @@
     return pageFetch.call(this, input, init).finally(done).then((res) => {
       if (res.headers.has(NOT_SAVED_HEADER) && id === chatIdNow() && !navigator.onLine) notSaved = id;
       if (res.headers.has(KEPT_HEADER)) {
-        keptChats.add(id);
+        keptMark(id);
         if (!open) refreshedKept.add(id);
         readOnly();
       } else if (keptChats.has(id)) {
         refreshedKept.delete(id);
         const body = res.json;
         res.json = function () {
-          return body.call(this).finally(() => { keptChats.delete(id); readOnly(); });
+          return body.call(this).finally(() => { keptClear(id); readOnly(); });
         };
       }
       return res;

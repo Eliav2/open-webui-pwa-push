@@ -2275,10 +2275,17 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
     sidebar_link(page, b)
     sidebar_link(page, a)
     go = "(c) => document.querySelector(`a[href=\"/c/${c}\"]`).click()"
-    for _ in range(SWITCHES):
-        page.evaluate(go, b)
-        page.evaluate(go, a)
-    page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=a, timeout=WAIT_MS)
+    # A slow network, as on a phone: the switches cut reads that are still waiting, and the network answers
+    # only after the last one.
+    gate, undo = slow_network(ctx, token, a)
+    try:
+        for _ in range(SWITCHES):
+            page.evaluate(go, b)
+            page.evaluate(go, a)
+        page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=a, timeout=WAIT_MS)
+        gate.set()
+    finally:
+        undo()
     try:
         page.locator(UPDATING_PILL).wait_for(state="detached", timeout=SWITCH_SETTLE_MS)
         page.wait_for_function("() => !document.getElementById('chat-input')?.closest('form')?.inert", timeout=SWITCH_SETTLE_MS)
