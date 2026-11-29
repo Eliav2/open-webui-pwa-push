@@ -634,7 +634,8 @@
   // #chat-context-menu-button, so the bell anchors on the structure (ELI-571): the selected chat tab's chip, its one menu trigger
   // (button[aria-haspopup], whatever its translated label), and the chat of the tab, read from the view its tab controls
   // (the URL's chat is not it). Found in a real Chrome, 0.13.5; the e2e holds the contract.
-  const EMBEDDED_TAB = '.panel-tab[data-panel-tab^="chat:"]';
+  const EMBEDDED_TAB = '[data-panel-tab^="chat:"]';   // by the chip's attribute, not its classes (styling may change)
+  const SELECTED_EMBEDDED_TAB = EMBEDDED_TAB + ' [role="tab"][aria-selected="true"]';
   function embeddedSpot() {
     for (const chip of document.querySelectorAll(EMBEDDED_TAB)) {
       const tab = chip.querySelector('[role="tab"][aria-selected="true"]');
@@ -655,6 +656,9 @@
     if (tab) return { box: tab, before: [...tab.children].find((c) => c.contains(menuButton)), menuButton };
     const embedded = embeddedSpot();
     if (embedded) return embedded;
+    // In an embedded chat tab the URL's chat is not necessarily the tab's: with the chip's structure not found, no bell is better
+    // than the bell of the wrong chat.
+    if (document.querySelector(SELECTED_EMBEDDED_TAB)) return null;
     const header = document.querySelector("nav div.flex-none.items-center.self-center");
     return shown(header) ? { box: header, before: null, menuButton: null } : null;
   }

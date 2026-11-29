@@ -2396,6 +2396,7 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
     finally:
         stop_loads()
 
+
 def folder_with_tabs(token, titles, active=0):
     """A folder holding long-ish chats, opened as the folder's chat tabs (a desktop's tabs view); returns (folder, [chat ids]).
     The chat's own view state is the folder's: Open WebUI 0.13.5 opens a chat in a folder as one of its tabs."""
@@ -2442,6 +2443,11 @@ def test_the_bell_is_in_a_folders_chat_tab_for_that_tabs_chat(owui, pw):
         page.locator('[role=tab][title="Bell Tab B"]').click()
         page.wait_for_function(f"() => document.getElementById('oc-push-bell')?.dataset.chat === {json.dumps(b)}", timeout=WAIT_MS)
         assert page.locator("#oc-push-bell").get_attribute("title") == "Notifications on"
+        # The chip's structure not found (its menu trigger gone): no bell, never the URL's chat's in a tab.
+        page.locator('[role=tab][title="Bell Tab B"]').click()
+        page.wait_for_function(f"() => document.getElementById('oc-push-bell')?.dataset.chat === {json.dumps(b)}", timeout=WAIT_MS)
+        page.evaluate("() => document.querySelectorAll('[data-panel-tab^=\"chat:\"] button[aria-haspopup]').forEach((x) => x.removeAttribute('aria-haspopup'))")
+        page.wait_for_function("() => !document.getElementById('oc-push-bell')", timeout=WAIT_MS)
         # The folder's own tab is no chat: no bell there.
         page.locator('[role=tab][id="chat-panel-main-chat"]').click()
         page.wait_for_function("() => !document.getElementById('oc-push-bell')", timeout=WAIT_MS)
