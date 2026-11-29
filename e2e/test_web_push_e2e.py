@@ -2395,6 +2395,58 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
         assert len(loads) - n0 == 2 and not any(settled_after), f"marked again after its reload: {seen}"
     finally:
         stop_loads()
+
+def folder_with_tabs(token, titles, active=0):
+    """A folder holding long-ish chats, opened as the folder's chat tabs (a desktop's tabs view); returns (folder, [chat ids]).
+    The chat's own view state is the folder's: Open WebUI 0.13.5 opens a chat in a folder as one of its tabs."""
+    fid = api("/api/v1/folders/", {"name": "Folder " + uuid.uuid4().hex[:6]}, token)["id"]
+    chats = [new_chat(token, "stub", title)[0] for title in titles]
+    for c in chats:
+        api(f"/api/v1/chats/{c}/folder", {"folder_id": fid}, token)
+    tabs = [{"id": "main-chat", "kind": "chat", "label": "Folder"}] + [
+        {"id": "chat:" + str(uuid.uuid4()), "kind": "chat", "label": t, "href": f"/c/{c}", "chatId": c} for t, c in zip(titles, chats)]
+    api(f"/api/v1/folders/{fid}/view", {"revision": 0, "state": {"schemaVersion": 1, "selectedMachineId": None, "panels": {
+        "tabs": tabs, "activeId": tabs[1 + active]["id"], "history": ["main-chat"],
+        "groups": [{"id": "default", "tabIds": [x["id"] for x in tabs], "activeId": tabs[1 + active]["id"]}],
+        "activeGroupId": "default", "layout": {"type": "group", "groupId": "default"}}}}, token)
+    return fid, chats
+
+
+def test_the_bell_is_in_a_folders_chat_tab_for_that_tabs_chat(owui, pw):
+    """ELI-571 (Open WebUI 0.13.5, desktop): an embedded chat (a chat tab of a folder) draws its menu button without
+    #chat-context-menu-button, the bell's old anchor, so Eliav's folder view had no bell. It anchors on the tab chip's structure now,
+    and is for the chat of the tab on screen (the URL's chat is not it)."""
+    token = owui
+    fid, (a, b) = folder_with_tabs(token, ["Bell Tab A", "Bell Tab B"])
+    ctx = pw.chromium.launch_persistent_context(
+        tempfile.mkdtemp(prefix="webpush-e2e-"), executable_path=CHROME, headless=False, args=["--no-sandbox"],
+        viewport={"width": 1440, "height": 900},
+        ignore_default_args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
+    ctx.set_default_navigation_timeout(WAIT_MS)
+    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    ctx.grant_permissions(["notifications"], origin=BASE)
+    ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    try:
+        page.goto(f"{BASE}/c/{a}")
+        assert ready(page) in ("kept", "saved")
+        bell = page.locator("#oc-push-bell")
+        bell.wait_for(timeout=WAIT_MS)
+        assert bell.get_attribute("data-chat") == a, "the bell is for the chat of the tab on screen"
+        assert bell.evaluate("(b) => !!b.closest('.panel-tab[data-panel-tab^=\"chat:\"]')"), "in the tab's chip"
+        bell.click()
+        page.get_by_role("menuitem", name="Mute always").click()
+        page.wait_for_function("() => document.getElementById('oc-push-bell')?.title === 'Muted'", timeout=WAIT_MS)
+        assert json.loads(state(token)["mutes"]).get(a) == 0 and b not in json.loads(state(token)["mutes"])
+        # Another tab: the bell follows it, and shows that chat's own state.
+        page.locator('[role=tab][title="Bell Tab B"]').click()
+        page.wait_for_function(f"() => document.getElementById('oc-push-bell')?.dataset.chat === {json.dumps(b)}", timeout=WAIT_MS)
+        assert page.locator("#oc-push-bell").get_attribute("title") == "Notifications on"
+        # The folder's own tab is no chat: no bell there.
+        page.locator('[role=tab][id="chat-panel-main-chat"]').click()
+        page.wait_for_function("() => !document.getElementById('oc-push-bell')", timeout=WAIT_MS)
+    finally:
+        put_state(token, {"mutes": "{}"})
         ctx.close()
 
 
