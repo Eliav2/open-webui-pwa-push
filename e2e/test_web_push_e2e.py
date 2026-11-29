@@ -2187,13 +2187,22 @@ def slow_network(ctx, token, chat_id):
 
 
 def warm_kept(page, chat):
-    """warm(), and the tools list kept too: Open WebUI waits for it before it draws a chat after a
-    load, and a person who opened the chat before has it (warm() waits for the chat only).
+    """warm(), and the tools list and the machines list kept too: Open WebUI waits for them before it draws a chat after a
+    load, and a person who opened the chat before has them (warm() waits for the chat only).
     For the worker with kept chats: main's never keeps the tools list."""
     warm(page, chat)
     settled(page, """() => caches.keys().then(async (ks) => {
         for (const k of ks.filter((k) => k.startsWith('oc-api-')))
             if (await (await caches.open(k)).match(location.origin + '/api/v1/tools/?')) return true;
+        return false; })""")
+    # Open WebUI 0.13.5 awaits the user's machines before it sets the model list, and follows a chat only
+    # once the models are in (ELI-564): a person who opened the chat before has that list kept too.
+    # (An Open WebUI without that list, 0.13.2: nothing to wait for.)
+    if page.evaluate("() => fetch('/api/v1/machines/', {headers: {Authorization: 'Bearer ' + localStorage.token}}).then((r) => r.status)") == 404:
+        return
+    settled(page, """() => caches.keys().then(async (ks) => {
+        for (const k of ks.filter((k) => k.startsWith('oc-api-')))
+            if (await (await caches.open(k)).match(location.origin + '/api/v1/machines/')) return true;
         return false; })""")
 
 
