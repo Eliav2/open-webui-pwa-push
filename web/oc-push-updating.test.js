@@ -13,11 +13,11 @@ const HARD_STOP_MS = Number(process.env.OC_HARD_STOP_MS || 8000);
 const UNLOAD_GRACE_MS = 2000;   // the box opens again when a reload did not unload the page (the sandbox's never does)
 
 // `reloaded`: this page load is the reload the hard stop (or the worker's fresh copy) asked for. `search`: the URL's query.
-const NOW_MS = 1_800_000_000_000, COOLDOWN_MS = Number(process.env.OC_RELOAD_COOLDOWN_MS || 60000);
+const NOW_MS = 1_800_000_000_000;
 
 // `store`: a sessionStorage that outlives this page (the next load of the tab gets it); `clock`: {ms}, the page's Date.now().
 function page(startAt, { reloaded = false, search = "", token = "", store: kept, clock = { ms: NOW_MS } } = {}) {
-  const timers = [];
+  const timers = [], asked = [];   // asked: the headers of each fetch the page script passed on
   let now = 0;
   const pills = new Map();
   const reloads = [], store = kept || new Map();
@@ -48,7 +48,10 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     localStorage: { getItem: (k) => (k === "token" && token ? token : null), setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
     history, location, MutationObserver: class { observe() {} disconnect() {} }, WebSocket: class {},
-    fetch: async () => sandbox.__answer ?? new Response("{}"),
+    fetch: async (_input, init) => { asked.push(init?.headers instanceof Headers ? init.headers : new Headers(init?.headers)); 
+      // "auto": the worker's rule: the kept copy for an open read (x-oc-open), the network's for any other.
+      if (sandbox.__auto) return new Response("{}", { status: 200, headers: asked.at(-1).has("x-oc-open") ? { "x-oc-kept": "1" } : {} });
+      return sandbox.__answer ?? new Response("{}"); },
     addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
     setTimeout: (f, ms) => { const t = { f, at: now + (ms || 0) }; timers.push(t); return t; },
     clearTimeout: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
@@ -62,6 +65,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     sandbox, pills, reloads, settle, store,
     // Open WebUI reads the chat: the worker answers `from` ("kept" with the marker, else the network's).
     async read(id, from) {
+      sandbox.__auto = from === "auto";
       sandbox.__answer = from === "kept"
         ? new Response("{}", { status: 200, headers: { "x-oc-kept": "1" } }) : new Response("{}", { status: 200 });
       return sandbox.fetch("https://chat.example/api/v1/chats/" + id);
@@ -83,6 +87,8 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
       return { read, release: () => release() };
     },
     go(id) { history.pushState(null, "", "/c/" + id); for (const fn of listeners.popstate || []) fn({}); },
+    goPath(path) { history.pushState(null, "", path); for (const fn of listeners.popstate || []) fn({}); },
+    asked,
     advance(ms) {
       now += ms;
       for (const t of timers.filter((x) => x.at <= now).sort((a, b) => a.at - b.at)) { timers.splice(timers.indexOf(t), 1); t.f(); }
@@ -248,60 +254,48 @@ test("a reply waiting from a notification goes along with the hard stop's reload
   assert.deepEqual(p.reloads, ["replace /c/" + A + "?oc-reply=unsent"]);
 });
 
-// ELI-570 (Eliav, desktop, a folder's tabs view): the page reloaded about every 9 s, the hard stop's 8 s and a load. The once-per-open
-// guard (reloadedFor) is in the page, so a page load that goes to another chat and back (a tabbed view does) is a new open to it.
-// STOPGAP: a reload into a chat's fresh copy is refused when the tab already made one for that chat in the last minute, kept in
-// sessionStorage across loads. Not the root fix (ELI-570).
-test("STOPGAP: a loop of page loads, each going to another chat and back, reloads at most once a minute per chat", async () => {
+// ELI-570, the root fix (Open WebUI 0.13.5, a folder's tabs view): on every load the app goes to another page and back to the chat
+// (the URL is "/" for a moment, then /c/<id> again). That is not the user opening the chat again: this page was reloaded into its
+// fresh copy already, and an open read answered from the kept copy again made the mark, the 8 s stop and the next reload, forever.
+// Only a different chat clears the once-per-open guard.
+test("ROOT: the app going to another page and back to the chat this page was reloaded into is not a new open: no open read", async () => {
+  const p = page(A, { reloaded: true });
+  p.goPath("/");
+  p.go(A);
+  await p.read(A, "network");
+  assert.equal(p.asked.at(-1).has("x-oc-open"), false, "an open read would be answered from the kept copy again");
+});
+
+test("ROOT: that bounce, and the read still answered from the kept copy (server down): the hard stop ends the mark and does not reload", async () => {
+  const clock = { ms: NOW_MS };
+  const p = page(A, { reloaded: true, clock });
+  p.goPath("/");
+  p.go(A);
+  await p.read(A, "kept");
+  p.advance(HARD_STOP_MS);
+  p.advance(UNLOAD_GRACE_MS);
+  assert.deepEqual(p.reloads, []);
+  assert.equal(p.updating(), false);
+});
+
+test("ROOT: a loop of loads, each bouncing through another page, reloads once", async () => {
   const store = new Map(), clock = { ms: NOW_MS }, reloads = [];
   for (let load = 0; load < 5; load++) {
-    const p = page(A, { store, clock });
-    await p.read(A, "kept");
-    p.go(B);
-    p.go(A);                       // the tabbed view's bounce: a new open of A, so reloadedFor is forgotten
-    await p.read(A, "kept");
+    const p = page(A, { store, clock, reloaded: load > 0 && reloads.length > 0 });
+    p.goPath("/");
+    p.go(A);
+    await p.read(A, "auto");   // what the worker answers: the kept copy for an open read, the network's otherwise
     p.advance(HARD_STOP_MS);
     p.advance(UNLOAD_GRACE_MS);
     reloads.push(...p.reloads);
-    clock.ms += HARD_STOP_MS + 1200;   // the next load, 9.2 s later
   }
-  assert.equal(reloads.length, 1, "one reload in 46 s, not one per load: " + JSON.stringify(reloads));
+  assert.equal(reloads.length, 1, JSON.stringify(reloads));
 });
 
-test("STOPGAP: after the minute the chat may be reloaded into again", async () => {
-  const store = new Map(), clock = { ms: NOW_MS };
-  const first = page(A, { store, clock });
-  await first.read(A, "kept");
-  first.advance(HARD_STOP_MS);
-  assert.equal(first.reloads.length, 1);
-  clock.ms += COOLDOWN_MS + 1;
-  store.delete("ocReloadedForFreshChat");   // consumed by the load it was for; the tab then opened the chat again
-  const later = page(A, { store, clock });
-  await later.read(A, "kept");
-  later.advance(HARD_STOP_MS);
-  assert.equal(later.reloads.length, 1);
-});
-
-test("STOPGAP: a reload refused still ends the mark and opens the box", async () => {
-  const store = new Map(), clock = { ms: NOW_MS };
-  const first = page(A, { store, clock });
-  await first.read(A, "kept");
-  first.advance(HARD_STOP_MS);
-  store.delete("ocReloadedForFreshChat");
-  const again = page(A, { store, clock });
-  await again.read(A, "kept");
-  again.advance(HARD_STOP_MS);
-  assert.deepEqual(again.reloads, []);
-  assert.equal(again.updating(), false, "the box is not left locked");
-});
-
-test("STOPGAP: another chat's reload is not held back by this chat's", async () => {
-  const store = new Map(), clock = { ms: NOW_MS };
-  const a = page(A, { store, clock });
-  await a.read(A, "kept");
-  a.advance(HARD_STOP_MS);
-  const b = page(B, { store, clock });
-  await b.read(B, "kept");
-  b.advance(HARD_STOP_MS);
-  assert.equal(b.reloads.length, 1);
+test("ROOT: going to a different chat is a real navigation: coming back to this one is a new open", async () => {
+  const p = page(A, { reloaded: true });
+  p.go(B);
+  p.go(A);
+  await p.read(A, "kept");
+  assert.equal(p.asked.at(-1).get("x-oc-open"), "1");
 });

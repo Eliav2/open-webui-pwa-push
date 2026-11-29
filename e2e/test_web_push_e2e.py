@@ -2261,6 +2261,8 @@ def test_a_chat_opened_before_shows_at_once_and_the_fresh_copy_replaces_it(owui,
         ctx.close()
 
 
+LOOP_WATCH_S = 30   # long enough for three of the loop's reloads (about 9 s each)
+SETTLE_S = 3   # seconds after the reload for its page to be drawn
 SWITCHES = 6   # A to B and back, this many times, each click as the last one's chat starts to load
 LOAD_COUNT_SETTLE_MS = 9000   # longer than one more hard stop (8 s)
 SWITCH_SETTLE_MS = 12000   # Open WebUI may never read the network copy: the page ends the mark at its 8 s hard stop (and loads that copy)
@@ -2310,6 +2312,88 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
             raise
     finally:
         undo()
+        stop_loads()
+        ctx.close()
+
+
+FOLDER_PAD = "lorem ipsum dolor sit amet " * 4000   # about 100 KB a message
+
+
+def long_chat(token, title, messages=12):
+    """A saved chat of about 1.2 MB: a long one, as the chat that looped for Eliav."""
+    chat, a = new_chat(token, "stub", title)
+    hist = api(f"/api/v1/chats/{chat}", token=token)["chat"]["history"]
+    last = a
+    for i in range(messages):
+        u, m = str(uuid.uuid4()), str(uuid.uuid4())
+        hist["messages"][last]["childrenIds"] = [u]
+        hist["messages"][u] = {"id": u, "role": "user", "content": f"q{i} " + FOLDER_PAD, "parentId": last, "childrenIds": [m]}
+        hist["messages"][m] = {"id": m, "role": "assistant", "content": f"a{i} " + FOLDER_PAD, "parentId": u, "childrenIds": [], "model": "stub", "done": True}
+        last = m
+    hist["currentId"] = last
+    api(f"/api/v1/chats/{chat}", {"chat": {"history": hist, "messages": list(hist["messages"].values())}}, token)
+    return chat
+
+
+@needs_chats
+def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_loop(owui, pw):
+    """ELI-570 (Open WebUI 0.13.5, desktop): a chat in a folder opens as a tab of the folder, and on every load the app goes to
+    another page and back to the chat (the URL is "/" for a moment). The page script took that for a new open of the chat, so the
+    first read after its own reload was answered from the kept copy again, "Updating…" came back, and the 8 s stop reloaded again,
+    about every 9 s for good. Once: the one reload for the fresh copy; afterwards no mark, no more loads."""
+    token = owui
+    fid = api("/api/v1/folders/", {"name": "Folder " + uuid.uuid4().hex[:6]}, token)["id"]
+    a, b = long_chat(token, "Chat Tab A"), long_chat(token, "Chat Tab B")
+    for c in (a, b):
+        api(f"/api/v1/chats/{c}/folder", {"folder_id": fid}, token)
+    tabs = [{"id": "main-chat", "kind": "chat", "label": "Folder"},
+            {"id": "chat:" + str(uuid.uuid4()), "kind": "chat", "label": "A", "href": f"/c/{a}", "chatId": a},
+            {"id": "chat:" + str(uuid.uuid4()), "kind": "chat", "label": "B", "href": f"/c/{b}", "chatId": b}]
+    api(f"/api/v1/folders/{fid}/view", {"revision": 0, "state": {"schemaVersion": 1, "selectedMachineId": None, "panels": {
+        "tabs": tabs, "activeId": tabs[1]["id"], "history": ["main-chat", tabs[2]["id"]],
+        "groups": [{"id": "default", "tabIds": [x["id"] for x in tabs], "activeId": tabs[1]["id"]}],
+        "activeGroupId": "default", "layout": {"type": "group", "groupId": "default"}}}}, token)
+    ctx = pw.chromium.launch_persistent_context(
+        tempfile.mkdtemp(prefix="webpush-e2e-"), executable_path=CHROME, headless=False, args=["--no-sandbox"],
+        viewport={"width": 1440, "height": 900},   # a desktop: a phone shows one chat at a time, with no tabs
+        ignore_default_args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
+    ctx.set_default_navigation_timeout(WAIT_MS)
+    ctx.add_init_script(PAGE_READS)
+    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    for page in ctx.pages:
+        trace(page)
+    ctx.on("page", trace)
+    trace_workers(ctx)
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    loads, stop_loads = page_loads(page)
+    try:
+        # The chat opened before, with its lists kept (warm() waits for the main message box, which this view hides).
+        page.goto(f"{BASE}/c/{a}")
+        controlled(page)
+        page.reload()
+        page.wait_for_function("() => [...document.querySelectorAll('[role=textbox]')].some((e) => e.checkVisibility())", timeout=WAIT_MS)
+        for path in (f"/api/v1/chats/{a}", "/api/v1/tools/?", "/api/v1/machines/"):
+            settled(page, """(p) => caches.keys().then(async (ks) => {
+                for (const k of ks.filter((k) => k.startsWith('oc-api-')))
+                    if (await (await caches.open(k)).match(location.origin + p)) return true;
+                return false; })""", path)
+        n0 = len(loads)
+        page.goto(f"{BASE}/c/{a}")
+        seen, pill_after_reload = [], []
+        for second in range(LOOP_WATCH_S):
+            page.wait_for_timeout(1000)
+            try:
+                marked = page.evaluate("() => !!document.getElementById('oc-updating')")
+            except Exception:   # a load in progress
+                continue
+            seen.append((second, len(loads) - n0, marked))
+            if len(loads) - n0 >= 2:
+                pill_after_reload.append(marked)
+        assert len(loads) - n0 <= 2, f"reload loop: {len(loads) - n0} loads in {LOOP_WATCH_S} s: {seen}"
+        # After the one reload the chat is the network's copy: never marked again (the kept copy answered again was the loop).
+        settled_after = pill_after_reload[SETTLE_S:]
+        assert len(loads) - n0 == 2 and not any(settled_after), f"marked again after its reload: {seen}"
+    finally:
         stop_loads()
         ctx.close()
 

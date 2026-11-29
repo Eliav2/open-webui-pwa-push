@@ -242,22 +242,7 @@
   });
   // The reload into a chat's network copy, for both reasons (the hard stop, the worker's CHAT_FRESH): that load's
   // first read is not an open (FRESH_RELOAD), and a reply waiting from a notification goes along (?oc-reply).
-  // STOPGAP (ELI-570, not the fix): Eliav's desktop reloaded about every 9 s on one chat in a folder's tabs view, the once-per-open
-  // guard above living in the page and a tabbed view making a new open of the chat on each load. A reload into a chat's fresh copy
-  // is refused when this tab already made one for that chat in the last RELOAD_COOLDOWN_MS (kept in sessionStorage, across loads).
-  const RELOAD_LOG = "ocFreshReloads", RELOAD_COOLDOWN_MS = 60000;
-  function reloadAllowed(id) {
-    try {
-      const log = JSON.parse(sessionStorage.getItem(RELOAD_LOG) || "{}");
-      const now = Date.now();
-      if (now - (log[id] || 0) < RELOAD_COOLDOWN_MS) return false;
-      log[id] = now;
-      sessionStorage.setItem(RELOAD_LOG, JSON.stringify(log));
-      return true;
-    } catch (_) { return false; }
-  }
   function reloadFresh(id) {
-    if (!reloadAllowed(id)) return false;
     try { sessionStorage.setItem(FRESH_RELOAD, id); } catch (_) { return false; }
     const reply = replyWaiting.get(id);
     if (reply) location.replace(location.pathname + "?" + new URLSearchParams({ [REPLY_PARAM]: reply }) + location.hash);
@@ -350,8 +335,17 @@
   function wentTo() {
     if (chatIdNow() === onChat) return;
     keptClear(onChat);   // the chat left shows nothing now: its mark must not wait for a read that is not coming
-    onChat = opening = chatIdNow();
-    reloadedFor = "";   // a new open
+    const to = chatIdNow();
+    onChat = to;
+    // Open WebUI 0.13.5 in a folder's tabs view goes to another page and back to the chat on every load (the URL is "/" for a
+    // moment, then /c/<id> again). That is not a new open of the chat this page was reloaded into (reloadedFor): its first read
+    // is not an open either, or it would be answered from the kept copy again, and the 8 s stop would reload again, forever
+    // (ELI-570). Only a different chat is a new open, and clears the guard.
+    if (to && to === reloadedFor) opening = "";
+    else {
+      opening = to;
+      if (to) reloadedFor = "";
+    }
     readOnly();
   }
   const pageFetch = window.fetch;
