@@ -2252,6 +2252,59 @@ def test_a_chat_opened_before_shows_at_once_and_the_fresh_copy_replaces_it(owui,
         ctx.close()
 
 
+SWITCHES = 6   # A to B and back, this many times, each click as the last one's chat starts to load
+LOAD_COUNT_SETTLE_MS = 9000   # longer than one more hard stop (8 s)
+SWITCH_SETTLE_MS = 12000   # Open WebUI may never read the network copy: the page ends the mark at its 8 s hard stop (and loads that copy)
+
+
+@needs_chats
+def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(owui, pw):
+    """ELI-561 (Open WebUI 0.13.5): A to B to A a few times, quickly. Each open is answered from the kept copy and
+    marks the chat updating until Open WebUI reads the network's copy; a read cut by the next switch never gets
+    its body read, and the chat the user ends on stayed on "Updating…" with the box locked for good."""
+    token = owui
+    ctx = chrome(pw)
+    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    a, a_msg = new_chat(token, "stub", "Chat Switch A")
+    b, b_msg = new_chat(token, "stub", "Chat Switch B")
+    for chat, msg in ((a, a_msg), (b, b_msg)):
+        reply(token, "stub", chat, msg)
+        wait_done(token, chat, msg)
+    warm_kept(page, a)
+    warm_kept(page, b)
+    page.goto(f"{BASE}/c/{a}")
+    sidebar_link(page, b)
+    sidebar_link(page, a)
+    go = "(c) => document.querySelector(`a[href=\"/c/${c}\"]`).click()"
+    # A slow network, as on a phone: the switches cut reads that are still waiting, and the network answers
+    # only after the last one (the gate stays routed to the end: the worker's own reads go through it too).
+    loads, stop_loads = page_loads(page)
+    gate, undo = slow_network(ctx, token, a)
+    try:
+        for _ in range(SWITCHES):
+            page.evaluate(go, b)
+            page.evaluate(go, a)
+        page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=a, timeout=WAIT_MS)
+        gate.set()
+        try:
+            page.locator(UPDATING_PILL).wait_for(state="detached", timeout=SWITCH_SETTLE_MS)
+            page.locator("#chat-input").wait_for(timeout=WAIT_MS)   # the load the hard stop made, drawn
+            page.wait_for_function("() => !document.getElementById('chat-input')?.closest('form')?.inert", timeout=SWITCH_SETTLE_MS)
+            page.wait_for_timeout(LOAD_COUNT_SETTLE_MS)   # a loop of reloads would show here
+            assert len(loads) <= 1, f"the hard stop loads the page at most once, not in a loop: {loads}"
+        except Exception:
+            print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(), "| path:", page.evaluate("() => location.pathname"),
+                  "| loads since the switches:", loads,
+                  "| fresh marker:", page.evaluate("() => sessionStorage.getItem('ocReloadedForFreshChat')"),
+                  "| kept state:", page.evaluate("() => JSON.stringify(window.ocPushKept)"))
+            raise
+    finally:
+        undo()
+        stop_loads()
+        ctx.close()
+
+
 @needs_chats
 def test_the_kept_chat_is_replaced_even_with_no_socket(owui, pw):
     """Open WebUI's socket never comes up (it refreshes a chat only when it joins the chat's

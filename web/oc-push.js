@@ -217,6 +217,49 @@
   let notSaved = "";   // the chat whose read was just answered so, its "not found" not yet seen
   let parked = "";
   const keptChats = new Set();   // chats whose kept copy Open WebUI has, not yet the network's
+  // The mark ends when Open WebUI reads the network's copy. Open WebUI 0.13.5 does not always ask again (a fast
+  // switch between two chats cuts its refresh), which left the chat "Updating…" with the box locked for good
+  // (ELI-561). So it also ends on leaving the chat, and at this hard stop: the network's copy is then loaded
+  // by a reload, once, unless a read of the chat is still on its way (a slow network is waited for).
+  const KEPT_STOP_MS = 8000;
+  const keptStops = new Map();   // chat -> the timer of its hard stop
+  function keptMark(id) {
+    keptChats.add(id);
+    clearTimeout(keptStops.get(id));
+    keptStops.set(id, setTimeout(() => keptStop(id), KEPT_STOP_MS));
+  }
+  function keptClear(id) {
+    keptChats.delete(id);
+    refreshedKept.delete(id);
+    clearTimeout(keptStops.get(id));
+    keptStops.delete(id);
+  }
+  Object.defineProperty(window, "ocPushKept", {   // for tests and tools, like ocPushState
+    get: () => ({ kept: [...keptChats], reading: Object.fromEntries(reading), stops: [...keptStops.keys()], refreshed: [...refreshedKept] }),
+  });
+  // The reload into a chat's network copy, for both reasons (the hard stop, the worker's CHAT_FRESH): that load's
+  // first read is not an open (FRESH_RELOAD), and a reply waiting from a notification goes along (?oc-reply).
+  function reloadFresh(id) {
+    try { sessionStorage.setItem(FRESH_RELOAD, id); } catch (_) { return false; }
+    const reply = replyWaiting.get(id);
+    if (reply) location.replace(location.pathname + "?" + new URLSearchParams({ [REPLY_PARAM]: reply }) + location.hash);
+    else location.reload();
+    return true;
+  }
+  const UNLOAD_GRACE_MS = 2000;   // a reload that did not unload the page: the box opens again
+  function keptStop(id) {
+    keptStops.delete(id);
+    if (!keptChats.has(id)) return;
+    if (reading.get(id) > 0) return keptMark(id);   // a read is on its way, its body included: that ends the mark
+    // Reload for the network's copy only when it can be better than this one: at most once per open of the chat
+    // (reloadedFor), and not when the read after a reload, or Open WebUI's refresh, was answered the kept copy
+    // again (refreshedKept: the network did not answer, e.g. the server is down: a reload would loop).
+    const better = id === chatIdNow() && navigator.onLine && reloadedFor !== id && !refreshedKept.has(id);
+    keptClear(id);
+    // The box stays locked until the page unloads: a reply put in it now would go with the page.
+    if (better && reloadFresh(id)) return void setTimeout(readOnly, UNLOAD_GRACE_MS);
+    readOnly();
+  }
   const updating = () => keptChats.has(chatIdNow());
   // Open WebUI draws a new message box on each chat, and its first render can
   // replace what is in the page: both again while locked.
@@ -276,16 +319,22 @@
   let opening = onChat;        // the chat the page went to, its open read not yet sent
   // Reloaded into a chat's fresh copy (below): its first read is not an open.
   const FRESH_RELOAD = "ocReloadedForFreshChat";
+  let reloadedFor = "";   // the chat this page was reloaded into for its network copy, until the page leaves it
   try {
-    if (sessionStorage.getItem(FRESH_RELOAD) === onChat) opening = "";
+    if (sessionStorage.getItem(FRESH_RELOAD) === onChat) { opening = ""; reloadedFor = onChat; }
     sessionStorage.removeItem(FRESH_RELOAD);
   } catch (_) {}
-  const reading = new Map();     // chat -> Open WebUI's reads of it on their way
+  const reading = new Map();     // chat -> Open WebUI's reads of it on their way (until their body is read)
+  const BODY_READERS = ["json", "text", "blob", "arrayBuffer"];
+  const BODY_WAIT_MS = 120000;
   const refreshedKept = new Set();   // chats whose refresh got the kept copy too (no network then)
   // A change of route within the same chat (a query changed) is no new open.
   function wentTo() {
     if (chatIdNow() === onChat) return;
+    keptClear(onChat);   // the chat left shows nothing now: its mark must not wait for a read that is not coming
     onChat = opening = chatIdNow();
+    reloadedFor = "";   // a new open
+    readOnly();
   }
   const pageFetch = window.fetch;
   window.fetch = function (input, init) {
@@ -301,23 +350,41 @@
       headers.set(OPEN_READ, "1");
       init = { ...init, headers };
     }
+    // A read is on its way until its body is read, not only its headers: a big chat's body can still be
+    // downloading when they are in, and a reload then throws that download away. It also ends when the
+    // request is aborted, when it fails, and (a body Open WebUI never reads) BODY_WAIT_MS after the headers.
     reading.set(id, (reading.get(id) || 0) + 1);
-    const done = () => reading.set(id, reading.get(id) - 1);
-    return pageFetch.call(this, input, init).finally(done).then((res) => {
+    let ended = false, cap = null;
+    const done = () => {
+      if (ended) return;
+      ended = true;
+      clearTimeout(cap);
+      reading.set(id, reading.get(id) - 1);
+    };
+    (init?.signal || req?.signal)?.addEventListener?.("abort", done, { once: true });
+    return pageFetch.call(this, input, init).then((res) => {
+      if (res.headers.has(KEPT_HEADER)) done();   // the kept copy's body is local and at once
+      else {
+        cap = setTimeout(done, BODY_WAIT_MS);
+        for (const m of BODY_READERS) {
+          const read = res[m];
+          res[m] = function () { return read.call(this).finally(done); };
+        }
+      }
       if (res.headers.has(NOT_SAVED_HEADER) && id === chatIdNow() && !navigator.onLine) notSaved = id;
       if (res.headers.has(KEPT_HEADER)) {
-        keptChats.add(id);
+        keptMark(id);
         if (!open) refreshedKept.add(id);
         readOnly();
       } else if (keptChats.has(id)) {
         refreshedKept.delete(id);
         const body = res.json;
         res.json = function () {
-          return body.call(this).finally(() => { keptChats.delete(id); readOnly(); });
+          return body.call(this).finally(() => { keptClear(id); readOnly(); });
         };
       }
       return res;
-    });
+    }, (err) => { done(); throw err; });
   };
 
   // Open WebUI's socket (socket.io, a WebSocket at /ws/socket.io): Open WebUI
@@ -348,11 +415,7 @@
     const id = (String(m.path).match(CHAT_READ) || [])[1];
     if (!id || id !== chatIdNow() || !keptChats.has(id) || reading.get(id) > 0) return;
     if (sockets > 0 && !refreshedKept.has(id)) return;   // Open WebUI's refresh comes
-    try { sessionStorage.setItem(FRESH_RELOAD, id); } catch (_) { return; }
-    // A reply from a notification waiting for this chat's box goes along (its ?oc-reply).
-    const reply = replyWaiting.get(id);
-    if (reply) location.replace(location.pathname + "?" + new URLSearchParams({ [REPLY_PARAM]: reply }) + location.hash);
-    else location.reload();
+    reloadFresh(id);
   });
 
   // --- In a chat: the mute bell, and a reply that came back from a notification.
