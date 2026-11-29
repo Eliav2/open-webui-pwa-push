@@ -630,19 +630,41 @@
     "hover:bg-gray-50/40 hover:text-gray-700 dark:text-gray-400 dark:hover:bg-gray-800/40 dark:hover:text-gray-200";
   const BELL_SIZE = "1.125rem";   // Open WebUI's header icons (size-4.5)
   const shown = (e) => !!e && e.getClientRects().length > 0;
-  // Where the bell goes: `box`, before `before` (null: first in it).
+  // A chat tab of a folder's tabs view (Open WebUI 0.13.5): an embedded chat draws its menu button without
+  // #chat-context-menu-button, so the bell anchors on the structure (ELI-571): the selected chat tab's chip, its one menu trigger
+  // (button[aria-haspopup], whatever its translated label), and the chat of the tab, read from the view its tab controls
+  // (the URL's chat is not it). Found in a real Chrome, 0.13.5; the e2e holds the contract.
+  const EMBEDDED_TAB = '[data-panel-tab^="chat:"]';   // by the chip's attribute, not its classes (styling may change)
+  const SELECTED_EMBEDDED_TAB = EMBEDDED_TAB + ' [role="tab"][aria-selected="true"]';
+  function embeddedSpot() {
+    for (const chip of document.querySelectorAll(EMBEDDED_TAB)) {
+      const tab = chip.querySelector('[role="tab"][aria-selected="true"]');
+      const menuButton = tab && [...chip.querySelectorAll("button[aria-haspopup]")].find(shown);
+      if (!menuButton) continue;
+      const chat = document.getElementById(tab.getAttribute("aria-controls") || "")?.querySelector("[data-chat-id]")?.dataset.chatId;
+      if (!chat) continue;   // the tab's chat is not drawn yet: the next redraw places the bell
+      return { box: chip, before: [...chip.children].find((c) => c.contains(menuButton)), menuButton, chat };
+    }
+    return null;
+  }
+  // Where the bell goes: `box`, before `before` (null: first in it); `chat`: the chat it is for, when it is not the URL's.
   function bellSpot() {
     const menuButton = [...document.querySelectorAll("#chat-context-menu-button")].find(shown);
     const box = menuButton?.closest("nav div.flex-none");
     if (box) return { box, before: null, menuButton };
     const tab = menuButton?.closest(".panel-tab");
     if (tab) return { box: tab, before: [...tab.children].find((c) => c.contains(menuButton)), menuButton };
+    const embedded = embeddedSpot();
+    if (embedded) return embedded;
+    // In an embedded chat tab the URL's chat is not necessarily the tab's: with the chip's structure not found, no bell is better
+    // than the bell of the wrong chat.
+    if (document.querySelector(SELECTED_EMBEDDED_TAB)) return null;
     const header = document.querySelector("nav div.flex-none.items-center.self-center");
     return shown(header) ? { box: header, before: null, menuButton: null } : null;
   }
   function placeBell() {
-    const id = chatIdNow();
     const spot = bellSpot();
+    const id = spot?.chat || chatIdNow();
     const old = document.getElementById("oc-push-bell");
     if (!id || !spot || !hasDevices || mutes === null) { old?.remove(); return; }
     const placed = spot.before ? old?.nextElementSibling === spot.before : spot.box.firstElementChild === old;
