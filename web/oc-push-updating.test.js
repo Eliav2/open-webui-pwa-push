@@ -13,11 +13,15 @@ const HARD_STOP_MS = Number(process.env.OC_HARD_STOP_MS || 8000);
 const UNLOAD_GRACE_MS = 2000;   // the box opens again when a reload did not unload the page (the sandbox's never does)
 
 // `reloaded`: this page load is the reload the hard stop (or the worker's fresh copy) asked for. `search`: the URL's query.
-function page(startAt, { reloaded = false, search = "", token = "" } = {}) {
+const NOW_MS = 1_800_000_000_000, COOLDOWN_MS = Number(process.env.OC_RELOAD_COOLDOWN_MS || 60000);
+
+// `store`: a sessionStorage that outlives this page (the next load of the tab gets it); `clock`: {ms}, the page's Date.now().
+function page(startAt, { reloaded = false, search = "", token = "", store: kept, clock = { ms: NOW_MS } } = {}) {
   const timers = [];
   let now = 0;
   const pills = new Map();
-  const reloads = [], store = new Map(reloaded ? [["ocReloadedForFreshChat", startAt]] : []);
+  const reloads = [], store = kept || new Map();
+  if (reloaded) store.set("ocReloadedForFreshChat", startAt);
   const element = () => {
     const el = {
       style: {}, dataset: {}, children: [], setAttribute() {}, addEventListener() {}, appendChild(c) { return c; }, click() {},
@@ -48,6 +52,7 @@ function page(startAt, { reloaded = false, search = "", token = "" } = {}) {
     addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
     setTimeout: (f, ms) => { const t = { f, at: now + (ms || 0) }; timers.push(t); return t; },
     clearTimeout: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
+    Date: class extends Date { static now() { return clock.ms; } },
     URL, URLSearchParams, Headers, Request: class {}, Response, crypto: globalThis.crypto, TextEncoder, atob, queueMicrotask, console,
   };
   sandbox.window = sandbox;
@@ -241,4 +246,62 @@ test("a reply waiting from a notification goes along with the hard stop's reload
   await p.read(A, "kept");
   p.advance(HARD_STOP_MS);
   assert.deepEqual(p.reloads, ["replace /c/" + A + "?oc-reply=unsent"]);
+});
+
+// ELI-570 (Eliav, desktop, a folder's tabs view): the page reloaded about every 9 s, the hard stop's 8 s and a load. The once-per-open
+// guard (reloadedFor) is in the page, so a page load that goes to another chat and back (a tabbed view does) is a new open to it.
+// STOPGAP: a reload into a chat's fresh copy is refused when the tab already made one for that chat in the last minute, kept in
+// sessionStorage across loads. Not the root fix (ELI-570).
+test("STOPGAP: a loop of page loads, each going to another chat and back, reloads at most once a minute per chat", async () => {
+  const store = new Map(), clock = { ms: NOW_MS }, reloads = [];
+  for (let load = 0; load < 5; load++) {
+    const p = page(A, { store, clock });
+    await p.read(A, "kept");
+    p.go(B);
+    p.go(A);                       // the tabbed view's bounce: a new open of A, so reloadedFor is forgotten
+    await p.read(A, "kept");
+    p.advance(HARD_STOP_MS);
+    p.advance(UNLOAD_GRACE_MS);
+    reloads.push(...p.reloads);
+    clock.ms += HARD_STOP_MS + 1200;   // the next load, 9.2 s later
+  }
+  assert.equal(reloads.length, 1, "one reload in 46 s, not one per load: " + JSON.stringify(reloads));
+});
+
+test("STOPGAP: after the minute the chat may be reloaded into again", async () => {
+  const store = new Map(), clock = { ms: NOW_MS };
+  const first = page(A, { store, clock });
+  await first.read(A, "kept");
+  first.advance(HARD_STOP_MS);
+  assert.equal(first.reloads.length, 1);
+  clock.ms += COOLDOWN_MS + 1;
+  store.delete("ocReloadedForFreshChat");   // consumed by the load it was for; the tab then opened the chat again
+  const later = page(A, { store, clock });
+  await later.read(A, "kept");
+  later.advance(HARD_STOP_MS);
+  assert.equal(later.reloads.length, 1);
+});
+
+test("STOPGAP: a reload refused still ends the mark and opens the box", async () => {
+  const store = new Map(), clock = { ms: NOW_MS };
+  const first = page(A, { store, clock });
+  await first.read(A, "kept");
+  first.advance(HARD_STOP_MS);
+  store.delete("ocReloadedForFreshChat");
+  const again = page(A, { store, clock });
+  await again.read(A, "kept");
+  again.advance(HARD_STOP_MS);
+  assert.deepEqual(again.reloads, []);
+  assert.equal(again.updating(), false, "the box is not left locked");
+});
+
+test("STOPGAP: another chat's reload is not held back by this chat's", async () => {
+  const store = new Map(), clock = { ms: NOW_MS };
+  const a = page(A, { store, clock });
+  await a.read(A, "kept");
+  a.advance(HARD_STOP_MS);
+  const b = page(B, { store, clock });
+  await b.read(B, "kept");
+  b.advance(HARD_STOP_MS);
+  assert.equal(b.reloads.length, 1);
 });
