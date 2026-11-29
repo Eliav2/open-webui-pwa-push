@@ -459,6 +459,7 @@ const SHELL_READS = [
 // slow network kept every chat from drawing, the kept copy included. The network's
 // answer while it comes in time, the kept copy once it is slow or down (LIE_FI_MS):
 // a changed list is the network's, never a stale one that stays.
+const SETTINGS_READ = /^\/api\/v1\/users\/user\/settings$/;
 const FRESH_READS = [
   /^\/api\/version$/, /^\/api\/v1\/folders\/$/, /^\/api\/v1\/chats\/$/, /^\/api\/v1\/chats\/pinned$/,
   /^\/api\/v1\/chats\/[\w-]+$/, /^\/api\/v1\/machines\/$/,
@@ -974,6 +975,16 @@ self.addEventListener("fetch", (e) => {
     bootVersion.delete(e.clientId);
     e.respondWith(asked.then((v) => (v === null ? freshFirst(e, req, SHELL, req.url, LIE_FI_MS)
       : new Response(v, { headers: JSON_TYPE }))));
+  } else if (SETTINGS_READ.test(path) && req.headers.has(OWN_READ) && req.headers.get("authorization")) {
+    // The page script's own read of the user's settings, where its state (devices, mutes) is kept: the network's copy,
+    // the kept one only when the network is slow or down (it then only shows the state), and for OWN_FRESH (the read
+    // before a write) the network alone. Open WebUI's own read stays kept-first below: a kept copy of the state read
+    // before a write put an old state over a mute written a moment before (Open WebUI 0.13.5 no longer re-reads the
+    // settings often enough to refresh the kept copy behind its own read).
+    const own = req.headers.get(OWN_READ);
+    const session = signOuts;
+    e.respondWith(apiCacheFor(req.headers.get("authorization")).then((name) => (session !== signOuts || own === OWN_FRESH
+      ? again(req) : freshFirst(e, req, name, req.url, LIE_FI_MS, async (_res, cache) => trim(cache, API_MAX)))));
   } else if (CHATS_KEPT && TASKS_READ.test(path) && req.headers.get("authorization")) {
     const id = path.match(TASKS_READ)[1];
     e.respondWith(apiCacheFor(req.headers.get("authorization")).then((name) => (tasksMoot.has(name + "\n" + id)

@@ -566,3 +566,60 @@ test("another user on the same browser: never the first user's machines", async 
   w.net.answer(MACHINES, list(["theirs"]));
   assert.deepEqual(await ids(theirs), ["theirs"]);
 });
+
+// Mute stopped working on Open WebUI 0.13.5 (2026-11-29): the page script reads its state (devices, mutes) from the user's
+// settings before every write, and the worker answered that read from the kept copy, refreshed behind. A mute written a
+// moment before was not in it, and the write that followed put the old state back over the mute.
+const SETTINGS = ORIGIN + "/api/v1/users/user/settings";
+const settings = (mutes) => JSON.stringify({ ui: {}, "web_push:openclaw_web_push": { mutes: JSON.stringify(mutes) } });
+const mutesOf = async (res) => JSON.parse(JSON.parse(await (await res).text())["web_push:openclaw_web_push"].mutes);
+
+test("the page script's settings read (its mute state): the network's copy while it comes in time, never the kept one", async () => {
+  const w = worker({ fastClock: true });
+  const first = w.read(SETTINGS, { own: true });
+  await first.decided;
+  w.net.answer(SETTINGS, settings({}));
+  await first;
+  await w.settled();
+  const read = w.read(SETTINGS, { own: true });   // a mute was written since
+  await read.decided;
+  w.net.answer(SETTINGS, settings({ chat: 0 }));
+  assert.deepEqual(await mutesOf(read), { chat: 0 });
+});
+
+test("the page script's settings read before a write (OWN fresh): the network only, never a kept copy", async () => {
+  const w = worker({ fastClock: true });
+  const first = w.read(SETTINGS, { own: true });
+  await first.decided;
+  w.net.answer(SETTINGS, settings({}));
+  await first;
+  await w.settled();
+  const before = w.net.count(SETTINGS);
+  const read = w.read(SETTINGS, { own: "fresh" });
+  await read.decided;
+  await new Promise((r) => setTimeout(r, 50));   // past the worker's (shortened) wait for the network: a kept copy would be given now
+  w.net.answer(SETTINGS, settings({ chat: 0 }));
+  assert.deepEqual(await mutesOf(read), { chat: 0 });
+  assert.equal(w.net.count(SETTINGS), before + 1);
+});
+
+test("the page script's settings read with the network gone: the kept copy (it only shows the state)", async () => {
+  const w = worker({ fastClock: true });
+  const first = w.read(SETTINGS, { own: true });
+  await first.decided;
+  w.net.answer(SETTINGS, settings({ chat: 0 }));
+  await first;
+  await w.settled();
+  assert.deepEqual(await mutesOf(until(w.read(SETTINGS, { own: true }), () => w.net.fail(SETTINGS))), { chat: 0 });
+});
+
+test("Open WebUI's own settings read (no OWN mark): the kept copy at once, refreshed behind, as before", async () => {
+  const w = worker({ fastClock: true });
+  const first = w.read(SETTINGS);
+  await first.decided;
+  w.net.answer(SETTINGS, settings({}));
+  await first;
+  await w.settled();
+  const read = w.read(SETTINGS);
+  assert.deepEqual(await mutesOf(read), {});   // answered before the network is asked to answer
+});

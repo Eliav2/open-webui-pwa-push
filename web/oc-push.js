@@ -49,14 +49,17 @@
   // 0.6.0 kept in the user valves is read under it, field by field, so it carries over on the first write. A failed
   // read of those fails the write too: they may hold the only copy of the devices (no record: null).
   const STATE_KEY_PREFIX = "web_push:", SETTINGS = "/api/v1/users/user/settings";
-  async function loadState() {
-    const [settings, legacy] = await Promise.all([call(SETTINGS), call("/api/v1/functions/id/" + FN + "/valves/user")]);
+  // `own`: the worker answers a read marked OWN_KEPT with the network's copy while it comes in time (the kept one only when
+  // it is slow or down), and OWN_FRESH (the read before a write) with the network's alone: a kept copy of the state read
+  // before a write put an old state back over a mute written a moment before (Open WebUI 0.13.5).
+  async function loadState(own = OWN_KEPT) {
+    const [settings, legacy] = await Promise.all([call(SETTINGS, undefined, own), call("/api/v1/functions/id/" + FN + "/valves/user", undefined, own)]);
     return { ...(legacy || {}), ...(settings?.[STATE_KEY_PREFIX + FN] || {}) };
   }
   // Read the state right before the write and change some fields. Two devices writing at the same moment can
   // still lose one write; the next write of either heals it.
   async function updateState(change) {
-    const now = await loadState();
+    const now = await loadState(OWN_FRESH);
     const next = { ...now, ...change(now) };
     await call(SETTINGS + "/update", { [STATE_KEY_PREFIX + FN]: next });
     return next;
