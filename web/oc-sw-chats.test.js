@@ -15,6 +15,7 @@ const TOKEN_A = "Bearer token-of-a", TOKEN_B = "Bearer token-of-b";
 const KEPT = "x-oc-kept";
 const MIB = 1024 * 1024;
 const OK = 200, NOT_FOUND = 404, BAD_GATEWAY = 502;
+const FAST_CLOCK_DIVISOR = 500;
 
 // An answer of this site, as a browser gives it (node's own is "default", never kept).
 class SiteResponse extends Response {
@@ -93,7 +94,7 @@ function network() {
   };
 }
 
-function worker({ chats = "1", offline = "1" } = {}) {
+function worker({ chats = "1", offline = "1", fastClock = false } = {}) {
   const listeners = {};
   const caches = cacheStorage();
   const net = network();
@@ -109,7 +110,9 @@ function worker({ chats = "1", offline = "1" } = {}) {
   };
   const source = fs.readFileSync(SW, "utf8").replaceAll("__OC_OFFLINE__", offline).replaceAll("__OC_CHAT_CACHE__", chats);
   vm.runInNewContext(source, {
-    self, URL, console, setTimeout, clearTimeout, caches, fetch: net.fetch,
+    self, URL, console, clearTimeout, caches,
+    // fastClock: the worker's waits (a slow network is given LIE_FI_MS, seconds) last a few ms.
+    setTimeout: fastClock ? (f, ms) => setTimeout(f, Math.ceil(ms / FAST_CLOCK_DIVISOR)) : setTimeout, fetch: net.fetch,
     Response: SiteResponse, Request, Headers, Blob, TextEncoder, crypto, JSON, Promise, Map, Set, Math, Date, Object,
   });
   // A request of the page `client`; resolves to the worker's answer (null: not answered by it).
@@ -497,4 +500,69 @@ test("a chat opened from the network (nothing kept): its tasks are the network's
   const tasks = w.read(tasksUrl(CHAT));
   await tasks.decided;
   assert.equal(w.net.count(tasksUrl(CHAT)), 1);
+});
+
+// ELI-564: Open WebUI 0.13.5 awaits the user's machines before it sets the model list, and follows a chat only
+// once the models are in. A machines read that hangs on a slow network kept every chat from drawing.
+const MACHINES = ORIGIN + "/api/v1/machines/";
+const list = (names) => JSON.stringify(names.map((id) => ({ id })));
+const ids = async (res) => JSON.parse(await (await res).text()).map((m) => m.id);
+
+test("the machines list: the network's while it comes in time, and kept for the next read", async () => {
+  const w = worker({ fastClock: true });
+  const first = w.read(MACHINES);
+  await first.decided;
+  w.net.answer(MACHINES, list(["a"]));
+  assert.deepEqual(await ids(first), ["a"]);
+  await w.settled();
+  const second = w.read(MACHINES);
+  await second.decided;
+  w.net.answer(MACHINES, list(["a", "b"]));
+  assert.deepEqual(await ids(second), ["a", "b"], "a changed list is the network's, not the kept one that would stay stale");
+});
+
+test("the machines list on a slow network: the kept copy once the network is slow, not a wait for it", async () => {
+  const w = worker({ fastClock: true });
+  const first = w.read(MACHINES);
+  await first.decided;
+  w.net.answer(MACHINES, list(["a"]));
+  await first;
+  await w.settled();
+  const slow = w.read(MACHINES);   // the network never answers
+  assert.deepEqual(await ids(slow), ["a"]);
+});
+
+test("the machines list with the server down (502) or no network: the kept copy", async () => {
+  const w = worker({ fastClock: true });
+  const first = w.read(MACHINES);
+  await first.decided;
+  w.net.answer(MACHINES, list(["a"]));
+  await first;
+  await w.settled();
+  assert.deepEqual(await ids(until(w.read(MACHINES), () => w.net.answer(MACHINES, "bad gateway", BAD_GATEWAY))), ["a"]);
+  await w.settled();
+  assert.deepEqual(await ids(until(w.read(MACHINES), () => w.net.fail(MACHINES))), ["a"]);
+});
+
+test("the machines list nothing is kept of, on a slow network: the network's answer, when it comes", async () => {
+  const w = worker({ fastClock: true });
+  const read = w.read(MACHINES);
+  await read.decided;
+  await new Promise((r) => setTimeout(r, 50));   // past the worker's (shortened) wait for the network
+  w.net.answer(MACHINES, list(["late"]));
+  assert.deepEqual(await ids(read), ["late"]);
+});
+
+test("another user on the same browser: never the first user's machines", async () => {
+  const w = worker({ fastClock: true });
+  const mine = w.read(MACHINES, { auth: TOKEN_A });
+  await mine.decided;
+  w.net.answer(MACHINES, list(["mine"]));
+  await mine;
+  await w.settled();
+  const theirs = w.read(MACHINES, { auth: TOKEN_B });   // no answer from the network
+  await theirs.decided;
+  await new Promise((r) => setTimeout(r, 50));
+  w.net.answer(MACHINES, list(["theirs"]));
+  assert.deepEqual(await ids(theirs), ["theirs"]);
 });

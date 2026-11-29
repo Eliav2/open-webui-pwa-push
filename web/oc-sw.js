@@ -453,10 +453,15 @@ const SHELL_READS = [
 ];
 // The chat list and an opened chat: what a notification is opened for, so the
 // network's answer, the kept copy only offline. /api/version too: Open WebUI
-// reloads itself when it changes while the page is open.
+// reloads itself when it changes while the page is open. The user's machines
+// (Open WebUI 0.13.5, ELI-564): its start awaits that list before it sets the model
+// list, and a chat is followed only once the models are in, so a read that hangs on a
+// slow network kept every chat from drawing, the kept copy included. The network's
+// answer while it comes in time, the kept copy once it is slow or down (LIE_FI_MS):
+// a changed list is the network's, never a stale one that stays.
 const FRESH_READS = [
   /^\/api\/version$/, /^\/api\/v1\/folders\/$/, /^\/api\/v1\/chats\/$/, /^\/api\/v1\/chats\/pinned$/,
-  /^\/api\/v1\/chats\/[\w-]+$/,
+  /^\/api\/v1\/chats\/[\w-]+$/, /^\/api\/v1\/machines\/$/,
 ];
 // Profile pictures (a model's, a user's): <img> loads, with the session cookie and
 // no Authorization header. Kept in the signed-in user's cache, the kept copy at
