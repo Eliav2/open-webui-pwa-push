@@ -10,12 +10,14 @@ import vm from "node:vm";
 const PUSH = process.env.OC_PUSH || new URL("oc-push.js", import.meta.url);
 const A = "11111111-2222-4333-8444-555555555555", B = "66666666-7777-4888-9999-aaaaaaaaaaaa";
 const HARD_STOP_MS = Number(process.env.OC_HARD_STOP_MS || 8000);
+const UNLOAD_GRACE_MS = 2000;   // the box opens again when a reload did not unload the page (the sandbox's never does)
 
-function page(startAt) {
+// `reloaded`: this page load is the reload the hard stop (or the worker's fresh copy) asked for. `search`: the URL's query.
+function page(startAt, { reloaded = false, search = "", token = "" } = {}) {
   const timers = [];
   let now = 0;
   const pills = new Map();
-  const reloads = [], store = new Map();
+  const reloads = [], store = new Map(reloaded ? [["ocReloadedForFreshChat", startAt]] : []);
   const element = () => {
     const el = {
       style: {}, dataset: {}, children: [], setAttribute() {}, addEventListener() {}, appendChild(c) { return c; }, click() {},
@@ -27,9 +29,10 @@ function page(startAt) {
   const body = { children: [], appendChild(c) { if (c.id) pills.set(c.id, c); return c; } };
   const reg = { pushManager: { getSubscription: async () => null }, update: async () => {}, getNotifications: async () => [] };
   const listeners = {};
-  const location = { pathname: "/c/" + startAt, search: "", hash: "", href: "https://chat.example/c/" + startAt, origin: "https://chat.example",
+  const location = { pathname: "/c/" + startAt, search, hash: "", href: "https://chat.example/c/" + startAt, origin: "https://chat.example",
     reload() { reloads.push(location.pathname); }, replace(u) { reloads.push("replace " + u); } };
-  const history = { state: null, pushState(_s, _t, u) { location.pathname = u; }, replaceState(_s, _t, u) { location.pathname = u; } };
+  const history = { state: null, pushState(_s, _t, u) { location.pathname = u; },
+    replaceState(_s, _t, u) { const x = new URL(u, "https://chat.example"); location.pathname = x.pathname; location.search = x.search; } };
   const sandbox = {
     navigator: { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", onLine: true, connection: { addEventListener() {} },
       serviceWorker: { controller: null, register: async () => reg, ready: Promise.resolve(reg), getRegistration: async () => reg, addEventListener() {}, startMessages() {} } },
@@ -38,17 +41,17 @@ function page(startAt) {
     document: { documentElement: {}, body, visibilityState: "visible", createElement: element, addEventListener() {},
       getElementById: (id) => pills.get(id) || null, querySelector: () => null, querySelectorAll: () => [] },
     matchMedia: () => ({ matches: false }),
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: { getItem: (k) => (k === "token" && token ? token : null), setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
     history, location, MutationObserver: class { observe() {} disconnect() {} }, WebSocket: class {},
-    fetch: async () => sandbox.__answer,
+    fetch: async () => sandbox.__answer ?? new Response("{}"),
     addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
     setTimeout: (f, ms) => { const t = { f, at: now + (ms || 0) }; timers.push(t); return t; },
     clearTimeout: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
     URL, URLSearchParams, Headers, Request: class {}, Response, crypto: globalThis.crypto, TextEncoder, atob, queueMicrotask, console,
   };
   sandbox.window = sandbox;
-  vm.runInNewContext(fs.readFileSync(PUSH, "utf8").replaceAll("__VAPID_PUBLIC_KEY__", "").replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
+  vm.runInNewContext(fs.readFileSync(PUSH, "utf8").replaceAll("__VAPID_PUBLIC_KEY__", token ? "test-vapid-public-key" : "").replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
   const settle = () => new Promise((r) => setImmediate(r));
   return {
     sandbox, pills, reloads, settle, store,
@@ -64,6 +67,15 @@ function page(startAt) {
       sandbox.__answer = new Promise((ok) => { release = () => ok(new Response("{}", { status: 200 })); });
       const read = sandbox.fetch("https://chat.example/api/v1/chats/" + id);
       return { read, release };
+    },
+    // A read whose headers are in and whose body is still downloading: Open WebUI has the response, json() is pending.
+    bodyHeld(id, init) {
+      let release;
+      const res = new Response("{}", { status: 200 });
+      res.json = () => new Promise((ok) => { release = () => ok({}); });
+      sandbox.__answer = res;
+      const read = sandbox.fetch("https://chat.example/api/v1/chats/" + id, init);
+      return { read, release: () => release() };
     },
     go(id) { history.pushState(null, "", "/c/" + id); for (const fn of listeners.popstate || []) fn({}); },
     advance(ms) {
@@ -90,9 +102,11 @@ test("a read Open WebUI never repeats: the mark ends at the hard stop, and the p
   p.advance(HARD_STOP_MS - 1);
   assert.equal(p.updating(), true);
   p.advance(1);
-  assert.equal(p.updating(), false);
   assert.deepEqual(p.reloads, ["/c/" + A]);
   assert.equal(p.store.get("ocReloadedForFreshChat"), A, "that load's first read is not an open: the worker answers it from the network");
+  assert.equal(p.updating(), true, "the box stays locked until the page unloads: a reply put in it now would go with the page");
+  p.advance(UNLOAD_GRACE_MS);
+  assert.equal(p.updating(), false, "a reload that did not unload the page does not leave the box locked");
 });
 
 test("A to B to A fast, each open answered from the kept copy and none followed by a refresh: A is not stuck", async () => {
@@ -106,6 +120,7 @@ test("A to B to A fast, each open answered from the kept copy and none followed 
   await p.read(A, "kept");
   assert.equal(p.updating(), true);
   p.advance(HARD_STOP_MS);
+  p.advance(UNLOAD_GRACE_MS);
   assert.equal(p.updating(), false);
 });
 
@@ -148,4 +163,82 @@ test("each kept answer restarts the stop for its chat", async () => {
   assert.equal(p.updating(), true);
   p.advance(1);
   assert.equal(p.updating(), false);
+});
+
+// W8's review of #16 (ce0d51f).
+test("headers in, the body still downloading at the hard stop: waited for, not thrown away by a reload", async () => {
+  const p = page(A);
+  await p.read(A, "kept");
+  const held = p.bodyHeld(A);
+  const res = await held.read;
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+  assert.equal(p.updating(), true);
+  const body = res.json();
+  held.release();
+  await body;
+  assert.equal(p.updating(), false, "its body ended the mark");
+  p.advance(HARD_STOP_MS * 2);
+  assert.deepEqual(p.reloads, []);
+});
+
+test("a read aborted with its body unread (a quick switch) is no longer waited for", async () => {
+  const p = page(A);
+  await p.read(A, "kept");
+  const abort = new AbortController();
+  await p.bodyHeld(A, { signal: abort.signal }).read;
+  abort.abort();
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("a read that fails is no longer waited for", async () => {
+  const p = page(A);
+  await p.read(A, "kept");
+  p.sandbox.__answer = Promise.reject(new TypeError("Failed to fetch"));
+  await p.sandbox.fetch("https://chat.example/api/v1/chats/" + A).catch(() => {});
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("the server is down but the device is online: the read after the reload gets the kept copy again, and the page reloads once", async () => {
+  const p = page(A);
+  await p.read(A, "kept");
+  p.advance(HARD_STOP_MS);
+  for (let i = 0; i < 3; i++) {
+    await p.read(A, "kept");   // the worker's answer when the network's is a 5xx: the kept copy
+    await p.settle();
+    p.advance(HARD_STOP_MS);
+    p.advance(UNLOAD_GRACE_MS);
+  }
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+  assert.equal(p.updating(), false, "the kept copy is on screen and the box is open: nothing better is coming");
+});
+
+test("a page that is the reload into the fresh copy does not reload again when its read gets the kept copy", async () => {
+  const p = page(A, { reloaded: true });
+  await p.read(A, "kept");
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+  p.advance(UNLOAD_GRACE_MS);
+  assert.equal(p.updating(), false);
+});
+
+test("opening the chat again (left and back) is a new open: the hard stop may reload once more", async () => {
+  const p = page(A, { reloaded: true });
+  await p.read(A, "kept");
+  p.go(B);
+  p.go(A);
+  await p.read(A, "kept");
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("a reply waiting from a notification goes along with the hard stop's reload", async () => {
+  const p = page(A, { search: "?oc-reply=unsent", token: "user-token" });
+  await p.sandbox.ocPushReady;
+  await p.settle();
+  await p.read(A, "kept");
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, ["replace /c/" + A + "?oc-reply=unsent"]);
 });

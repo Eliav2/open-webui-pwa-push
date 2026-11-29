@@ -2253,6 +2253,7 @@ def test_a_chat_opened_before_shows_at_once_and_the_fresh_copy_replaces_it(owui,
 
 
 SWITCHES = 6   # A to B and back, this many times, each click as the last one's chat starts to load
+LOAD_COUNT_SETTLE_MS = 9000   # longer than one more hard stop (8 s)
 SWITCH_SETTLE_MS = 12000   # Open WebUI may never read the network copy: the page ends the mark at its 8 s hard stop (and loads that copy)
 
 
@@ -2290,6 +2291,8 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
             page.locator(UPDATING_PILL).wait_for(state="detached", timeout=SWITCH_SETTLE_MS)
             page.locator("#chat-input").wait_for(timeout=WAIT_MS)   # the load the hard stop made, drawn
             page.wait_for_function("() => !document.getElementById('chat-input')?.closest('form')?.inert", timeout=SWITCH_SETTLE_MS)
+            page.wait_for_timeout(LOAD_COUNT_SETTLE_MS)   # a loop of reloads would show here
+            assert len(loads) <= 1, f"the hard stop loads the page at most once, not in a loop: {loads}"
         except Exception:
             print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(), "| path:", page.evaluate("() => location.pathname"),
                   "| loads since the switches:", loads,
