@@ -426,9 +426,22 @@
     if (m.type !== CHAT_FRESH) return;
     const id = (String(m.path).match(CHAT_READ) || [])[1];
     if (!id || id !== chatIdNow() || !keptChats.has(id) || reading.get(id) > 0) return;
-    if (sockets > 0 && !refreshedKept.has(id)) return;   // Open WebUI's refresh comes
+    // The copy on screen is the network's: nothing to load, the mark ends (it was 8 s of "Updating…").
+    if (m.changed === false) { keptClear(id); readOnly(); return; }
+    // Open WebUI's refresh (its second read) comes with its socket, and 0.13.5 can skip it (a quick
+    // switch): it gets FRESH_GRACE_MS, and the chat is never left on the kept copy for the 8 s of the stop (ELI-584).
+    if (sockets > 0 && !refreshedKept.has(id)) return void setTimeout(() => freshStop(id), FRESH_GRACE_MS);
     reloadFresh(id);
   });
+  const FRESH_GRACE_MS = 1500;
+  function freshStop(id) {
+    // Still this chat, still the kept copy (Open WebUI's refresh would have ended the mark), no read on its way.
+    if (id !== chatIdNow() || !keptChats.has(id) || reading.get(id) > 0 || refreshedKept.has(id)) return;
+    if (navigator.onLine && reloadedFor !== id && reloadFresh(id)) {
+      keptClear(id);
+      setTimeout(readOnly, UNLOAD_GRACE_MS);
+    }
+  }
 
   // --- In a chat: the mute bell, and a reply that came back from a notification.
 

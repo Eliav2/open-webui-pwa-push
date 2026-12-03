@@ -433,6 +433,20 @@ test("the network's copy kept: the pages are told which chat (oc-push.js reloads
   assert.deepEqual(w.told.filter((m) => m.type === "oc-chat-fresh").map((m) => m.path).slice(-1), ["/api/v1/chats/" + CHAT]);
 });
 
+test("ELI-584: the pages are told whether the network's copy differs from the kept one Open WebUI has", async () => {
+  const w = worker();
+  await opened(w, CHAT, chat(CHAT, "old"));
+  await w.read(chatUrl(CHAT), { open: true });
+  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+  await w.settled();
+  assert.equal(w.told.filter((m) => m.type === "oc-chat-fresh").at(-1).changed, true);
+  // The next open: the kept copy is now the network's, and the network says the same again.
+  await w.read(chatUrl(CHAT), { open: true });
+  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+  await w.settled();
+  assert.equal(w.told.filter((m) => m.type === "oc-chat-fresh").at(-1).changed, false);
+});
+
 
 // A chat as Open WebUI sends it, its last message `last` (done or still running).
 const ending = (id, text, last) => JSON.stringify({ id, chat: { history: { text, currentId: "m2", messages: {

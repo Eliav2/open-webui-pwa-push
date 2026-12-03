@@ -32,14 +32,17 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
   };
   const body = { children: [], appendChild(c) { if (c.id) pills.set(c.id, c); return c; } };
   const reg = { pushManager: { getSubscription: async () => null }, update: async () => {}, getNotifications: async () => [] };
-  const listeners = {};
+  const listeners = {}, swListeners = [];
+  // A socket as Open WebUI's: the page script counts it up once the server speaks.
+  class FakeSocket { constructor() { this.on = {}; sockets.push(this); } addEventListener(t, f) { this.on[t] = f; } }
+  const sockets = [];
   const location = { pathname: "/c/" + startAt, search, hash: "", href: "https://chat.example/c/" + startAt, origin: "https://chat.example",
     reload() { reloads.push(location.pathname); }, replace(u) { reloads.push("replace " + u); } };
   const history = { state: null, pushState(_s, _t, u) { location.pathname = u; },
     replaceState(_s, _t, u) { const x = new URL(u, "https://chat.example"); location.pathname = x.pathname; location.search = x.search; } };
   const sandbox = {
     navigator: { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", onLine: true, connection: { addEventListener() {} },
-      serviceWorker: { controller: null, register: async () => reg, ready: Promise.resolve(reg), getRegistration: async () => reg, addEventListener() {}, startMessages() {} } },
+      serviceWorker: { controller: null, register: async () => reg, ready: Promise.resolve(reg), getRegistration: async () => reg, addEventListener: (t, f) => { if (t === "message") swListeners.push(f); }, startMessages() {} } },
     PushManager: class {}, Notification: { permission: "default", requestPermission: async () => "default" },
     caches: { has: async () => false, open: async () => ({ match: async () => undefined, put: async () => {}, delete: async () => false }) },
     document: { documentElement: {}, body, visibilityState: "visible", createElement: element, addEventListener() {},
@@ -47,7 +50,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     matchMedia: () => ({ matches: false }),
     localStorage: { getItem: (k) => (k === "token" && token ? token : null), setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
-    history, location, MutationObserver: class { observe() {} disconnect() {} }, WebSocket: class {},
+    history, location, MutationObserver: class { observe() {} disconnect() {} }, WebSocket: FakeSocket,
     fetch: async (_input, init) => { asked.push(init?.headers instanceof Headers ? init.headers : new Headers(init?.headers)); 
       // "auto": the worker's rule: the kept copy for an open read (x-oc-open), the network's for any other.
       if (sandbox.__auto) return new Response("{}", { status: 200, headers: asked.at(-1).has("x-oc-open") ? { "x-oc-kept": "1" } : {} });
@@ -86,6 +89,10 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
       const read = sandbox.fetch("https://chat.example/api/v1/chats/" + id, init);
       return { read, release: () => release() };
     },
+    // Open WebUI's socket is up (the server spoke).
+    socketUp() { const s = new sandbox.WebSocket("wss://chat.example/ws/socket.io/?EIO=4"); s.on.message?.({}); },
+    // The worker's CHAT_FRESH: the network's copy of the chat is kept (`changed`: it differs from the one Open WebUI has).
+    fresh(id, changed) { for (const f of swListeners) f({ data: { type: "oc-chat-fresh", path: "/api/v1/chats/" + id, changed } }); },
     go(id) { history.pushState(null, "", "/c/" + id); for (const fn of listeners.popstate || []) fn({}); },
     goPath(path) { history.pushState(null, "", path); for (const fn of listeners.popstate || []) fn({}); },
     asked,
@@ -298,4 +305,62 @@ test("ROOT: going to a different chat is a real navigation: coming back to this 
   p.go(A);
   await p.read(A, "kept");
   assert.equal(p.asked.at(-1).get("x-oc-open"), "1");
+});
+
+// ELI-584: Open WebUI 0.13.5 can skip its second read, and the kept copy was then the final state for the 8 s of the
+// hard stop (a new message since the last open stayed unseen). The worker now says whether the network's copy differs.
+const FRESH_GRACE_MS = Number(process.env.OC_FRESH_GRACE_MS || 1500);
+
+test("ELI-584: the network's copy differs and Open WebUI's socket is up: the page waits a grace for its refresh, then loads the copy", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, true);
+  assert.deepEqual(p.reloads, [], "Open WebUI's own refresh gets its grace first");
+  p.advance(FRESH_GRACE_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A], "no refresh came: not the 8 s hard stop, the grace");
+});
+
+test("ELI-584: Open WebUI's refresh came within the grace: no reload", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, true);
+  const res = await p.read(A, "network");
+  await res.json();
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+  assert.equal(p.updating(), false);
+});
+
+test("ELI-584: the network's copy is the one on screen: the mark ends at once, no reload, no 8 s of 'Updating…'", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, false);
+  assert.equal(p.updating(), false);
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+});
+
+test("ELI-584: a read of the chat on its way when the grace ends is waited for, not cut by a reload", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, true);
+  const held = p.hold(A);
+  p.advance(FRESH_GRACE_MS);
+  assert.deepEqual(p.reloads, []);
+  held.release();
+  await held.read;
+});
+
+test("ELI-584: the chat was left within the grace: nothing reloads on the other chat", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, true);
+  p.go(B);
+  p.advance(FRESH_GRACE_MS + HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
 });

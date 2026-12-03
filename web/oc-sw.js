@@ -868,11 +868,15 @@ function fetchChat(e, req, cache, key, session) {
       if (!down(res)) tasksMoot.delete(key.split("\n")[0] + "\n" + new URL(req.url).pathname.split("/").pop());
       try {
         if (keepable(res)) {
+          // Whether it differs from the copy kept (the one an open was just answered): the page
+          // loads it only when it does (ELI-584: Open WebUI 0.13.5 can skip its second read).
+          const before = await cache.match(req.url);
+          const changed = !before || (await before.text()) !== (await res.clone().text());
           await keepChat(cache, req.url, res.clone());
           // Only behind an open: an own read's fetch is not what the page's next read
           // may take without asking (a reply since would be missed).
           if (mine.forOpen && !mine.joined) chatFresh.add(key);
-          await toPages({ type: CHAT_FRESH, path: new URL(req.url).pathname });
+          await toPages({ type: CHAT_FRESH, path: new URL(req.url).pathname, changed });
         // Deleted, or no longer this user's: not opened from the kept copy again.
         } else if (!down(res) && !res.redirected) await forgetChat(cache, req.url);
       } catch (_) {}
