@@ -31,7 +31,7 @@ import pytest
 # Runs only against a stack this machine started (stack.sh up); the unit job skips it.
 if not os.environ.get("WEB_PUSH_E2E"):
     pytest.skip("set WEB_PUSH_E2E=1 with e2e/stack.sh up", allow_module_level=True)
-from playwright.sync_api import sync_playwright  # noqa: E402
+from playwright.sync_api import Error as PlaywrightError, sync_playwright  # noqa: E402
 
 OWUI = os.environ.get("E2E_OWUI", "http://127.0.0.1:18780")
 BASE = os.environ.get("E2E_BASE", "http://localhost:18787")   # the Worker
@@ -2377,9 +2377,12 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
                 for (const k of ks.filter((k) => k.startsWith('oc-api-')))
                     if (await (await caches.open(k)).match(location.origin + p)) return true;
                 return false; })""", path)
+        # The chat got a message while it was away: the kept copy may differ from the network's, so the page may load the network's
+        # (ELI-584: an unchanged chat ends its mark with no reload at all).
+        say(token, a, api(f"/api/v1/chats/{a}", token=token)["chat"]["history"]["currentId"], "changed while away")
         n0 = len(loads)
         page.goto(f"{BASE}/c/{a}")
-        seen, pill_after_reload = [], []
+        seen = []
         for second in range(LOOP_WATCH_S):
             page.wait_for_timeout(1000)
             try:
@@ -2387,12 +2390,14 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
             except Exception:   # a load in progress
                 continue
             seen.append((second, len(loads) - n0, marked))
-            if len(loads) - n0 >= 2:
-                pill_after_reload.append(marked)
         assert len(loads) - n0 <= 2, f"reload loop: {len(loads) - n0} loads in {LOOP_WATCH_S} s: {seen}"
         # After the one reload the chat is the network's copy: never marked again (the kept copy answered again was the loop).
-        settled_after = pill_after_reload[SETTLE_S:]
-        assert len(loads) - n0 == 2 and not any(settled_after), f"marked again after its reload: {seen}"
+        # ELI-584: the page loads the network's copy only when it differs from what is on screen: one load when the copy
+        # kept already had the message (the worker's own read can have kept the new one first), two when it had not.
+        # What the page shows is the network's copy either way: the message that came in while away is on screen.
+        assert page.get_by_text("changed while away").first.is_visible(), f"the chat is not on the network's copy: {seen}"
+        settled_after = [marked for second, _, marked in seen if second >= SETTLE_S]
+        assert len(loads) - n0 in (1, 2) and not any(settled_after), f"marked again after its reload: {seen}"
     finally:
         stop_loads()
 
@@ -3457,3 +3462,50 @@ def test_channel_messages_push_the_other_members_with_no_text_and_open_the_chann
     finally:
         api("/api/v1/functions/id/web_push/valves/update",
             {"VAPID_PRIVATE_KEY_FILE": "/mnt/keys/vapid_private.pem", "VAPID_SUBJECT": "mailto:e2e@example.com"}, owui)
+
+
+# ELI-584: a chat that got a message while it was away is on the new copy soon after the open, never stuck on the kept
+# one for the 8 s of the hard stop (Open WebUI 0.13.5 can skip its second read of the chat after a quick switch).
+FRESH_DEADLINE_MS = 5000   # the grace of the page script (1.5 s) and a reload, well under the 8 s hard stop
+
+
+# quick=0 is the repro: red on main (the kept copy stays for the 8 s of the hard stop), green with the fix. quick=1 and 3 are
+# regression guards, not repros: after quick switches Open WebUI reads the chat again, so they pass on main too (3 runs).
+@needs_chats
+@pytest.mark.parametrize("quick", [pytest.param(0, id="repro"), pytest.param(1, id="guard-1-switch"),
+                                   pytest.param(3, id="guard-3-switches")])
+def test_a_chat_with_a_new_message_since_is_not_left_on_the_kept_copy(owui, pw, quick):
+    token = owui
+    ctx = chrome(pw)
+    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    a, a_msg = new_chat(token, "stub", "Chat Fresh A")
+    b, b_msg = new_chat(token, "stub", "Chat Fresh B")
+    say(token, a, a_msg, "OLD-A")
+    say(token, b, b_msg, "REPLY-B")
+    for attempt in range(2):
+        try:
+            warm_kept(page, a)
+            warm_kept(page, b)
+            break
+        except PlaywrightError as ex:
+            # warm()'s second load of a chat is sometimes followed by one more navigation 40 ms later (also on main, without
+            # this change), which destroys the page's context under settled(): the warm-up goes again, once.
+            if attempt or "Execution context was destroyed" not in str(ex):
+                raise
+    page.goto(f"{BASE}/c/{a}")
+    sidebar_link(page, b)
+    sidebar_link(page, a)
+    go = "(c) => document.querySelector(`a[href=\"/c/${c}\"]`).click()"
+    page.evaluate(go, b)
+    page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=b, timeout=WAIT_MS)
+    say(token, a, a_msg, "NEW-A")   # arrives while A is not open
+    for _ in range(quick):
+        page.evaluate(go, a)
+        page.evaluate(go, b)
+    page.evaluate(go, a)
+    text = "() => document.body?.innerText || ''"
+    page.wait_for_function("() => (document.body?.innerText || '').includes('NEW-A') && !document.getElementById('oc-updating')",
+                           timeout=FRESH_DEADLINE_MS)
+    assert "OLD-A" not in page.evaluate(text)
+    ctx.close()

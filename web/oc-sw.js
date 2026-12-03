@@ -748,6 +748,7 @@ const CHAT_CACHE_SETTING = "__OC_CHAT_CACHE__";
 const CHATS_KEPT = OFFLINE && CHAT_CACHE_SETTING === ON;
 const CHAT_READ = /^\/api\/v1\/chats\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const KEPT_HEADER = "x-oc-kept";      // on a chat answered from the kept copy (oc-push.js)
+const COPY_HEADER = "x-oc-copy";   // on a kept copy: its name; a page compares it with the network copy's (CHAT_FRESH)
 const ANSWERED_HEADER = "x-oc-answered";   // on a kept copy whose last message is a finished reply
 // From the page script (oc-push.js): OPEN_READ on Open WebUI's first read of a chat
 // after the page went to it; OWN_READ on the script's own reads (a chat's folder).
@@ -795,9 +796,11 @@ async function keepChat(cache, url, res) {
   const headers = new Headers(res.headers);
   for (const h of NOT_KEPT_HEADERS) headers.delete(h);
   headers.set(KEPT_HEADER, ON);
+  const copy = await copyId(body);
+  headers.set(COPY_HEADER, copy);
   if (answered(JSON.parse(await body.text()))) headers.set(ANSWERED_HEADER, ON);
   await cache.put(url, new Response(body, { status: res.status, statusText: res.statusText, headers }));
-  return withIndex(cache, async (index) => {
+  await withIndex(cache, async (index) => {
     index[url] = [body.size, Date.now()];
     // Chats an older worker kept (offline open) are outside the index: they go, and
     // each is kept again, counted, on its next open.
@@ -813,6 +816,13 @@ async function keepChat(cache, url, res) {
       total -= bytes;
     }
   });
+  return copy;
+}
+
+// A chat copy's name: the copy a page was answered and the one the network answered later are the same or not (ELI-584).
+async function copyId(blob) {
+  const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  return [...new Uint8Array(digest)].map((b) => b.toString(HEX).padStart(BYTE_DIGITS, "0")).join("").slice(0, HASH_HEX);
 }
 
 async function forgetChat(cache, url) {
@@ -868,11 +878,13 @@ function fetchChat(e, req, cache, key, session) {
       if (!down(res)) tasksMoot.delete(key.split("\n")[0] + "\n" + new URL(req.url).pathname.split("/").pop());
       try {
         if (keepable(res)) {
-          await keepChat(cache, req.url, res.clone());
+          // Its name goes to the pages, each compares it with the copy it was answered (COPY_HEADER) and loads the
+          // network's only when it differs (ELI-584: Open WebUI 0.13.5 can skip its second read).
+          const copy = await keepChat(cache, req.url, res.clone());
           // Only behind an open: an own read's fetch is not what the page's next read
           // may take without asking (a reply since would be missed).
           if (mine.forOpen && !mine.joined) chatFresh.add(key);
-          await toPages({ type: CHAT_FRESH, path: new URL(req.url).pathname });
+          await toPages({ type: CHAT_FRESH, path: new URL(req.url).pathname, copy });
         // Deleted, or no longer this user's: not opened from the kept copy again.
         } else if (!down(res) && !res.redirected) await forgetChat(cache, req.url);
       } catch (_) {}

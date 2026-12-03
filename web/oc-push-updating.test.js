@@ -14,6 +14,7 @@ const UNLOAD_GRACE_MS = 2000;   // the box opens again when a reload did not unl
 
 // `reloaded`: this page load is the reload the hard stop (or the worker's fresh copy) asked for. `search`: the URL's query.
 const NOW_MS = 1_800_000_000_000;
+const SERVED_COPY = "copy-the-open-was-answered", NETWORK_COPY = "copy-the-network-has-since";
 
 // `store`: a sessionStorage that outlives this page (the next load of the tab gets it); `clock`: {ms}, the page's Date.now().
 function page(startAt, { reloaded = false, search = "", token = "", store: kept, clock = { ms: NOW_MS } } = {}) {
@@ -32,14 +33,17 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
   };
   const body = { children: [], appendChild(c) { if (c.id) pills.set(c.id, c); return c; } };
   const reg = { pushManager: { getSubscription: async () => null }, update: async () => {}, getNotifications: async () => [] };
-  const listeners = {};
+  const listeners = {}, swListeners = [];
+  // A socket as Open WebUI's: the page script counts it up once the server speaks.
+  class FakeSocket { constructor() { this.on = {}; sockets.push(this); } addEventListener(t, f) { this.on[t] = f; } }
+  const sockets = [];
   const location = { pathname: "/c/" + startAt, search, hash: "", href: "https://chat.example/c/" + startAt, origin: "https://chat.example",
     reload() { reloads.push(location.pathname); }, replace(u) { reloads.push("replace " + u); } };
   const history = { state: null, pushState(_s, _t, u) { location.pathname = u; },
     replaceState(_s, _t, u) { const x = new URL(u, "https://chat.example"); location.pathname = x.pathname; location.search = x.search; } };
   const sandbox = {
     navigator: { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", onLine: true, connection: { addEventListener() {} },
-      serviceWorker: { controller: null, register: async () => reg, ready: Promise.resolve(reg), getRegistration: async () => reg, addEventListener() {}, startMessages() {} } },
+      serviceWorker: { controller: null, register: async () => reg, ready: Promise.resolve(reg), getRegistration: async () => reg, addEventListener: (t, f) => { if (t === "message") swListeners.push(f); }, startMessages() {} } },
     PushManager: class {}, Notification: { permission: "default", requestPermission: async () => "default" },
     caches: { has: async () => false, open: async () => ({ match: async () => undefined, put: async () => {}, delete: async () => false }) },
     document: { documentElement: {}, body, visibilityState: "visible", createElement: element, addEventListener() {},
@@ -47,10 +51,10 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     matchMedia: () => ({ matches: false }),
     localStorage: { getItem: (k) => (k === "token" && token ? token : null), setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
-    history, location, MutationObserver: class { observe() {} disconnect() {} }, WebSocket: class {},
+    history, location, MutationObserver: class { observe() {} disconnect() {} }, WebSocket: FakeSocket,
     fetch: async (_input, init) => { asked.push(init?.headers instanceof Headers ? init.headers : new Headers(init?.headers)); 
       // "auto": the worker's rule: the kept copy for an open read (x-oc-open), the network's for any other.
-      if (sandbox.__auto) return new Response("{}", { status: 200, headers: asked.at(-1).has("x-oc-open") ? { "x-oc-kept": "1" } : {} });
+      if (sandbox.__auto) return new Response("{}", { status: 200, headers: asked.at(-1).has("x-oc-open") ? { "x-oc-kept": "1", "x-oc-copy": SERVED_COPY } : {} });
       return sandbox.__answer ?? new Response("{}"); },
     addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
     setTimeout: (f, ms) => { const t = { f, at: now + (ms || 0) }; timers.push(t); return t; },
@@ -67,7 +71,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     async read(id, from) {
       sandbox.__auto = from === "auto";
       sandbox.__answer = from === "kept"
-        ? new Response("{}", { status: 200, headers: { "x-oc-kept": "1" } }) : new Response("{}", { status: 200 });
+        ? new Response("{}", { status: 200, headers: { "x-oc-kept": "1", "x-oc-copy": SERVED_COPY } }) : new Response("{}", { status: 200 });
       return sandbox.fetch("https://chat.example/api/v1/chats/" + id);
     },
     // A read that has not been answered yet (a slow network): resolves when `release()` is called.
@@ -86,6 +90,10 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
       const read = sandbox.fetch("https://chat.example/api/v1/chats/" + id, init);
       return { read, release: () => release() };
     },
+    // Open WebUI's socket is up (the server spoke).
+    socketUp() { const s = new sandbox.WebSocket("wss://chat.example/ws/socket.io/?EIO=4"); s.on.message?.({}); },
+    // The worker's CHAT_FRESH: the network's copy of the chat is kept, named `copy` (SERVED_COPY: the one the kept answers had).
+    fresh(id, copy) { for (const f of swListeners) f({ data: { type: "oc-chat-fresh", path: "/api/v1/chats/" + id, copy } }); },
     go(id) { history.pushState(null, "", "/c/" + id); for (const fn of listeners.popstate || []) fn({}); },
     goPath(path) { history.pushState(null, "", path); for (const fn of listeners.popstate || []) fn({}); },
     asked,
@@ -298,4 +306,113 @@ test("ROOT: going to a different chat is a real navigation: coming back to this 
   p.go(A);
   await p.read(A, "kept");
   assert.equal(p.asked.at(-1).get("x-oc-open"), "1");
+});
+
+// ELI-584: Open WebUI 0.13.5 can skip its second read, and the kept copy was then the final state for the 8 s of the
+// hard stop (a new message since the last open stayed unseen). The worker now says whether the network's copy differs.
+const FRESH_GRACE_MS = Number(process.env.OC_FRESH_GRACE_MS || 1500);
+
+test("ELI-584: the network's copy differs and Open WebUI's socket is up: the page waits a grace for its refresh, then loads the copy", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  assert.deepEqual(p.reloads, [], "Open WebUI's own refresh gets its grace first");
+  p.advance(FRESH_GRACE_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A], "no refresh came: not the 8 s hard stop, the grace");
+});
+
+test("ELI-584: Open WebUI's refresh came within the grace: no reload", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  const res = await p.read(A, "network");
+  await res.json();
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+  assert.equal(p.updating(), false);
+});
+
+test("ELI-584: the network's copy is the one on screen: the mark ends at once, no reload, no 8 s of 'Updating…'", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, SERVED_COPY);
+  assert.equal(p.updating(), false);
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+});
+
+test("ELI-584: a read of the chat on its way when the grace ends is waited for, not cut by a reload", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  const held = p.hold(A);
+  p.advance(FRESH_GRACE_MS);
+  assert.deepEqual(p.reloads, []);
+  held.release();
+  await held.read;
+});
+
+test("ELI-584: the chat was left within the grace: nothing reloads on the other chat", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  p.go(B);
+  p.advance(FRESH_GRACE_MS + HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+});
+
+test("ELI-584: the network's copy differs, then a later one is the same as the copy on screen (another tab's read): the page still loads it", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  p.fresh(A, SERVED_COPY);
+  assert.equal(p.updating(), true, "the later message does not end the mark");
+  p.advance(FRESH_GRACE_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("ELI-584: with no socket the page loads the different copy at once, and a later same copy does not cancel it", async () => {
+  const p = page(A);
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("ELI-584: a copy with no name (kept by an older worker) is taken as different", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, undefined);
+  p.advance(FRESH_GRACE_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("ELI-584: a new open of the chat starts again: the copy it was answered is the one the network's is compared with", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  p.go(B);
+  p.go(A);
+  await p.read(A, "auto");   // a new open, answered the copy kept since: SERVED_COPY
+  p.fresh(A, SERVED_COPY);
+  assert.equal(p.updating(), false);
+  p.advance(FRESH_GRACE_MS + HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+});
+
+test("ELI-584: two messages that the network's copy is in (one per read the worker fetched) reload the page once, not twice", async () => {
+  // A second reload before the first unloaded the page sets the mark again after the first load took it: that load's first
+  // read was then an open, answered the kept copy again (seen in the folders-tab e2e: a reload loop).
+  const p = page(A);
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  p.fresh(A, NETWORK_COPY);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
 });
