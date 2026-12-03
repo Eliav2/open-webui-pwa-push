@@ -406,3 +406,13 @@ test("ELI-584: a new open of the chat starts again: the copy it was answered is 
   p.advance(FRESH_GRACE_MS + HARD_STOP_MS);
   assert.deepEqual(p.reloads, []);
 });
+
+test("ELI-584: two messages that the network's copy is in (one per read the worker fetched) reload the page once, not twice", async () => {
+  // A second reload before the first unloaded the page sets the mark again after the first load took it: that load's first
+  // read was then an open, answered the kept copy again (seen in the folders-tab e2e: a reload loop).
+  const p = page(A);
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  p.fresh(A, NETWORK_COPY);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});

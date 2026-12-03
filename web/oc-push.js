@@ -249,8 +249,12 @@
   });
   // The reload into a chat's network copy, for both reasons (the hard stop, the worker's CHAT_FRESH): that load's
   // first read is not an open (FRESH_RELOAD), and a reply waiting from a notification goes along (?oc-reply).
+  let reloadStarted = false;   // a reload on its way: a second one before the page unloads would find the mark taken (ELI-584)
   function reloadFresh(id) {
+    if (reloadStarted) return true;
     try { sessionStorage.setItem(FRESH_RELOAD, id); } catch (_) { return false; }
+    reloadStarted = true;
+    setTimeout(() => { reloadStarted = false; }, UNLOAD_GRACE_MS);   // a reload that did not unload the page may go again
     const reply = replyWaiting.get(id);
     if (reply) location.replace(location.pathname + "?" + new URLSearchParams({ [REPLY_PARAM]: reply }) + location.hash);
     else location.reload();
