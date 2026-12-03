@@ -433,18 +433,38 @@ test("the network's copy kept: the pages are told which chat (oc-push.js reloads
   assert.deepEqual(w.told.filter((m) => m.type === "oc-chat-fresh").map((m) => m.path).slice(-1), ["/api/v1/chats/" + CHAT]);
 });
 
-test("ELI-584: the pages are told whether the network's copy differs from the kept one Open WebUI has", async () => {
+test("ELI-584: the pages are told the network copy's name, and a kept copy carries its own: a page compares the two", async () => {
   const w = worker();
   await opened(w, CHAT, chat(CHAT, "old"));
-  await w.read(chatUrl(CHAT), { open: true });
+  const first = await w.read(chatUrl(CHAT), { open: true });
+  const served = first.headers.get("x-oc-copy");
+  assert.ok(served, "the kept copy has a name");
   w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
   await w.settled();
-  assert.equal(w.told.filter((m) => m.type === "oc-chat-fresh").at(-1).changed, true);
-  // The next open: the kept copy is now the network's, and the network says the same again.
-  await w.read(chatUrl(CHAT), { open: true });
+  const told = w.told.filter((m) => m.type === "oc-chat-fresh").at(-1);
+  assert.ok(told.copy && told.copy !== served, "a different copy: a different name");
+  // The next open is answered the copy kept now (the network's of before), and the network says the same again.
+  const again = await w.read(chatUrl(CHAT), { open: true });
+  assert.equal(again.headers.get("x-oc-copy"), told.copy);
   w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
   await w.settled();
-  assert.equal(w.told.filter((m) => m.type === "oc-chat-fresh").at(-1).changed, false);
+  assert.equal(w.told.filter((m) => m.type === "oc-chat-fresh").at(-1).copy, told.copy);
+});
+
+test("ELI-584: the name is the compare with the copy that open was answered, not with the cache at arrival (a second read in between)", async () => {
+  const w = worker();
+  await opened(w, CHAT, chat(CHAT, "old"));
+  const open = await w.read(chatUrl(CHAT), { open: true });   // answered "old"
+  const served = open.headers.get("x-oc-copy");
+  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+  await w.settled();
+  // The page script's own fresh read (a mute): the network's copy again; the cache already has it.
+  const other = w.read(chatUrl(CHAT), { own: "fresh" });
+  await other.decided;
+  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+  await w.settled();
+  const names = w.told.filter((m) => m.type === "oc-chat-fresh").map((m) => m.copy).slice(-2);   // not the warm-up's
+  assert.ok(names.length === 2 && names.every((n) => n && n !== served), "every message names a copy other than the one the open was answered");
 });
 
 

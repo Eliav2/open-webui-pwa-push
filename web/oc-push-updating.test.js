@@ -14,6 +14,7 @@ const UNLOAD_GRACE_MS = 2000;   // the box opens again when a reload did not unl
 
 // `reloaded`: this page load is the reload the hard stop (or the worker's fresh copy) asked for. `search`: the URL's query.
 const NOW_MS = 1_800_000_000_000;
+const SERVED_COPY = "copy-the-open-was-answered", NETWORK_COPY = "copy-the-network-has-since";
 
 // `store`: a sessionStorage that outlives this page (the next load of the tab gets it); `clock`: {ms}, the page's Date.now().
 function page(startAt, { reloaded = false, search = "", token = "", store: kept, clock = { ms: NOW_MS } } = {}) {
@@ -53,7 +54,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     history, location, MutationObserver: class { observe() {} disconnect() {} }, WebSocket: FakeSocket,
     fetch: async (_input, init) => { asked.push(init?.headers instanceof Headers ? init.headers : new Headers(init?.headers)); 
       // "auto": the worker's rule: the kept copy for an open read (x-oc-open), the network's for any other.
-      if (sandbox.__auto) return new Response("{}", { status: 200, headers: asked.at(-1).has("x-oc-open") ? { "x-oc-kept": "1" } : {} });
+      if (sandbox.__auto) return new Response("{}", { status: 200, headers: asked.at(-1).has("x-oc-open") ? { "x-oc-kept": "1", "x-oc-copy": SERVED_COPY } : {} });
       return sandbox.__answer ?? new Response("{}"); },
     addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
     setTimeout: (f, ms) => { const t = { f, at: now + (ms || 0) }; timers.push(t); return t; },
@@ -70,7 +71,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     async read(id, from) {
       sandbox.__auto = from === "auto";
       sandbox.__answer = from === "kept"
-        ? new Response("{}", { status: 200, headers: { "x-oc-kept": "1" } }) : new Response("{}", { status: 200 });
+        ? new Response("{}", { status: 200, headers: { "x-oc-kept": "1", "x-oc-copy": SERVED_COPY } }) : new Response("{}", { status: 200 });
       return sandbox.fetch("https://chat.example/api/v1/chats/" + id);
     },
     // A read that has not been answered yet (a slow network): resolves when `release()` is called.
@@ -91,8 +92,8 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     },
     // Open WebUI's socket is up (the server spoke).
     socketUp() { const s = new sandbox.WebSocket("wss://chat.example/ws/socket.io/?EIO=4"); s.on.message?.({}); },
-    // The worker's CHAT_FRESH: the network's copy of the chat is kept (`changed`: it differs from the one Open WebUI has).
-    fresh(id, changed) { for (const f of swListeners) f({ data: { type: "oc-chat-fresh", path: "/api/v1/chats/" + id, changed } }); },
+    // The worker's CHAT_FRESH: the network's copy of the chat is kept, named `copy` (SERVED_COPY: the one the kept answers had).
+    fresh(id, copy) { for (const f of swListeners) f({ data: { type: "oc-chat-fresh", path: "/api/v1/chats/" + id, copy } }); },
     go(id) { history.pushState(null, "", "/c/" + id); for (const fn of listeners.popstate || []) fn({}); },
     goPath(path) { history.pushState(null, "", path); for (const fn of listeners.popstate || []) fn({}); },
     asked,
@@ -315,7 +316,7 @@ test("ELI-584: the network's copy differs and Open WebUI's socket is up: the pag
   const p = page(A);
   p.socketUp();
   await p.read(A, "kept");
-  p.fresh(A, true);
+  p.fresh(A, NETWORK_COPY);
   assert.deepEqual(p.reloads, [], "Open WebUI's own refresh gets its grace first");
   p.advance(FRESH_GRACE_MS);
   assert.deepEqual(p.reloads, ["/c/" + A], "no refresh came: not the 8 s hard stop, the grace");
@@ -325,7 +326,7 @@ test("ELI-584: Open WebUI's refresh came within the grace: no reload", async () 
   const p = page(A);
   p.socketUp();
   await p.read(A, "kept");
-  p.fresh(A, true);
+  p.fresh(A, NETWORK_COPY);
   const res = await p.read(A, "network");
   await res.json();
   p.advance(HARD_STOP_MS);
@@ -337,7 +338,7 @@ test("ELI-584: the network's copy is the one on screen: the mark ends at once, n
   const p = page(A);
   p.socketUp();
   await p.read(A, "kept");
-  p.fresh(A, false);
+  p.fresh(A, SERVED_COPY);
   assert.equal(p.updating(), false);
   p.advance(HARD_STOP_MS);
   assert.deepEqual(p.reloads, []);
@@ -347,7 +348,7 @@ test("ELI-584: a read of the chat on its way when the grace ends is waited for, 
   const p = page(A);
   p.socketUp();
   await p.read(A, "kept");
-  p.fresh(A, true);
+  p.fresh(A, NETWORK_COPY);
   const held = p.hold(A);
   p.advance(FRESH_GRACE_MS);
   assert.deepEqual(p.reloads, []);
@@ -359,8 +360,49 @@ test("ELI-584: the chat was left within the grace: nothing reloads on the other 
   const p = page(A);
   p.socketUp();
   await p.read(A, "kept");
-  p.fresh(A, true);
+  p.fresh(A, NETWORK_COPY);
   p.go(B);
+  p.advance(FRESH_GRACE_MS + HARD_STOP_MS);
+  assert.deepEqual(p.reloads, []);
+});
+
+test("ELI-584: the network's copy differs, then a later one is the same as the copy on screen (another tab's read): the page still loads it", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  p.fresh(A, SERVED_COPY);
+  assert.equal(p.updating(), true, "the later message does not end the mark");
+  p.advance(FRESH_GRACE_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("ELI-584: with no socket the page loads the different copy at once, and a later same copy does not cancel it", async () => {
+  const p = page(A);
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("ELI-584: a copy with no name (kept by an older worker) is taken as different", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, undefined);
+  p.advance(FRESH_GRACE_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+});
+
+test("ELI-584: a new open of the chat starts again: the copy it was answered is the one the network's is compared with", async () => {
+  const p = page(A);
+  p.socketUp();
+  await p.read(A, "kept");
+  p.fresh(A, NETWORK_COPY);
+  p.go(B);
+  p.go(A);
+  await p.read(A, "auto");   // a new open, answered the copy kept since: SERVED_COPY
+  p.fresh(A, SERVED_COPY);
+  assert.equal(p.updating(), false);
   p.advance(FRESH_GRACE_MS + HARD_STOP_MS);
   assert.deepEqual(p.reloads, []);
 });

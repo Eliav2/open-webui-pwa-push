@@ -2394,6 +2394,8 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
         # After the one reload the chat is the network's copy: never marked again (the kept copy answered again was the loop).
         # ELI-584: the page loads the network's copy only when it differs from what is on screen: one load when the copy
         # kept already had the message (the worker's own read can have kept the new one first), two when it had not.
+        # What the page shows is the network's copy either way: the message that came in while away is on screen.
+        assert page.get_by_text("changed while away").first.is_visible(), f"the chat is not on the network's copy: {seen}"
         settled_after = [marked for second, _, marked in seen if second >= SETTLE_S]
         assert len(loads) - n0 in (1, 2) and not any(settled_after), f"marked again after its reload: {seen}"
     finally:
@@ -3467,8 +3469,11 @@ def test_channel_messages_push_the_other_members_with_no_text_and_open_the_chann
 FRESH_DEADLINE_MS = 5000   # the grace of the page script (1.5 s) and a reload, well under the 8 s hard stop
 
 
+# quick=0 is the repro: red on main (the kept copy stays for the 8 s of the hard stop), green with the fix. quick=1 and 3 are
+# regression guards, not repros: after quick switches Open WebUI reads the chat again, so they pass on main too (3 runs).
 @needs_chats
-@pytest.mark.parametrize("quick", [0, 1, 3])
+@pytest.mark.parametrize("quick", [pytest.param(0, id="repro"), pytest.param(1, id="guard-1-switch"),
+                                   pytest.param(3, id="guard-3-switches")])
 def test_a_chat_with_a_new_message_since_is_not_left_on_the_kept_copy(owui, pw, quick):
     token = owui
     ctx = chrome(pw)
@@ -3495,7 +3500,7 @@ def test_a_chat_with_a_new_message_since_is_not_left_on_the_kept_copy(owui, pw, 
     page.evaluate(go, b)
     page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=b, timeout=WAIT_MS)
     say(token, a, a_msg, "NEW-A")   # arrives while A is not open
-    for _ in range(quick):   # quick switches: Open WebUI's second read is cut
+    for _ in range(quick):
         page.evaluate(go, a)
         page.evaluate(go, b)
     page.evaluate(go, a)
