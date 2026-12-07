@@ -1171,7 +1171,9 @@ def native_menu(page, trigger_js, arg):
     """Open one of Open WebUI's own ⋯ menus, pressed as a pointer does; returns the menu."""
     # Every menu before it is closed (ours close Open WebUI's when they act).
     page.wait_for_function("() => !document.querySelector('[role=menu]')", timeout=WAIT_MS)
+    # On screen first, as a person sees what they press (a stack used before has more folders than the sidebar shows).
     page.evaluate("""([find, arg]) => { const b = (new Function('arg', 'return ' + find))(arg);
+        b.scrollIntoView({block: 'center'});
         for (const t of ['pointerdown', 'pointerup']) b.dispatchEvent(new PointerEvent(t, {bubbles: true}));
         b.click(); }""", [trigger_js, arg])
     menu = page.locator("[role=menu]").first
@@ -1598,15 +1600,14 @@ def test_the_error_page_after_a_network_change_reloads_once_into_the_chat(owui, 
     chat, _ = new_chat(owui, "stub", "Chat Network Change")
     opened(page, chat)
     failed = []
+    loads, stop = page_loads(page)
     def fail_once(route):
-        # The first load's request fails: the page's own, or (offline open on) the service
-        # worker's and the one retry it makes.
-        mine = [k for k in failed if k == bool(route.request.service_worker)]
-        if len(mine) >= (CUT_ATTEMPTS if route.request.service_worker else 1):
+        # Every request for the file while the first load runs fails: the page's own (its preload and its import, which
+        # Chrome may send apart), the service worker's and the one retry it makes. The next load's go through.
+        if len(loads) > 1:
             return route.continue_()
         failed.append(bool(route.request.service_worker))
         route.abort("internetdisconnected")   # what ERR_NETWORK_CHANGED does to the import
-    loads, stop = page_loads(page)
     page.evaluate(DROP_APP_FILE)
     ctx.route(APP_FILE, fail_once)
     try:
@@ -2660,7 +2661,12 @@ def old_worker_busy(owui, pw, hold):
         until(lambda: status.get(NEW_VERSION_ID) == "installed", past=("activating", "activated", "redundant"))
         page.evaluate("() => navigator.serviceWorker.controller.postMessage({type: 'oc-e2e-fetch-go'})")
         assert page.evaluate("() => window.ocE2eHeld") == "go"
-        until(lambda: status.get(NEW_VERSION_ID) == "activated", past=("redundant",))
+        try:
+            until(lambda: status.get(NEW_VERSION_ID) == "activated", past=("redundant",))
+        except AssertionError:
+            # What the old worker (still the page's) is busy with besides the held event.
+            print("old worker in flight:", page.evaluate(INFLIGHT_ASK, INFLIGHT_WAIT_MS))
+            raise
     finally:
         ctx.close()
         worker_offline("1")
@@ -2965,9 +2971,12 @@ def test_a_draft_outlives_a_reload(owui, browser):
 
 
 # Every WebSocket the page opens (Open WebUI's socket.io among them), so a test can drop the connection.
-KEEP_SOCKETS = """(() => { const W = window.WebSocket; window.ocTestSockets = [];
-  window.WebSocket = function (...a) { const w = new W(...a); window.ocTestSockets.push(w); return w; };
-  window.WebSocket.prototype = W.prototype; Object.assign(window.WebSocket, W); })();"""
+# Socket.IO over the WebSocket: "40" is the server's namespace connect (the socket can take events from then on).
+SIO_CONNECTED = "40"
+KEEP_SOCKETS = f"""(() => {{ const W = window.WebSocket; window.ocTestSockets = [];
+  window.WebSocket = function (...a) {{ const w = new W(...a); window.ocTestSockets.push(w);
+    w.addEventListener('message', (e) => {{ if (String(e.data).startsWith('{SIO_CONNECTED}')) w.ocConnected = true; }}); return w; }};
+  window.WebSocket.prototype = W.prototype; Object.assign(window.WebSocket, W); }})();"""
 DROP_SOCKETS = "() => window.ocTestSockets.forEach((w) => w.close())"
 
 
@@ -3198,14 +3207,24 @@ def test_a_send_that_fails_on_the_network_waits_and_goes_once(owui, browser):
     page.bring_to_front()
     chat, _ = new_chat(owui, "stub", "Chat Lie-fi " + uuid.uuid4().hex[:6])
     warm(page, chat)
-    page.route("**/api/chat/completions", lambda r: r.abort(SEND_FAILED_ON_NETWORK))
+    cut = []
+    def lie_fi(r):
+        cut.append(r.request.url)
+        r.abort(SEND_FAILED_ON_NETWORK)
+    page.route("**/api/chat/completions", lie_fi)
+    loads, stop = page_loads(page)
     try:
         send(page, "sent on lie-fi")
+        # The page shows the failed send: it reloads once, and that load's own send fails too. Then the message waits
+        # for the next load, held: no reload again, no send again (each load's send failing reloaded it, ELI-586).
+        page.wait_for_function("(c) => window.ocOutboxHeld === c", arg=chat, timeout=WAIT_MS)
         page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
         page.locator(NOTICE).wait_for(timeout=WAIT_MS)
+        assert (len(loads), len(cut)) == (1, 2), (loads, cut)
         assert user_texts(owui, chat) == ["hi"]
     finally:
         page.unroute("**/api/chat/completions")
+        stop()
     page.reload()
     wait_user_texts(owui, chat, ["hi", "sent on lie-fi"])
     settled_none_sent(page, owui, chat, ["hi", "sent on lie-fi"])
@@ -3387,6 +3406,7 @@ def enabled_device(pw, token):
     """A Chrome profile signed in as `token` with notifications allowed and this device subscribed."""
     ctx, page = own_chrome(pw, token)
     ctx.add_init_script(DECISIONS)
+    ctx.add_init_script(KEEP_SOCKETS)   # in_channel_rooms
     ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
     page.goto(BASE + "/")
     assert ready(page) == "no-permission"
@@ -3411,6 +3431,24 @@ def post(token, channel, content):
 # Open WebUI socket is open, and the shown notifications are read from the registration.
 PARKED = "/manifest.json"
 ALL_DEVICES = []   # the pages of `pair`, for a failure's report
+
+
+# Open WebUI publishes a channel message for no member whose socket is in the channel's room (channels.py
+# send_notification, get_user_ids_from_room). Its page joins them with "user-join" on connect, which asks no answer; the
+# same event with an ack id is answered once the server has put the socket in every room of the user's channels.
+JOIN_ACK = 7041   # an ack id of this test's own, far above the page's (socket.io counts them from 0)
+JOIN_ROOMS = f"""(token) => {{ const w = window.ocTestSockets.find((s) => s.readyState === WebSocket.OPEN && s.ocConnected);
+    w.addEventListener('message', (e) => {{ if (String(e.data).startsWith('43{JOIN_ACK}')) window.ocInRooms = true; }});
+    w.send('42{JOIN_ACK}' + JSON.stringify(['user-join', {{auth: {{token}}}}])); }}"""
+
+
+def in_channel_rooms(page, token):
+    """Waits until the page's socket is in its user's channel rooms: from then on Open WebUI counts that user as there."""
+    page.wait_for_function("() => (window.ocTestSockets || []).some((s) => s.readyState === WebSocket.OPEN && s.ocConnected)",
+                           timeout=WAIT_MS)
+    page.evaluate("() => { window.ocInRooms = false; }")
+    page.evaluate(JOIN_ROOMS, token)
+    page.wait_for_function("() => window.ocInRooms === true", timeout=WAIT_MS)
 
 
 def park(ctx, page):
@@ -3509,6 +3547,7 @@ def test_channel_messages_push_the_other_members_with_no_text_and_open_the_chann
     b_page.bring_to_front()
     b_page.wait_for_function("async () => !(await (await navigator.serviceWorker.ready).getNotifications({tag: 'channel-%s'})).length" % group,
                              timeout=WAIT_MS)
+    in_channel_rooms(b_page, bea)
     before = channel_decisions(b_page)   # the tab's log keeps the earlier ones (DECISIONS)
     post(owui, group, "while it is open")
     b_chat, b_msg = new_chat(bea, "stub", "Barrier open")

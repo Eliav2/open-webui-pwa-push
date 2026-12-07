@@ -1382,14 +1382,22 @@
   // Open WebUI's send (one request: the server writes the user message and answers).
   // A network failure ("lie-fi"): its message goes to the outbox, and the page,
   // which shows it as failed, is stale until reloaded. Any other answer from the
-  // network: a chance to send what waits.
+  // network: a chance to send what waits. When the outbox's own send fails on the
+  // network too, the messages wait for the next load (or the person) and the page
+  // is not reloaded again: with reads getting through and sends not, each load's
+  // send failed and reloaded the page again, about once a second (ELI-586).
   let stale = "";            // a chat whose page shows a send that never reached the server
+  let held = "";             // a chat whose outbox's own send failed on this load: no more tries on it
   let sending = null;        // the outbox's own send on its way: {chat, text, done}
   const sendBody = (init) => { try { return typeof init?.body === TEXT ? JSON.parse(init.body) : null; } catch (_) { return null; } };
   async function sendFailed(body) {
     const chat = body?.chat_id, msg = body?.user_message;
     if (!chat || typeof msg?.content !== TEXT || !outboxDb) return;
-    if (sending?.chat === chat) { stale = chat; return; }   // the outbox's own: its entries are still there
+    if (sending?.chat === chat) {   // the outbox's own: its entries are still there
+      stale = held = window.ocOutboxHeld = chat;   // ocOutboxHeld: for tests and tools
+      notice(QUEUED_LIE_FI);
+      return;
+    }
     if ((body.files || msg.files || []).length) return;
     try {
       await add(chat, msg.content, body.parent_id ?? msg.parentId ?? null, msg.models || [body.model].filter(Boolean), document.title);
@@ -1422,7 +1430,7 @@
   let waitingHere = 0, flushing = false;
   async function flush() {
     const chat = chatIdNow();
-    if (!outboxDb || flushing || !navigator.onLine || !chat || parked === chat) return;
+    if (!outboxDb || flushing || !navigator.onLine || !chat || parked === chat || held === chat) return;
     flushing = true;
     try {
       const run = () => flushChat(chat);

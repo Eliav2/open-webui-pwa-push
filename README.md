@@ -243,7 +243,7 @@ With `OFFLINE` on, the service worker keeps Open WebUI itself and the chats you 
 
 ### Sending offline
 
-With `OFFLINE` on, the message box stays open with no network. A message you send then waits on the device, above the box ("Waiting for the network", with Edit and Delete), and survives closing the app. Several wait in order. Once the network is back and the chat is open, they go as one message, joined with a blank line (as Open WebUI joins its own queued messages), and the waiting ones disappear once the server has it. The same happens when the device says it is online but nothing gets through and Open WebUI's send fails on the network.
+With `OFFLINE` on, the message box stays open with no network. A message you send then waits on the device, above the box ("Waiting for the network", with Edit and Delete), and survives closing the app. Several wait in order. Once the network is back and the chat is open, they go as one message, joined with a blank line (as Open WebUI joins its own queued messages), and the waiting ones disappear once the server has it. The same happens when the device says it is online but nothing gets through and Open WebUI's send fails on the network: the page loads again and that load sends what waits. If that send fails on the network too, the messages wait until the app is loaded again (opened, or reloaded); it is not reloaded by itself again.
 
 - Each waiting message keeps the chat and the point in the chat it was written at. It is never sent anywhere else: if the chat was deleted or its model is gone, it stays with the reason.
 - Before sending, the chat is read from the server: a message that already got there (from another tab, or before a lost answer) is not sent again. Two tabs never send it twice.
