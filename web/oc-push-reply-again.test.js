@@ -15,7 +15,7 @@ const DRAFTS = "oc-push-drafts", DRAFT_KEY = "/oc-push/draft/" + CHAT;   // oc-s
 const REPLY_URL = "/c/" + CHAT + "?oc-reply=unsent";
 const OWUI_WRITES_BACK = 2;   // Open WebUI 0.13.5's replaceState calls with its stale URL (measured)
 
-function page() {
+function page({ boxText = "" } = {}) {
   const local = new Map([["token", "user-token"]]), session = new Map();
   const drafts = new Map([[DRAFT_KEY, JSON.stringify({ text: TEXT, at: 1, id: "reply-1" })]]);
   const location = {
@@ -32,7 +32,8 @@ function page() {
     prepend() {}, remove() {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null,
   });
   // Open WebUI's message box, drawn.
-  const box = { innerText: "", focused: 0, focus() { this.focused++; }, closest: () => null };
+  const box = { innerText: boxText, focused: 0, focus() { this.focused++; }, closest: () => null };
+  let selected = null;   // what the selection holds: the box's whole text once selectAllChildren(box)
   const sandbox = {
     navigator: {
       userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", onLine: true, maxTouchPoints: 5,
@@ -50,12 +51,18 @@ function page() {
       addEventListener() {}, getElementById: (id) => (id === "chat-input" ? box : null),
       querySelector: (sel) => (sel === "#chat-input" ? box : null),
       querySelectorAll: () => [],
-      execCommand: (cmd, _ui, text) => { box.innerText += text; return true; },
+      // insertText replaces the selection, else goes in at the caret (the start of the box, as Chrome leaves it on focus()).
+      execCommand: (cmd, _ui, text) => {
+        box.innerText = selected === box ? text : text + box.innerText;
+        selected = null;
+        return true;
+      },
     },
     history: {
       state: null, pushState() {},
       replaceState(_s, _t, url) { const u = new URL(url, location.origin); location.pathname = u.pathname; location.search = u.search; },
     },
+    getSelection: () => ({ selectAllChildren: (e) => { selected = e; } }),
     location, fetch: async () => new Response("{}", { status: 200 }),
     caches: {
       has: async () => false,
@@ -96,4 +103,13 @@ test("Open WebUI writes the ?oc-reply back after the reply is in the box: the ou
   assert.deepEqual({ ...p.sandbox.ocPushReply }, { mode: "unsent", text: TEXT, put: true });
   assert.equal(p.box.innerText, TEXT);
   assert.equal(p.box.focused, 1, "the box is focused for the reply, not again for each write-back");
+});
+
+// Open WebUI 0.13.5 restores the chat's own draft (sessionStorage) into the box before the page script puts the reply
+// there (0.13.2 did it after): the reply went in at the caret, before that draft, as one line with it.
+test("the chat's own draft is in the box first (Open WebUI 0.13.5): the box holds the reply, once", async () => {
+  const p = page({ boxText: "an older draft" });
+  await p.sandbox.ocPushReady;
+  await until(() => p.sandbox.ocPushReply?.put === true);
+  assert.equal(p.box.innerText, TEXT);
 });

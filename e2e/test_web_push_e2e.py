@@ -764,8 +764,10 @@ def test_one_notification_per_chat_and_the_folder_mute(owui, browser, push_servi
     page.evaluate(CLEAR)
 
     # B. Folder mute. A chat in folder Child, which is inside folder Parent.
-    parent = api("/api/v1/folders/", {"name": "Parent"}, token)["id"]
-    child = api("/api/v1/folders/", {"name": "Child", "parent_id": parent}, token)["id"]
+    # Names of their own: Open WebUI refuses a second folder of the same name, as on a stack this test ran on before.
+    p_name, c_name = "Parent " + uuid.uuid4().hex[:4], "Child " + uuid.uuid4().hex[:4]
+    parent = api("/api/v1/folders/", {"name": p_name}, token)["id"]
+    child = api("/api/v1/folders/", {"name": c_name, "parent_id": parent}, token)["id"]
     q_chat, _ = new_chat(token, "stub", "Chat Q")
     api(f"/api/v1/chats/{q_chat}/folder", {"folder_id": child}, token)
     before = state(token)["subscriptions"]
@@ -792,7 +794,7 @@ def test_one_notification_per_chat_and_the_folder_mute(owui, browser, push_servi
     bell.wait_for(timeout=WAIT_MS)
     bell.click()
     page.get_by_role("menuitem", name="Mute folder always").click()
-    page.wait_for_function("() => document.getElementById('oc-push-bell').title === 'Muted (folder Child)'", timeout=WAIT_MS)
+    page.wait_for_function("(t) => document.getElementById('oc-push-bell').title === t", arg=f"Muted (folder {c_name})", timeout=WAIT_MS)
     v = state(token)
     assert json.loads(v["folder_mutes"]) == {child: 0} and v["subscriptions"] == before
     other()
@@ -803,12 +805,12 @@ def test_one_notification_per_chat_and_the_folder_mute(owui, browser, push_servi
     answer_and_check(parent)
     page.bring_to_front()
     page.goto(f"{BASE}/c/{q_chat}")
-    page.wait_for_function("() => document.getElementById('oc-push-bell')?.title === 'Muted (folder Parent)'", timeout=WAIT_MS)
+    page.wait_for_function("(t) => document.getElementById('oc-push-bell')?.title === t", arg=f"Muted (folder {p_name})", timeout=WAIT_MS)
     bell.click()
-    assert "(by Parent)" in page.locator("#oc-push-mute-menu").inner_text()
+    assert f"(by {p_name})" in page.locator("#oc-push-mute-menu").inner_text()
     if os.environ.get("E2E_SHOTS"):
         page.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "web-push-folder-mute.png"))
-    page.get_by_role("menuitem", name="Unmute folder Parent").click()
+    page.get_by_role("menuitem", name=f"Unmute folder {p_name}").click()
     page.wait_for_function("() => document.getElementById('oc-push-bell').title === 'Notifications on'", timeout=WAIT_MS)
     assert json.loads(state(token)["folder_mutes"]) == {}
     other()
@@ -1036,7 +1038,9 @@ def test_the_page_script_finds_open_webuis_tabs_button_and_tab_by_structure(owui
     found = page.evaluate("(s) => [...document.querySelectorAll(s)].map((b) => b.getAttribute('aria-label'))", selector)
     assert found == ["Tabs"], found
     view = api(f"/api/v1/chats/{parent}/view", None, token, method="GET")
-    tab = next(t for t in view["state"]["panels"]["tabs"] if t["kind"] == "side" and t["chatId"] == side)
+    # The side chat's tab: a side tab (0.13.0) or, as 0.13.5 saves it, a chat tab naming the parent.
+    tab = next(t for t in view["state"]["panels"]["tabs"]
+               if t.get("chatId") == side and (t["kind"] == "side" or t.get("parentChatId") == parent))
     page.locator(selector).click()
     page.locator(f"[id='chat-panel-{tab['id']}']").wait_for(timeout=WAIT_MS)
 
@@ -2601,8 +2605,14 @@ def test_a_sign_out_drops_the_kept_chats(owui, pw):
 def worker_offline(value):
     """The stack Worker's OFFLINE var, the Worker restarted with it (stack.sh offline)."""
     note("worker", f"OFFLINE={value}: restarting")
-    subprocess.run(["bash", os.path.join(HERE, "stack.sh"), "offline", os.environ["E2E_RUN"], value],
-                   check=True, capture_output=True, timeout=WAIT_MS / 1000)
+    try:
+        subprocess.run(["bash", os.path.join(HERE, "stack.sh"), "offline", os.environ["E2E_RUN"], value],
+                       check=True, capture_output=True, timeout=WAIT_MS / 1000)
+    except subprocess.CalledProcessError as e:
+        # Why the restart failed: the script's own words and the Worker's log.
+        print("stack.sh offline:", e.stderr.decode(errors="replace"), e.stdout.decode(errors="replace"))
+        print("wrangler.log:", open(os.path.join(os.environ["E2E_RUN"], "wrangler.log")).read()[-DIAG_CHARS:])
+        raise
     note("worker", f"OFFLINE={value}: up")
     assert f'OFFLINE_SETTING = "{value}"' in urllib.request.urlopen(BASE + "/oc-sw.js", timeout=30).read().decode()
 
@@ -3499,11 +3509,12 @@ def test_channel_messages_push_the_other_members_with_no_text_and_open_the_chann
     b_page.bring_to_front()
     b_page.wait_for_function("async () => !(await (await navigator.serviceWorker.ready).getNotifications({tag: 'channel-%s'})).length" % group,
                              timeout=WAIT_MS)
+    before = channel_decisions(b_page)   # the tab's log keeps the earlier ones (DECISIONS)
     post(owui, group, "while it is open")
     b_chat, b_msg = new_chat(bea, "stub", "Barrier open")
     reply(bea, "stub", b_chat, b_msg)
     seen_for(b_page, b_chat)
-    assert channel_decisions(b_page) == []
+    assert channel_decisions(b_page) == before
     assert channel_notes(b_page) == []
 
     # The kill switch (valve CHANNEL_PUSH): nothing for a channel; a reply to a chat still notifies.

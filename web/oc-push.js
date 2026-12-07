@@ -830,6 +830,9 @@
     if (now && !now.closest("form")?.inert) {
       now.focus();
       if (text) {
+        // The reply replaces what the box holds: Open WebUI 0.13.5 has put the chat's own draft back by now
+        // (0.13.2 did it later), and the reply went in at the caret, before it, as one line with it.
+        window.getSelection?.()?.selectAllChildren(now);
         document.execCommand("insertText", false, text);
         put = now.innerText.includes(text);
       }
