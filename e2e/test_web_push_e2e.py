@@ -87,6 +87,28 @@ def owui():
     return token
 
 
+FOLDERS_MADE = []   # (token, folder id): a test's folders, deleted after it
+
+
+def make_folder(token, name, parent_id=None):
+    """A folder for this test only: a stack used before keeps none of its tests' folders (the sidebar would grow with
+    every run, and its last folders' menus open below the window)."""
+    folder = api("/api/v1/folders/", {"name": name, **({"parent_id": parent_id} if parent_id else {})}, token)
+    FOLDERS_MADE.append((token, folder["id"]))
+    return folder
+
+
+@pytest.fixture(autouse=True)
+def folders_go():
+    yield
+    while FOLDERS_MADE:   # the last made first: a folder inside another before it
+        token, fid = FOLDERS_MADE.pop()
+        try:
+            api(f"/api/v1/folders/{fid}", token=token, method="DELETE")
+        except urllib.error.HTTPError:
+            pass   # gone with the folder it was in
+
+
 def new_chat(token, model, title):
     """A saved chat with a user message and the assistant message to answer it."""
     u, a = str(uuid.uuid4()), str(uuid.uuid4())
@@ -766,8 +788,8 @@ def test_one_notification_per_chat_and_the_folder_mute(owui, browser, push_servi
     # B. Folder mute. A chat in folder Child, which is inside folder Parent.
     # Names of their own: Open WebUI refuses a second folder of the same name, as on a stack this test ran on before.
     p_name, c_name = "Parent " + uuid.uuid4().hex[:4], "Child " + uuid.uuid4().hex[:4]
-    parent = api("/api/v1/folders/", {"name": p_name}, token)["id"]
-    child = api("/api/v1/folders/", {"name": c_name, "parent_id": parent}, token)["id"]
+    parent = make_folder(token, p_name)["id"]
+    child = make_folder(token, c_name, parent)["id"]
     q_chat, _ = new_chat(token, "stub", "Chat Q")
     api(f"/api/v1/chats/{q_chat}/folder", {"folder_id": child}, token)
     before = state(token)["subscriptions"]
@@ -1220,7 +1242,7 @@ def test_a_real_tap_on_a_folders_menu_is_seen_on_a_phone(owui, pw):
     menu opens. The page script must know it is that folder's menu, or "Mute folder" never comes.
     A mouse lands on the button, and the other tests press the button itself."""
     token = owui
-    folder = api("/api/v1/folders/", {"name": "Tap " + uuid.uuid4().hex[:4]}, token)["id"]
+    folder = make_folder(token, "Tap " + uuid.uuid4().hex[:4])["id"]
     chat, _ = new_chat(token, "stub", "Chat Tap")
     api(f"/api/v1/chats/{chat}/folder", {"folder_id": folder}, token)
     # Mute is offered only to a user with a device that gets pushes (oc-push.js hasDevices). This
@@ -1274,7 +1296,7 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
     page.bring_to_front()
     page.set_viewport_size({"width": 1280, "height": 844})
     name = "מסמכים חשובים של הבית והמשפחה " + uuid.uuid4().hex[:4]   # long, right to left
-    folder = api("/api/v1/folders/", {"name": name}, token)["id"]
+    folder = make_folder(token, name)["id"]
     g_chat, _ = new_chat(token, "stub", "Chat G")
     api(f"/api/v1/chats/{g_chat}/folder", {"folder_id": folder}, token)
     page.goto(BASE + "/")
@@ -1349,7 +1371,7 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
         page.wait_for_function(f"() => window.ocPushMuted?.id === {json.dumps(g_chat)}", timeout=WAIT_MS)
         assert abs(json.loads(state(token)["mutes"])[g_chat] - (time.time() + 3600)) < 60
         # Moved to another folder: the chat's menu offers the new folder, not the one it was in.
-        second = api("/api/v1/folders/", {"name": "Second " + uuid.uuid4().hex[:4]}, token)
+        second = make_folder(token, "Second " + uuid.uuid4().hex[:4])
         api(f"/api/v1/chats/{g_chat}/folder", {"folder_id": second["id"]}, token)
         page.wait_for_timeout(MENU_DRAWN_WAIT_MS)
         if not page.locator(f'#sidebar a[href="/c/{g_chat}"]').count():   # the sidebar redrew it into the new folder
@@ -1389,7 +1411,7 @@ def test_the_mute_menu_on_top_with_a_gutter_and_the_day(owui, browser):
     page.set_viewport_size({"width": 1280, "height": 844})
     g_chat, _ = new_chat(token, "stub", "Chat H")
     # A long folder name makes the menu's items long (on a phone the menu was flush with the left edge then).
-    long_folder = api("/api/v1/folders/", {"name": "תיקייה עם שם ארוך מאוד של פרויקט הבית " + uuid.uuid4().hex[:4]}, token)["id"]
+    long_folder = make_folder(token, "תיקייה עם שם ארוך מאוד של פרויקט הבית " + uuid.uuid4().hex[:4])["id"]
     api(f"/api/v1/chats/{g_chat}/folder", {"folder_id": long_folder}, token)
     mm = page.locator("#oc-push-mute-menu")
     broken = []   # all three are checked, so a run names each one that breaks
@@ -2403,7 +2425,7 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
     first read after its own reload was answered from the kept copy again, "Updating…" came back, and the 8 s stop reloaded again,
     about every 9 s for good. Once: the one reload for the fresh copy; afterwards no mark, no more loads."""
     token = owui
-    fid = api("/api/v1/folders/", {"name": "Folder " + uuid.uuid4().hex[:6]}, token)["id"]
+    fid = make_folder(token, "Folder " + uuid.uuid4().hex[:6])["id"]
     a, b = long_chat(token, "Chat Tab A"), long_chat(token, "Chat Tab B")
     for c in (a, b):
         api(f"/api/v1/chats/{c}/folder", {"folder_id": fid}, token)
@@ -2466,7 +2488,7 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
 def folder_with_tabs(token, titles, active=0):
     """A folder holding long-ish chats, opened as the folder's chat tabs (a desktop's tabs view); returns (folder, [chat ids]).
     The chat's own view state is the folder's: Open WebUI 0.13.5 opens a chat in a folder as one of its tabs."""
-    fid = api("/api/v1/folders/", {"name": "Folder " + uuid.uuid4().hex[:6]}, token)["id"]
+    fid = make_folder(token, "Folder " + uuid.uuid4().hex[:6])["id"]
     chats = [new_chat(token, "stub", title)[0] for title in titles]
     for c in chats:
         api(f"/api/v1/chats/{c}/folder", {"folder_id": fid}, token)
