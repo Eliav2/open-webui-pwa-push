@@ -205,7 +205,7 @@ A message in an Open WebUI channel (a DM, an @mention, or a message in a group c
 
 ### A reply that could not be sent
 
-If the reply cannot be sent (signed out, the session expired, offline, the chat's model gone), nothing is lost: the chat opens with your text in the message box, once, and a line saying it was not sent.
+If the reply cannot be sent (signed out, the session expired, offline, the chat's model gone), nothing is lost: the chat opens with your text in the message box, once, and a line saying it was not sent. It takes the place of a draft you had left in that chat's box.
 
 <p align="center"><img src="./docs/img/reply-unsent.png" alt="The chat opened on a phone with 'Your reply was not sent. It is in the message box.' and the typed text in the message box" width="220"></p>
 
