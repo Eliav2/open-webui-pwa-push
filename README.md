@@ -40,7 +40,7 @@ Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock
 
 ## Requirements
 
-- **Open WebUI 0.13.0.** The menu items, the bell and the notification's Reply use Open WebUI 0.13.0's pages and API. A different version may draw its menus differently: then our items are left out and the browser console says so once; the rest keeps working.
+- **Open WebUI 0.13.0 to 0.13.5.** The menu items, the bell and the notification's Reply use Open WebUI 0.13's pages and API; `e2e/` checks them against 0.13.5. A different version may draw its menus differently: then our items are left out and the browser console says so once; the rest keeps working.
 - **HTTPS.** Browsers allow service workers only on HTTPS (or `localhost`).
 - **A proxy at the root of the Open WebUI hostname** where you can serve two paths, `/oc-sw.js` and `/static/loader.js`: the [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) in this repo, or [nginx](#serve-the-scripts-with-nginx). Open WebUI served under a sub-path (`example.com/openwebui/`) is not supported.
 - **Browsers:** Chrome, Edge and Firefox on desktop and Android. On **iPhone and iPad, iOS/iPadOS 16.4 or later, with Open WebUI added to the Home Screen** and opened from there. In a Safari tab the page script does nothing at all: no service worker, so no notifications, no offline open and no instant chat open.
@@ -179,7 +179,7 @@ A notification when a reply finishes, on each of your devices, with the chat's t
 - **One per chat, stacked.** A newer reply in the same chat joins the notification still showing, as in a messaging app: the title counts the replies (`Trip ideas · 3 new messages`) and, with previews on, the body keeps the latest 5 previews, newest last. Each new reply sounds once.
 - **Not while you are looking.** While Open WebUI is open, visible and focused on a device, whatever chat is open, that device shows nothing (its sidebar shows the new reply). In the background, closed or with the screen off, it notifies. iOS always shows it (WebKit revokes a subscription whose pushes show nothing).
 - **Title only, unless you turn on the preview.** The push carries the chat's title, its id and its link. With [`PREVIEW_CHARS`](#settings) above 0 the notification shows the start of the reply as plain text (code as "[code]", cut on a word). The preview is on the lock screen of every device you enabled; it passes through the browser's push service (Google, Apple or Mozilla) encrypted end to end. It is off by default.
-- **A side chat opens in its panel.** A reply in an Open WebUI 0.13 side chat (`/btw`) opens its parent chat with the side chat's tab selected in the panel. On a phone the panel is a sheet that Open WebUI closes on each load: the tap also opens it. A fork or a clone is a chat of its own and opens itself. Mute, Mark as read and Reply act on the side chat.
+- **A side chat opens in its panel.** A reply in an Open WebUI 0.13 side chat (`/btw`) opens its parent chat with the side chat's tab selected in the panel (the tab as Open WebUI saves it: a side tab up to 0.13.4, a chat tab naming its parent from 0.13.5, which also rewrites an older view so). On a phone the panel is a sheet that Open WebUI closes on each load: the tap also opens it. A fork or a clone is a chat of its own and opens itself. Mute, Mark as read and Reply act on the side chat.
 - **Opened means read.** When a chat is opened on a device, by the notification or any other way, that device closes the chat's notification.
 - **Your Open WebUI's icon.** The picture beside the text is your instance's own app icon, so a custom-branded Open WebUI shows its own. The service worker reads it once (the first picture in `/manifest.json`, else `/static/favicon.png`) and keeps it on the device; a new version of the service worker reads it again. Android's small status-bar icon is the browser's own: Android draws it from the picture's transparency only, and an app icon would be a blank square there. The admin valves [`NOTIFICATION_ICON` and `NOTIFICATION_BADGE`](#settings) set others.
 
@@ -331,7 +331,7 @@ Only `GET` requests to your own Open WebUI; everything else goes straight to the
 ## Known limits
 
 - **Two mute changes at the same time can lose one.** The bell, the menus and the notification's Mute button each read your state and write it all back as one key. Two writers at once (two devices, two tabs) can put back the other's old value. If a mute did not stick, change it again.
-- **Open WebUI 0.13.0's pages.** The menu items are found by the structure and icons of Open WebUI 0.13.0's menus, not by their text (they are translated). A later version that draws them differently gets no items, and the console says once which menu it did not recognise. `e2e/` checks this contract against the pinned version. The same holds for the side chat's panel: the navbar's Tabs button (its one button with `aria-expanded` and no menu) and a tab's `chat-panel-<id>` element. A version that draws them differently still opens the parent chat, but not its sheet.
+- **Open WebUI 0.13's pages.** The menu items are found by the structure and icons of Open WebUI 0.13's menus, not by their text (they are translated). A later version that draws them differently gets no items, and the console says once which menu it did not recognise. `e2e/` checks this contract against the pinned version. The same holds for the side chat's panel: the navbar's Tabs button (its one button with `aria-expanded` and no menu) and a tab's `chat-panel-<id>` element. A version that draws them differently still opens the parent chat, but not its sheet.
 - **Channel pushes wait for the socket to drop.** While any Open WebUI page of yours is connected (a tab left open, a phone's background page until the system cuts its connection), Open WebUI publishes no channel event for you, so there is no push for it. It is Open WebUI's rule, not this function's; `e2e/` checks it.
 - **Safari tabs** get nothing ([iPhone and iPad](#iphone-and-ipad)).
 - **A push the push service accepted is its to deliver.** If the device's own connection to it is not up yet (seen once on a freshly reset Android Chrome), the notification comes late or not at all; the function is not told and sends nothing again.
@@ -349,13 +349,15 @@ Each part is separate:
 
 - `tests/` (pytest): the function's payload (never the reply or the message text), which events are sent (chat replies, channel messages), and a real encrypted send to a local push service. `uv run --with-requirements requirements-dev.txt pytest -q tests`
 - `web/*.test.js`, `examples/cloudflare-worker/*.test.js` (`node --test`): the service worker, the page script and the Worker, in sandboxes.
-- `e2e/`: Google Chrome against the real push service (FCM), the Worker example under `wrangler dev` and a throwaway Open WebUI 0.13.0. It needs Google Chrome (Chromium has no push service), Docker, `bunx` and outbound internet, and an `openclaw_pipe.py` build for the OpenClaw case ([the Pipe repo](https://github.com/Eliav2/openclaw-openwebui-integration)):
+- `e2e/`: Google Chrome against the real push service (FCM), the Worker example under `wrangler dev` and a throwaway Open WebUI 0.13.5 (`OWUI_IMAGE` sets another). CI runs it on every pull request (the `e2e` job, a GitHub-hosted runner). It needs Google Chrome (Chromium has no push service), Docker, `bunx` and outbound internet, and an `openclaw_pipe.py` build for the OpenClaw case ([the Pipe repo](https://github.com/Eliav2/openclaw-openwebui-integration)):
 
   ```bash
   e2e/stack.sh up /tmp/web-push-e2e openclaw_pipe.py
   E2E_RUN=/tmp/web-push-e2e WEB_PUSH_E2E=1 xvfb-run -a uv run --with playwright==1.64.0 --with pytest pytest -q e2e/test_web_push_e2e.py
   e2e/stack.sh down /tmp/web-push-e2e
   ```
+
+  The tests that need a real push first check that this host reaches Google's push service (`android.clients.google.com`, `mtalk.google.com:5228`, `fcm.googleapis.com`); if not, they fail at once and say which, and the rest still run.
 
 - **Pictures:** `docs/screenshots.py` takes the Open WebUI pictures in `docs/img/` from the same e2e stack, with made-up chats ([`docs/fixtures/`](./docs/fixtures)):
 

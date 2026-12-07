@@ -115,6 +115,25 @@ test("a screen that shows the panel: only the tab is selected, the Tabs button i
   assert.deepEqual(p.state.clicks, ["side-tab"]);
 });
 
+// Open WebUI 0.13.5 reads a view saved with a "side" tab as a "chat" tab naming its parent (Tabs/tabs.ts
+// normalizeChatTab) and saves it back that way; a side chat it opens is saved so from the start.
+const SIDE_TABS_0135 = [{ id: MAIN_TAB, kind: "chat" }, { id: TAB, kind: "chat", chatId: SIDE, chatNumber: 1, parentChatId: PARENT }];
+
+test("Open WebUI 0.13.5's side tab (a chat tab naming its parent): the sheet is opened on it", async () => {
+  const p = page({ panel: "sheet", tabs: SIDE_TABS_0135, activeId: MAIN_TAB });
+  await p.sandbox.ocPushReady;
+  await until(() => p.state.selected === TAB);
+  assert.deepEqual(p.state.clicks, ["tabs-button", "side-tab"]);
+});
+
+test("a chat tab of that chat that names no parent is not its side tab: nothing is pressed", async () => {
+  const p = page({ panel: "sheet", tabs: [{ id: MAIN_TAB, kind: "chat" }, { id: TAB, kind: "chat", chatId: SIDE }], activeId: MAIN_TAB });
+  await p.sandbox.ocPushReady;
+  await until(() => p.location.search === "");
+  await settle();
+  assert.deepEqual(p.state.clicks, []);
+});
+
 test("no side tab for that chat in the saved view: nothing is pressed, the parameter still goes", async () => {
   const p = page({ panel: "sheet", tabs: [{ id: MAIN_TAB, kind: "chat" }] });
   await p.sandbox.ocPushReady;
