@@ -50,6 +50,9 @@ LABEL_DOT = "."   # a bare name (no dot) is no public host
 # Open WebUI 0.13's chat_view_state contract (models/chat_views.py PanelTab.kind): a side chat
 # (/btw) sits in its parent's saved view as a tab of this kind, naming the side chat in chatId.
 SIDE_TAB_KIND = "side"
+# Open WebUI 0.13.5 saves it as a chat tab naming its parent (parentChatId), and rewrites a view saved
+# with a side tab that way when it reads it (Tabs/tabs.ts normalizeChatTab).
+CHAT_TAB_KIND = "chat"
 # The parent's URL names the side chat in this query parameter: oc-push.js opens the panel on its tab.
 SIDE_PARAM = "oc-side"
 # Written into the user's own state (push_problem) when nothing can be sent; the page shows it.
@@ -311,6 +314,14 @@ def parse_subscriptions(raw) -> list:
     return [s for s in subs if isinstance(s, dict) and s.get("endpoint") and (s.get("keys") or {}).get("p256dh")]
 
 
+def _side_tab_of(tab: dict, chat_id: str, parent: str) -> bool:
+    """Whether a tab of the parent's saved view is the side chat's: a side tab (0.13.0) or a chat tab
+    naming the parent (0.13.5). A chat tab naming no parent (a fork opened beside it) is not."""
+    if tab.get("chatId") != chat_id:
+        return False
+    return tab.get("kind") == SIDE_TAB_KIND or (tab.get("kind") == CHAT_TAB_KIND and tab.get("parentChatId") == parent)
+
+
 def should_send(event: dict, pipe_prefixes: list, channel_push: bool = True) -> bool:
     """`chat.finished` and, while `channel_push` is on (valve CHANNEL_PUSH), `channel.message`. For an
     OpenClaw model, only the Pipe's own `chat.finished`: Open WebUI's fires when the chat request
@@ -536,7 +547,7 @@ class Event:
         async with get_async_db() as db:
             view = await ChatViewStates.get(user_id, parent, db) or {}
         tabs = (view.get("panels") or {}).get("tabs") or []
-        return parent if any(t.get("kind") == SIDE_TAB_KIND and t.get("chatId") == chat.id for t in tabs) else ""
+        return parent if any(_side_tab_of(t, chat.id, parent) for t in tabs) else ""
 
     @staticmethod
     async def _muted_folder(raw, chat, user_id: str):

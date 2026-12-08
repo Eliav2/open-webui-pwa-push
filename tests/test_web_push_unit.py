@@ -527,6 +527,22 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         # ?oc-side names the side chat: on a phone the page opens the panel sheet on its tab.
         self.assertEqual((payload["url"], payload["chat_id"]), ("/c/p1?oc-side=c1", "c1"))
 
+    async def test_a_side_chat_in_open_webui_0_13_5s_view_opens_its_parent(self):
+        """Open WebUI 0.13.5 saves a side chat's tab as a chat tab naming its parent (Tabs/tabs.ts normalizeChatTab),
+        and rewrites a view saved with a side tab that way when it reads it."""
+        self.chat_json["originalChatId"] = "p1"
+        self.views[("u1", "p1")] = {"panels": {"tabs": [
+            {"id": "t1", "kind": "chat", "chatId": "c1", "chatNumber": 1, "parentChatId": "p1"}]}}
+        await self.fn.event(finished(), __id__="web_push")
+        self.assertEqual(self.sent_payload()["url"], "/c/p1?oc-side=c1")
+
+    async def test_a_chat_tab_naming_no_parent_is_not_a_side_tab(self):
+        """A fork opened as a chat tab of its parent names no parentChatId: it opens itself."""
+        self.chat_json["originalChatId"] = "p1"
+        self.views[("u1", "p1")] = {"panels": {"tabs": [{"id": "t1", "kind": "chat", "chatId": "c1"}]}}
+        await self.fn.event(finished(), __id__="web_push")
+        self.assertEqual(self.sent_payload()["url"], "/c/c1")
+
     async def test_a_fork_or_clone_opens_itself(self):
         """A fork or a clone also names its originalChatId, but is a chat of its own: no side tab for it."""
         self.chat_json["originalChatId"] = "p1"

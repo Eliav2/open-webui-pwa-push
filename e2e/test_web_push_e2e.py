@@ -17,6 +17,7 @@ import http.server
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -86,6 +87,28 @@ def owui():
     return token
 
 
+FOLDERS_MADE = []   # (token, folder id): a test's folders, deleted after it
+
+
+def make_folder(token, name, parent_id=None):
+    """A folder for this test only: a stack used before keeps none of its tests' folders (the sidebar would grow with
+    every run, and its last folders' menus open below the window)."""
+    folder = api("/api/v1/folders/", {"name": name, **({"parent_id": parent_id} if parent_id else {})}, token)
+    FOLDERS_MADE.append((token, folder["id"]))
+    return folder
+
+
+@pytest.fixture(autouse=True)
+def folders_go():
+    yield
+    while FOLDERS_MADE:   # the last made first: a folder inside another before it
+        token, fid = FOLDERS_MADE.pop()
+        try:
+            api(f"/api/v1/folders/{fid}", token=token, method="DELETE")
+        except urllib.error.HTTPError:
+            pass   # gone with the folder it was in
+
+
 def new_chat(token, model, title):
     """A saved chat with a user message and the assistant message to answer it."""
     u, a = str(uuid.uuid4()), str(uuid.uuid4())
@@ -126,9 +149,16 @@ def subscriptions(token, page):
     return [s for s in json.loads(state(token).get("subscriptions") or "[]") if s.get("device") == device]
 
 
-DECISIONS = """(() => { window.ocPushSeen = []; navigator.serviceWorker.addEventListener('message',
-  (e) => { if (e.data && e.data.type === 'oc-push') window.ocPushSeen.push(e.data); });
-  navigator.serviceWorker.startMessages(); })();"""
+# The service worker's decisions this tab was told of, kept across its loads: the page may reload by itself (into a
+# chat's fresh copy, oc-push.js reloadFresh) between a decision and the test's look at it.
+SEEN_KEY = "ocE2eSeen"
+DECISIONS = f"""(() => {{ let seen = [];
+  try {{ seen = JSON.parse(sessionStorage.getItem('{SEEN_KEY}') || '[]'); }} catch (_) {{}}
+  window.ocPushSeen = seen;
+  navigator.serviceWorker.addEventListener('message', (e) => {{ if (!e.data || e.data.type !== 'oc-push') return;
+    window.ocPushSeen.push(e.data);
+    try {{ sessionStorage.setItem('{SEEN_KEY}', JSON.stringify(window.ocPushSeen)); }} catch (_) {{}} }});
+  navigator.serviceWorker.startMessages(); }})();"""
 NOTES = "async () => (await (await navigator.serviceWorker.ready).getNotifications()).map(n => ({title: n.title, body: n.body, tag: n.tag, url: n.data && n.data.url, icon: n.icon, badge: n.badge}))"
 CLEAR = "async () => (await (await navigator.serviceWorker.ready).getNotifications()).forEach(n => n.close())"
 
@@ -292,6 +322,27 @@ def push_connection_live(ctx, origin):
         tab.close()
 
 
+# Google's push service, as Chrome and the function reach it: Chrome registers (android.clients.google.com) and keeps
+# its push connection (mtalk.google.com:5228), the function sends (fcm.googleapis.com). Unreachable, a test that needs
+# a real push waits out every one of its state waits (minutes each): it fails at once instead, saying why.
+PUSH_SERVICE = (("android.clients.google.com", 443), ("mtalk.google.com", 5228), ("fcm.googleapis.com", 443))
+PUSH_PROBE_S = 10   # a TCP connect to each: the probe's own limit, not a wait for push
+
+
+@pytest.fixture(scope="module")
+def push_service():
+    """A precondition of the tests that need a real push: this host reaches Google's push service."""
+    down = []
+    for host, port in PUSH_SERVICE:
+        try:
+            socket.create_connection((host, port), timeout=PUSH_PROBE_S).close()
+        except OSError as e:
+            down.append(f"{host}:{port} ({e})")
+    if down:
+        pytest.fail("the push service is unreachable from this host: " + ", ".join(down) + ". The real-push tests need "
+                    "outbound access to Google's push service (FCM); the others run without it.", pytrace=False)
+
+
 @pytest.fixture(scope="module")
 def pw():
     with sync_playwright() as p:
@@ -432,7 +483,7 @@ def test_a_fresh_sign_up_gets_the_offer_without_a_reload(owui, pw):
         ctx.close()
 
 
-def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser):
+def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser, push_service):
     ctx, page = browser
     token = owui
     # 1. The offer appears while the permission is not decided; Enable subscribes.
@@ -513,7 +564,7 @@ def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser):
     assert d["shown"]
 
 
-def test_a_subscription_the_push_service_retired_is_replaced_on_the_next_load(owui, browser):
+def test_a_subscription_the_push_service_retired_is_replaced_on_the_next_load(owui, browser, push_service):
     """A push service can retire a subscription the browser keeps (Chrome still lists it, no
     pushsubscriptionchange). The function then drops it and remembers its fingerprint in `gone`
     (GoneTests; the round trip with a real 410); the page's next load replaces it instead of saving
@@ -583,7 +634,7 @@ def owui_icon():
     return f"data:{res.headers.get_content_type()};base64," + base64.b64encode(res.read()).decode()
 
 
-def test_preview_reply_mute_and_the_bell(owui, browser):
+def test_preview_reply_mute_and_the_bell(owui, browser, push_service):
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
@@ -712,7 +763,7 @@ def muted_log(since, text):
         time.sleep(0.3)   # a poll of the container's log, never a wait for time
 
 
-def test_one_notification_per_chat_and_the_folder_mute(owui, browser):
+def test_one_notification_per_chat_and_the_folder_mute(owui, browser, push_service):
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
@@ -735,8 +786,10 @@ def test_one_notification_per_chat_and_the_folder_mute(owui, browser):
     page.evaluate(CLEAR)
 
     # B. Folder mute. A chat in folder Child, which is inside folder Parent.
-    parent = api("/api/v1/folders/", {"name": "Parent"}, token)["id"]
-    child = api("/api/v1/folders/", {"name": "Child", "parent_id": parent}, token)["id"]
+    # Names of their own: Open WebUI refuses a second folder of the same name, as on a stack this test ran on before.
+    p_name, c_name = "Parent " + uuid.uuid4().hex[:4], "Child " + uuid.uuid4().hex[:4]
+    parent = make_folder(token, p_name)["id"]
+    child = make_folder(token, c_name, parent)["id"]
     q_chat, _ = new_chat(token, "stub", "Chat Q")
     api(f"/api/v1/chats/{q_chat}/folder", {"folder_id": child}, token)
     before = state(token)["subscriptions"]
@@ -763,7 +816,7 @@ def test_one_notification_per_chat_and_the_folder_mute(owui, browser):
     bell.wait_for(timeout=WAIT_MS)
     bell.click()
     page.get_by_role("menuitem", name="Mute folder always").click()
-    page.wait_for_function("() => document.getElementById('oc-push-bell').title === 'Muted (folder Child)'", timeout=WAIT_MS)
+    page.wait_for_function("(t) => document.getElementById('oc-push-bell').title === t", arg=f"Muted (folder {c_name})", timeout=WAIT_MS)
     v = state(token)
     assert json.loads(v["folder_mutes"]) == {child: 0} and v["subscriptions"] == before
     other()
@@ -774,12 +827,12 @@ def test_one_notification_per_chat_and_the_folder_mute(owui, browser):
     answer_and_check(parent)
     page.bring_to_front()
     page.goto(f"{BASE}/c/{q_chat}")
-    page.wait_for_function("() => document.getElementById('oc-push-bell')?.title === 'Muted (folder Parent)'", timeout=WAIT_MS)
+    page.wait_for_function("(t) => document.getElementById('oc-push-bell')?.title === t", arg=f"Muted (folder {p_name})", timeout=WAIT_MS)
     bell.click()
-    assert "(by Parent)" in page.locator("#oc-push-mute-menu").inner_text()
+    assert f"(by {p_name})" in page.locator("#oc-push-mute-menu").inner_text()
     if os.environ.get("E2E_SHOTS"):
         page.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "web-push-folder-mute.png"))
-    page.get_by_role("menuitem", name="Unmute folder Parent").click()
+    page.get_by_role("menuitem", name=f"Unmute folder {p_name}").click()
     page.wait_for_function("() => document.getElementById('oc-push-bell').title === 'Notifications on'", timeout=WAIT_MS)
     assert json.loads(state(token)["folder_mutes"]) == {}
     other()
@@ -794,7 +847,7 @@ def read(page, chat_id):
     return sorted(n["tag"] for n in page.evaluate(NOTES))
 
 
-def test_opening_a_chat_clears_its_notifications(owui, browser):
+def test_opening_a_chat_clears_its_notifications(owui, browser, push_service):
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
@@ -842,7 +895,7 @@ def unread(token, chat_id):
     return c.get("last_read_at") is None or c["updated_at"] > c["last_read_at"]
 
 
-def test_mark_as_read_from_the_notification(owui, browser):
+def test_mark_as_read_from_the_notification(owui, browser, push_service):
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
@@ -930,7 +983,8 @@ def test_a_tap_opens_the_chat_without_a_reload(owui, browser):
 
 def side_chat(token, parent, question):
     """An Open WebUI 0.13 side chat (/btw) as its panel saves one: a chat of its own naming the parent, plus a
-    side tab for it in the user's saved view of the parent (the shape of a real one, read from a live row)."""
+    tab for it in the user's saved view of the parent. The tab is 0.13.5's: a chat tab naming its parent (Tabs/tabs.ts;
+    0.13.5 rewrites an older "side" tab so when it reads the view, which oc-push.js and the function also take)."""
     u, msg = str(uuid.uuid4()), str(uuid.uuid4())
     msgs = {u: {"id": u, "role": "user", "content": question, "parentId": None, "childrenIds": [msg]},
             msg: {"id": msg, "role": "assistant", "content": "", "parentId": u, "childrenIds": [], "model": "stub"}}
@@ -940,13 +994,13 @@ def side_chat(token, parent, question):
     tab = str(uuid.uuid4())
     api(f"/api/v1/chats/{parent}/view", {"state": {"schemaVersion": 1, "selectedTerminalId": None, "panels": {
         "tabs": [{"id": "main-chat", "kind": "chat", "label": "Chat"},
-                 {"id": tab, "kind": "side", "label": question, "chatId": side, "sideChatNumber": 1}],
+                 {"id": tab, "kind": "chat", "label": question, "chatId": side, "chatNumber": 1, "parentChatId": parent}],
         "activeId": tab, "history": ["main-chat"], "groups": [{"id": "default", "tabIds": ["main-chat", tab], "activeId": tab}],
         "activeGroupId": "default", "layout": {"type": "group", "groupId": "default"}}}}, token)
     return side, msg
 
 
-def test_a_side_chats_notification_opens_its_parent_with_the_side_chat_in_the_panel(owui, browser):
+def test_a_side_chats_notification_opens_its_parent_with_the_side_chat_in_the_panel(owui, browser, push_service):
     """A reply in a side chat: the tap opens the parent chat, its panel showing the side chat, not the side
     chat as a chat of its own. Mute, read and reply still act on the side chat."""
     ctx, page = browser
@@ -1006,7 +1060,9 @@ def test_the_page_script_finds_open_webuis_tabs_button_and_tab_by_structure(owui
     found = page.evaluate("(s) => [...document.querySelectorAll(s)].map((b) => b.getAttribute('aria-label'))", selector)
     assert found == ["Tabs"], found
     view = api(f"/api/v1/chats/{parent}/view", None, token, method="GET")
-    tab = next(t for t in view["state"]["panels"]["tabs"] if t["kind"] == "side" and t["chatId"] == side)
+    # The side chat's tab: a side tab (0.13.0) or, as 0.13.5 saves it, a chat tab naming the parent.
+    tab = next(t for t in view["state"]["panels"]["tabs"]
+               if t.get("chatId") == side and (t["kind"] == "side" or t.get("parentChatId") == parent))
     page.locator(selector).click()
     page.locator(f"[id='chat-panel-{tab['id']}']").wait_for(timeout=WAIT_MS)
 
@@ -1045,10 +1101,11 @@ OPEN_SIDEBAR = "[...document.querySelectorAll('button[aria-label^=\"Open Sidebar
 def sidebar_link(page, chat_id):
     """A chat's entry in the sidebar, the sidebar opened. Whether the sidebar starts open is Open
     WebUI's own saved state (localStorage.sidebar), which earlier tests leave either way: waits for
-    the entry or a closed sidebar, then opens it with the button this layout shows."""
+    the entry or a closed sidebar, then opens it with the button this layout shows. The sidebar's entry: Open WebUI
+    0.13.5's home page lists the recent chats too, with links of its own."""
     page.locator("#chat-input").wait_for(timeout=WAIT_MS)   # Open WebUI drawn
-    link = page.locator(f'a[href="/c/{chat_id}"]')
-    page.wait_for_function(f"""(c) => document.querySelector(`a[href="/c/${{c}}"]`)?.checkVisibility()
+    link = page.locator(f'#sidebar a[href="/c/{chat_id}"]')
+    page.wait_for_function(f"""(c) => document.querySelector(`#sidebar a[href="/c/${{c}}"]`)?.checkVisibility()
         || {OPEN_SIDEBAR}.length > 0""", arg=chat_id, timeout=WAIT_MS)
     if not link.is_visible():
         page.locator('button[aria-label^="Open Sidebar"]').filter(visible=True).first.click()
@@ -1136,7 +1193,9 @@ def native_menu(page, trigger_js, arg):
     """Open one of Open WebUI's own ⋯ menus, pressed as a pointer does; returns the menu."""
     # Every menu before it is closed (ours close Open WebUI's when they act).
     page.wait_for_function("() => !document.querySelector('[role=menu]')", timeout=WAIT_MS)
+    # On screen first, as a person sees what they press (a stack used before has more folders than the sidebar shows).
     page.evaluate("""([find, arg]) => { const b = (new Function('arg', 'return ' + find))(arg);
+        b.scrollIntoView({block: 'center'});
         for (const t of ['pointerdown', 'pointerup']) b.dispatchEvent(new PointerEvent(t, {bubbles: true}));
         b.click(); }""", [trigger_js, arg])
     menu = page.locator("[role=menu]").first
@@ -1161,9 +1220,14 @@ def close_menus(page):
 
 
 FOLDER_ROW_TRIGGER = "document.getElementById('folder-' + arg + '-button').querySelector('button[aria-haspopup]')"
-CHAT_TRIGGER = """(() => { let box = document.querySelector('a[href="/c/' + arg + '"]'), b = null;
+CHAT_TRIGGER = """(() => { let box = document.querySelector('#sidebar a[href="/c/' + arg + '"]'), b = null;
     while (box && !(b = box.querySelector('button[aria-haspopup]'))) box = box.parentElement; return b; })()"""
 ITEMS = "(m) => [...m.querySelectorAll('.app-dropdown-menu > button[role=menuitem]')].map(b => b.textContent.trim())"
+# Open WebUI 0.13.5's own folder menu, as the stack's admin sees it (FolderMenu.svelte), and with ours after its
+# "Mark all as read".
+FOLDER_MENU = ["New Chat", "New Note", "Create Folder", "Edit", "Share", "Export", "Mark all as read", "Delete"]
+FOLDER_MENU_WITH_MUTE = FOLDER_MENU[:FOLDER_MENU.index("Mark all as read") + 1] + ["Mute folder"] \
+    + FOLDER_MENU[FOLDER_MENU.index("Mark all as read") + 1:]
 
 
 NO_SUBSCRIPTIONS = "[]"   # the function's default for the subscriptions valve
@@ -1178,7 +1242,7 @@ def test_a_real_tap_on_a_folders_menu_is_seen_on_a_phone(owui, pw):
     menu opens. The page script must know it is that folder's menu, or "Mute folder" never comes.
     A mouse lands on the button, and the other tests press the button itself."""
     token = owui
-    folder = api("/api/v1/folders/", {"name": "Tap " + uuid.uuid4().hex[:4]}, token)["id"]
+    folder = make_folder(token, "Tap " + uuid.uuid4().hex[:4])["id"]
     chat, _ = new_chat(token, "stub", "Chat Tap")
     api(f"/api/v1/chats/{chat}/folder", {"folder_id": folder}, token)
     # Mute is offered only to a user with a device that gets pushes (oc-push.js hasDevices). This
@@ -1218,8 +1282,7 @@ def test_a_real_tap_on_a_folders_menu_is_seen_on_a_phone(owui, pw):
         assert menu.evaluate("(m) => m.dataset.ocPush") == "seen"
         # The contract is known at once; the items come once the user's folders are read (a request).
         menu.locator("[data-oc-push-item=mute]").wait_for(timeout=WAIT_MS)
-        assert menu.evaluate(ITEMS) == ["New Chat", "Create Folder", "Mark all as read", "Mute folder",
-                                        "Edit", "Export", "Delete"]
+        assert menu.evaluate(ITEMS) == FOLDER_MENU_WITH_MUTE
     finally:
         ctx.close()
         put_state(token, {"subscriptions": saved})
@@ -1233,7 +1296,7 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
     page.bring_to_front()
     page.set_viewport_size({"width": 1280, "height": 844})
     name = "מסמכים חשובים של הבית והמשפחה " + uuid.uuid4().hex[:4]   # long, right to left
-    folder = api("/api/v1/folders/", {"name": name}, token)["id"]
+    folder = make_folder(token, name)["id"]
     g_chat, _ = new_chat(token, "stub", "Chat G")
     api(f"/api/v1/chats/{g_chat}/folder", {"folder_id": folder}, token)
     page.goto(BASE + "/")
@@ -1253,7 +1316,7 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
         item.wait_for(timeout=WAIT_MS)
         items = menu.evaluate(ITEMS)
         assert items.index("Mute folder") == items.index("Mark all as read") + 1, items
-        assert [i for i in items if i != "Mute folder"] == ["New Chat", "Create Folder", "Mark all as read", "Edit", "Export", "Delete"], items
+        assert items == FOLDER_MENU_WITH_MUTE, items
         assert item.evaluate("(b) => b.className === b.previousElementSibling.className")
         # Open WebUI redraws the menu while it is open: ours comes back.
         menu.evaluate("(m) => m.querySelectorAll('[data-oc-push-item]').forEach(e => e.remove())")
@@ -1289,9 +1352,9 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
         # The chat's ⋯ in the sidebar: "Mute notifications" after Mark as read; it opens the mute menu with the folder.
         page.goto(BASE + "/")
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        if not page.locator(f'a[href="/c/{g_chat}"]').is_visible():
+        if not page.locator(f'#sidebar a[href="/c/{g_chat}"]').is_visible():
             row.locator("button[aria-expanded]").first.click()
-        page.locator(f'a[href="/c/{g_chat}"]').wait_for(timeout=WAIT_MS)
+        page.locator(f'#sidebar a[href="/c/{g_chat}"]').wait_for(timeout=WAIT_MS)
         menu = native_menu(page, CHAT_TRIGGER, g_chat)
         shot(page, "web-push-g-chat-menu")
         item = menu.locator("[data-oc-push-item=mute]")
@@ -1308,12 +1371,12 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
         page.wait_for_function(f"() => window.ocPushMuted?.id === {json.dumps(g_chat)}", timeout=WAIT_MS)
         assert abs(json.loads(state(token)["mutes"])[g_chat] - (time.time() + 3600)) < 60
         # Moved to another folder: the chat's menu offers the new folder, not the one it was in.
-        second = api("/api/v1/folders/", {"name": "Second " + uuid.uuid4().hex[:4]}, token)
+        second = make_folder(token, "Second " + uuid.uuid4().hex[:4])
         api(f"/api/v1/chats/{g_chat}/folder", {"folder_id": second["id"]}, token)
         page.wait_for_timeout(MENU_DRAWN_WAIT_MS)
-        if not page.locator(f'a[href="/c/{g_chat}"]').count():   # the sidebar redrew it into the new folder
+        if not page.locator(f'#sidebar a[href="/c/{g_chat}"]').count():   # the sidebar redrew it into the new folder
             page.locator(f'#folder-{second["id"]}-button button[aria-expanded]').first.click()
-            page.locator(f'a[href="/c/{g_chat}"]').wait_for(timeout=WAIT_MS)
+            page.locator(f'#sidebar a[href="/c/{g_chat}"]').wait_for(timeout=WAIT_MS)
         menu = native_menu(page, CHAT_TRIGGER, g_chat)
         menu.locator("[data-oc-push-item=mute]").click()
         mm.wait_for(timeout=WAIT_MS)
@@ -1348,7 +1411,7 @@ def test_the_mute_menu_on_top_with_a_gutter_and_the_day(owui, browser):
     page.set_viewport_size({"width": 1280, "height": 844})
     g_chat, _ = new_chat(token, "stub", "Chat H")
     # A long folder name makes the menu's items long (on a phone the menu was flush with the left edge then).
-    long_folder = api("/api/v1/folders/", {"name": "תיקייה עם שם ארוך מאוד של פרויקט הבית " + uuid.uuid4().hex[:4]}, token)["id"]
+    long_folder = make_folder(token, "תיקייה עם שם ארוך מאוד של פרויקט הבית " + uuid.uuid4().hex[:4])["id"]
     api(f"/api/v1/chats/{g_chat}/folder", {"folder_id": long_folder}, token)
     mm = page.locator("#oc-push-mute-menu")
     broken = []   # all three are checked, so a run names each one that breaks
@@ -1417,8 +1480,15 @@ def test_the_mute_menu_on_top_with_a_gutter_and_the_day(owui, browser):
 OFFLINE_CACHES = "() => caches.keys()"
 
 
+# The message box takes what is typed: the chat's open read is answered, and the box is not locked (oc-push.js locks it,
+# "Updating…", while the chat on screen is its kept copy, and until the page unloads when it reloads into the fresh one).
+# Keys pressed into a locked box are lost.
+BOX_TAKES_TEXT = """() => { const b = document.getElementById('chat-input'), c = location.pathname.match(/^[/]c[/]([^/]+)/)?.[1];
+    return !!b && !b.closest('form')?.inert && (!c || window.ocPushKept?.reading[c] === 0); }"""
+
+
 def warm(page, chat):
-    """The chat opened online under the service worker, so its reads and files are kept."""
+    """The chat opened online under the service worker, so its reads and files are kept; its box takes text."""
     page.goto(f"{BASE}/c/{chat}")
     controlled(page)
     page.reload()   # the first load ran before the worker controlled the page
@@ -1427,6 +1497,7 @@ def warm(page, chat):
         for (const k of ks.filter((k) => k.startsWith('oc-api-')))
             if (await (await caches.open(k)).match(location.origin + '/api/v1/chats/' + c)) return true;
         return false; })""", chat)
+    page.wait_for_function(BOX_TAKES_TEXT, timeout=WAIT_MS)
 
 
 def test_offline_open_shows_the_chat_read_last(owui, browser):
@@ -1551,15 +1622,14 @@ def test_the_error_page_after_a_network_change_reloads_once_into_the_chat(owui, 
     chat, _ = new_chat(owui, "stub", "Chat Network Change")
     opened(page, chat)
     failed = []
+    loads, stop = page_loads(page)
     def fail_once(route):
-        # The first load's request fails: the page's own, or (offline open on) the service
-        # worker's and the one retry it makes.
-        mine = [k for k in failed if k == bool(route.request.service_worker)]
-        if len(mine) >= (CUT_ATTEMPTS if route.request.service_worker else 1):
+        # Every request for the file while the first load runs fails: the page's own (its preload and its import, which
+        # Chrome may send apart), the service worker's and the one retry it makes. The next load's go through.
+        if len(loads) > 1:
             return route.continue_()
         failed.append(bool(route.request.service_worker))
         route.abort("internetdisconnected")   # what ERR_NETWORK_CHANGED does to the import
-    loads, stop = page_loads(page)
     page.evaluate(DROP_APP_FILE)
     ctx.route(APP_FILE, fail_once)
     try:
@@ -1573,8 +1643,22 @@ def test_the_error_page_after_a_network_change_reloads_once_into_the_chat(owui, 
         stop()
 
 
-BOOT_READS = ("**/api/v1/users/user/settings", "**/api/v1/chats/?page=1", "**/api/v1/chats/pinned")
+CHAT_LIST_PATH = "/api/v1/chats/"
+FIRST_PAGE = ["1"]
+SHORT_LIST = "limit"
+
+
+def chat_list_read(url):
+    """The sidebar's read of the chat list's first page (chatList.ts). Open WebUI 0.13.5 adds its view's query
+    after the page, and its home page reads a short list of its own (limit=5): not that one."""
+    u = urllib.parse.urlsplit(url)
+    q = urllib.parse.parse_qs(u.query)
+    return u.path == CHAT_LIST_PATH and q.get("page") == FIRST_PAGE and SHORT_LIST not in q
+
+
+BOOT_READS = ("**/api/v1/users/user/settings", chat_list_read, "**/api/v1/chats/pinned")
 PINNED_PATH = "/api/v1/chats/pinned"
+CONTEXT_GONE = "Execution context was destroyed"   # Playwright's word for a page that unloaded under an evaluate
 KEPT_APP = "oc-shell-v1"   # oc-sw.js SHELL
 NO_API_CACHES = "() => caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith('oc-api-')).map((k) => caches.delete(k))))"
 
@@ -2342,7 +2426,7 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
     first read after its own reload was answered from the kept copy again, "Updating…" came back, and the 8 s stop reloaded again,
     about every 9 s for good. Once: the one reload for the fresh copy; afterwards no mark, no more loads."""
     token = owui
-    fid = api("/api/v1/folders/", {"name": "Folder " + uuid.uuid4().hex[:6]}, token)["id"]
+    fid = make_folder(token, "Folder " + uuid.uuid4().hex[:6])["id"]
     a, b = long_chat(token, "Chat Tab A"), long_chat(token, "Chat Tab B")
     for c in (a, b):
         api(f"/api/v1/chats/{c}/folder", {"folder_id": fid}, token)
@@ -2405,7 +2489,7 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
 def folder_with_tabs(token, titles, active=0):
     """A folder holding long-ish chats, opened as the folder's chat tabs (a desktop's tabs view); returns (folder, [chat ids]).
     The chat's own view state is the folder's: Open WebUI 0.13.5 opens a chat in a folder as one of its tabs."""
-    fid = api("/api/v1/folders/", {"name": "Folder " + uuid.uuid4().hex[:6]}, token)["id"]
+    fid = make_folder(token, "Folder " + uuid.uuid4().hex[:6])["id"]
     chats = [new_chat(token, "stub", title)[0] for title in titles]
     for c in chats:
         api(f"/api/v1/chats/{c}/folder", {"folder_id": fid}, token)
@@ -2545,8 +2629,14 @@ def test_a_sign_out_drops_the_kept_chats(owui, pw):
 def worker_offline(value):
     """The stack Worker's OFFLINE var, the Worker restarted with it (stack.sh offline)."""
     note("worker", f"OFFLINE={value}: restarting")
-    subprocess.run(["bash", os.path.join(HERE, "stack.sh"), "offline", os.environ["E2E_RUN"], value],
-                   check=True, capture_output=True, timeout=WAIT_MS / 1000)
+    try:
+        subprocess.run(["bash", os.path.join(HERE, "stack.sh"), "offline", os.environ["E2E_RUN"], value],
+                       check=True, capture_output=True, timeout=WAIT_MS / 1000)
+    except subprocess.CalledProcessError as e:
+        # Why the restart failed: the script's own words and the Worker's log.
+        print("stack.sh offline:", e.stderr.decode(errors="replace"), e.stdout.decode(errors="replace"))
+        print("wrangler.log:", open(os.path.join(os.environ["E2E_RUN"], "wrangler.log")).read()[-DIAG_CHARS:])
+        raise
     note("worker", f"OFFLINE={value}: up")
     assert f'OFFLINE_SETTING = "{value}"' in urllib.request.urlopen(BASE + "/oc-sw.js", timeout=30).read().decode()
 
@@ -2594,7 +2684,12 @@ def old_worker_busy(owui, pw, hold):
         until(lambda: status.get(NEW_VERSION_ID) == "installed", past=("activating", "activated", "redundant"))
         page.evaluate("() => navigator.serviceWorker.controller.postMessage({type: 'oc-e2e-fetch-go'})")
         assert page.evaluate("() => window.ocE2eHeld") == "go"
-        until(lambda: status.get(NEW_VERSION_ID) == "activated", past=("redundant",))
+        try:
+            until(lambda: status.get(NEW_VERSION_ID) == "activated", past=("redundant",))
+        except AssertionError:
+            # What the old worker (still the page's) is busy with besides the held event.
+            print("old worker in flight:", page.evaluate(INFLIGHT_ASK, INFLIGHT_WAIT_MS))
+            raise
     finally:
         ctx.close()
         worker_offline("1")
@@ -2836,6 +2931,7 @@ def signed_in(ctx, token):
 
 def type_draft(page, chat, text):
     """Typed with the keyboard, then held until Open WebUI has saved it as the chat's draft."""
+    page.wait_for_function(BOX_TAKES_TEXT, timeout=WAIT_MS)
     page.locator("#chat-input").click()
     page.keyboard.type(text)
     page.wait_for_function(f"(c) => ({OWUI_DRAFT})(c).includes({json.dumps(text)})", arg=chat, timeout=WAIT_MS)
@@ -2898,9 +2994,13 @@ def test_a_draft_outlives_a_reload(owui, browser):
 
 
 # Every WebSocket the page opens (Open WebUI's socket.io among them), so a test can drop the connection.
-KEEP_SOCKETS = """(() => { const W = window.WebSocket; window.ocTestSockets = [];
-  window.WebSocket = function (...a) { const w = new W(...a); window.ocTestSockets.push(w); return w; };
-  window.WebSocket.prototype = W.prototype; Object.assign(window.WebSocket, W); })();"""
+# Socket.IO over the WebSocket (Engine.IO message "4" + Socket.IO packet type): "40" the server's namespace connect (the
+# socket can take events from then on), "42" an event, "43" the answer to one sent with an ack id.
+SIO_CONNECTED, SIO_EVENT, SIO_ACK = "40", "42", "43"
+KEEP_SOCKETS = f"""(() => {{ const W = window.WebSocket; window.ocTestSockets = [];
+  window.WebSocket = function (...a) {{ const w = new W(...a); window.ocTestSockets.push(w);
+    w.addEventListener('message', (e) => {{ if (String(e.data).startsWith('{SIO_CONNECTED}')) w.ocConnected = true; }}); return w; }};
+  window.WebSocket.prototype = W.prototype; Object.assign(window.WebSocket, W); }})();"""
 DROP_SOCKETS = "() => window.ocTestSockets.forEach((w) => w.close())"
 
 
@@ -3082,6 +3182,7 @@ def settled_none_sent(page, token, chat, want):
 
 
 def send(page, text):
+    page.wait_for_function(BOX_TAKES_TEXT, timeout=WAIT_MS)
     page.locator("#chat-input").focus()
     page.keyboard.type(text)
     page.keyboard.press("Enter")
@@ -3130,14 +3231,32 @@ def test_a_send_that_fails_on_the_network_waits_and_goes_once(owui, browser):
     page.bring_to_front()
     chat, _ = new_chat(owui, "stub", "Chat Lie-fi " + uuid.uuid4().hex[:6])
     warm(page, chat)
-    page.route("**/api/chat/completions", lambda r: r.abort(SEND_FAILED_ON_NETWORK))
+    cut = []
+    def lie_fi(r):
+        cut.append(r.request.url)
+        r.abort(SEND_FAILED_ON_NETWORK)
+    page.route("**/api/chat/completions", lie_fi)
+    loads, stop = page_loads(page)
     try:
         send(page, "sent on lie-fi")
+        # The message waits above the box. The page shows the failed send, so the network's next sign of life (an answered
+        # read) reloads it; Open WebUI may make no read of its own after the failed send, so the test makes one (a load
+        # already on its way, for a read of Open WebUI's, is the same). That load sends what waits, and fails too. Then the
+        # message waits for the next load, held: no reload again, no send again (each load's send failing reloaded it).
+        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+        try:
+            page.evaluate(f"() => fetch({json.dumps(PINNED_PATH)}).then(() => 0)")
+        except PlaywrightError as e:
+            if CONTEXT_GONE not in str(e):
+                raise
+        page.wait_for_function("(c) => window.ocOutboxHeld === c", arg=chat, timeout=WAIT_MS)
         page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
         page.locator(NOTICE).wait_for(timeout=WAIT_MS)
+        assert (len(loads), len(cut)) == (1, 2), (loads, cut)
         assert user_texts(owui, chat) == ["hi"]
     finally:
         page.unroute("**/api/chat/completions")
+        stop()
     page.reload()
     wait_user_texts(owui, chat, ["hi", "sent on lie-fi"])
     settled_none_sent(page, owui, chat, ["hi", "sent on lie-fi"])
@@ -3319,6 +3438,7 @@ def enabled_device(pw, token):
     """A Chrome profile signed in as `token` with notifications allowed and this device subscribed."""
     ctx, page = own_chrome(pw, token)
     ctx.add_init_script(DECISIONS)
+    ctx.add_init_script(KEEP_SOCKETS)   # in_channel_rooms
     ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
     page.goto(BASE + "/")
     assert ready(page) == "no-permission"
@@ -3343,6 +3463,24 @@ def post(token, channel, content):
 # Open WebUI socket is open, and the shown notifications are read from the registration.
 PARKED = "/manifest.json"
 ALL_DEVICES = []   # the pages of `pair`, for a failure's report
+
+
+# Open WebUI publishes a channel message for no member whose socket is in the channel's room (channels.py
+# send_notification, get_user_ids_from_room). Its page joins them with "user-join" on connect, which asks no answer; the
+# same event with an ack id is answered once the server has put the socket in every room of the user's channels.
+JOIN_ACK = 7041   # an ack id of this test's own, far above the page's (socket.io counts them from 0)
+JOIN_ROOMS = f"""(token) => {{ const w = window.ocTestSockets.find((s) => s.readyState === WebSocket.OPEN && s.ocConnected);
+    w.addEventListener('message', (e) => {{ if (String(e.data).startsWith('{SIO_ACK}{JOIN_ACK}')) window.ocInRooms = true; }});
+    w.send('{SIO_EVENT}{JOIN_ACK}' + JSON.stringify(['user-join', {{auth: {{token}}}}])); }}"""
+
+
+def in_channel_rooms(page, token):
+    """Waits until the page's socket is in its user's channel rooms: from then on Open WebUI counts that user as there."""
+    page.wait_for_function("() => (window.ocTestSockets || []).some((s) => s.readyState === WebSocket.OPEN && s.ocConnected)",
+                           timeout=WAIT_MS)
+    page.evaluate("() => { window.ocInRooms = false; }")
+    page.evaluate(JOIN_ROOMS, token)
+    page.wait_for_function("() => window.ocInRooms === true", timeout=WAIT_MS)
 
 
 def park(ctx, page):
@@ -3381,7 +3519,7 @@ def channel_decisions(page):
 
 
 @pytest.fixture(scope="module")
-def pair(owui, pw):
+def pair(owui, pw, push_service):
     """Two users (the stack's admin `E2E` and `Bea`), each with a subscribed device; Open WebUI told to
     publish channel events (ui.enable_user_webhooks) and to have channels on."""
     cfg = api("/api/v1/auths/admin/config", token=owui)
@@ -3441,11 +3579,13 @@ def test_channel_messages_push_the_other_members_with_no_text_and_open_the_chann
     b_page.bring_to_front()
     b_page.wait_for_function("async () => !(await (await navigator.serviceWorker.ready).getNotifications({tag: 'channel-%s'})).length" % group,
                              timeout=WAIT_MS)
+    in_channel_rooms(b_page, bea)
+    before = channel_decisions(b_page)   # the tab's log keeps the earlier ones (DECISIONS)
     post(owui, group, "while it is open")
     b_chat, b_msg = new_chat(bea, "stub", "Barrier open")
     reply(bea, "stub", b_chat, b_msg)
     seen_for(b_page, b_chat)
-    assert channel_decisions(b_page) == []
+    assert channel_decisions(b_page) == before
     assert channel_notes(b_page) == []
 
     # The kill switch (valve CHANNEL_PUSH): nothing for a channel; a reply to a chat still notifies.

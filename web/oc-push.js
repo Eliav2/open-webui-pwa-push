@@ -214,7 +214,10 @@
   // with an error marked NOT_SAVED_HEADER, and Open WebUI takes its "chat not found" path
   // (it goes to "/"). That navigation, right after the marked read, is put back on the
   // chat's address, and the chat is parked there: a pill says why it is empty, and the
-  // page reloads into the chat when the network is back. Leaving the chat unparks it.
+  // page reloads into the chat when the network is back. Leaving the chat unparks it. Open WebUI
+  // 0.13.5's tabs view then writes "/" back (Tabs.svelte reflects the main chat's address, still "/"
+  // for SvelteKit, with replaceState): while parked, that is put back too. Only a pushState (the
+  // person going elsewhere) leaves the chat.
   const NOT_SAVED_HEADER = "x-oc-not-saved";   // oc-sw.js
   const HOME = "/";
   let notSaved = "";   // the chat whose read was just answered so, its "not found" not yet seen
@@ -733,6 +736,10 @@
   // ?oc-reply this script took off; another navigation) finds it claimed and
   // does nothing. A claim that did not end in the box is given back.
   const claimed = new Set();   // draft ids a run of this page holds or put in the box
+  // Open WebUI 0.13.5 writes its own URL back after the reply is in the box, ?oc-reply included (SvelteKit's
+  // replaceState, twice): a run that finds no draft for a chat whose unsent reply this page put is that reply again.
+  const UNSENT = "unsent";   // oc-sw.js
+  const putFor = new Set();   // chats whose unsent reply this page put in the box
   // A reply waiting for its chat's box (locked while the chat is its kept copy): a
   // reload into the chat's fresh copy (above) keeps its ?oc-reply.
   const replyWaiting = new Map();   // chat -> mode
@@ -760,7 +767,10 @@
   // by the navbar's Tabs button. Both are found by structure, which is Open WebUI's contract here
   // (ChatTabs.svelte, Navbar.svelte, 0.13): the Tabs button is the navbar's one button with aria-expanded
   // and no menu behind it (its label is translated), and a tab's element id is `chat-panel-<tab id>`.
-  const SIDE_PARAM = "oc-side", SIDE_TAB = "side";
+  // Open WebUI 0.13.5 saves the side chat's tab as a chat tab naming its parent (parentChatId), and rewrites a
+  // view saved with a "side" tab that way when it reads it (Tabs/tabs.ts normalizeChatTab): either is the side chat's.
+  const SIDE_PARAM = "oc-side", SIDE_TAB = "side", CHAT_TAB = "chat";
+  const sideTabOf = (t, side, parent) => t.chatId === side && (t.kind === SIDE_TAB || (t.kind === CHAT_TAB && t.parentChatId === parent));
   const TABS_BUTTON = "nav button[aria-expanded]:not([aria-haspopup])";
   const PANEL_WAIT_MS = 15000;
   const ARIA = Object.freeze({ no: "false", yes: "true" });   // an aria-* attribute's two values
@@ -780,7 +790,7 @@
     q.delete(SIDE_PARAM);
     history.replaceState(history.state, "", location.pathname + (q.size ? "?" + q : "") + location.hash);
     const view = await call("/api/v1/chats/" + id + "/view", undefined, OWN_FRESH).catch(() => null);
-    const tab = ((view?.state?.panels?.tabs) || []).find((t) => t.kind === SIDE_TAB && t.chatId === side);
+    const tab = ((view?.state?.panels?.tabs) || []).find((t) => sideTabOf(t, side, id));
     if (!tab) return;
     const el = () => document.getElementById("chat-panel-" + encodeURIComponent(tab.id));
     if (!shown(el())) {
@@ -803,7 +813,7 @@
         if (claimed.has(draft)) return;   // another run has this reply
         claimed.add(draft);
         text = d.text || "";
-      }
+      } else if (mode === UNSENT && putFor.has(id)) return;
     } catch (_) {}
     const box = await new Promise((ok) => {
       const find = () => document.querySelector("#chat-input");
@@ -820,12 +830,16 @@
     if (now && !now.closest("form")?.inert) {
       now.focus();
       if (text) {
+        // The reply replaces what the box holds: Open WebUI 0.13.5 has put the chat's own draft back by now
+        // (0.13.2 did it later), and the reply went in at the caret, before it, as one line with it.
+        window.getSelection?.()?.selectAllChildren(now);
         document.execCommand("insertText", false, text);
         put = now.innerText.includes(text);
       }
     }
     // Dropped only once it is in the box: otherwise it stays on the device, not lost.
     if (put) {
+      if (mode === UNSENT) putFor.add(id);
       await drafts?.delete(key).catch(() => {});
       notice("Your reply was not sent. It is in the message box.");
     } else if (draft !== null) claimed.delete(draft);
@@ -880,16 +894,17 @@
   // or replaceState). Each navigation checks whether the token changed since the
   // last run, and runs again if so.
   const replaceState = history.replaceState;
-  function stayOnChat() {
-    const id = notSaved;
+  const REFLECTED = "replaceState";   // how Open WebUI writes an address it already shows
+  function stayOnChat(how) {
+    const id = notSaved || (how === REFLECTED ? parked : "");
     notSaved = "";
     if (id && location.pathname === HOME) {
       replaceState.call(history, history.state, "", "/c/" + id);
       parked = id;
     } else if (parked !== chatIdNow()) parked = "";
   }
-  const navigated = () => {
-    stayOnChat();
+  const navigated = (how) => {
+    stayOnChat(how);
     wentTo();
     readOnly();
     outboxNow();
@@ -901,11 +916,11 @@
     const orig = history[k];
     history[k] = function (...args) {
       const r = orig.apply(this, args);
-      navigated();
+      navigated(k);
       return r;
     };
   }
-  addEventListener("popstate", navigated);
+  addEventListener("popstate", () => navigated());
 
   // An app left open in the background picks up a new service worker when it
   // comes back to the front (install, skipWaiting, claim), without a reload.
@@ -1367,14 +1382,22 @@
   // Open WebUI's send (one request: the server writes the user message and answers).
   // A network failure ("lie-fi"): its message goes to the outbox, and the page,
   // which shows it as failed, is stale until reloaded. Any other answer from the
-  // network: a chance to send what waits.
+  // network: a chance to send what waits. When the outbox's own send fails on the
+  // network too, the messages wait for the next load (or the person) and the page
+  // is not reloaded again: with reads getting through and sends not, each load's
+  // send failed and reloaded the page again, about once a second (ELI-586).
   let stale = "";            // a chat whose page shows a send that never reached the server
+  let held = "";             // a chat whose outbox's own send failed on this load: no more tries on it
   let sending = null;        // the outbox's own send on its way: {chat, text, done}
   const sendBody = (init) => { try { return typeof init?.body === TEXT ? JSON.parse(init.body) : null; } catch (_) { return null; } };
   async function sendFailed(body) {
     const chat = body?.chat_id, msg = body?.user_message;
     if (!chat || typeof msg?.content !== TEXT || !outboxDb) return;
-    if (sending?.chat === chat) { stale = chat; return; }   // the outbox's own: its entries are still there
+    if (sending?.chat === chat) {   // the outbox's own: its entries are still there
+      stale = held = window.ocOutboxHeld = chat;   // ocOutboxHeld: for tests and tools
+      notice(QUEUED_LIE_FI);
+      return;
+    }
     if ((body.files || msg.files || []).length) return;
     try {
       await add(chat, msg.content, body.parent_id ?? msg.parentId ?? null, msg.models || [body.model].filter(Boolean), document.title);
@@ -1407,7 +1430,7 @@
   let waitingHere = 0, flushing = false;
   async function flush() {
     const chat = chatIdNow();
-    if (!outboxDb || flushing || !navigator.onLine || !chat || parked === chat) return;
+    if (!outboxDb || flushing || !navigator.onLine || !chat || parked === chat || held === chat) return;
     flushing = true;
     try {
       const run = () => flushChat(chat);
