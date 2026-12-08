@@ -68,18 +68,19 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      # The OpenClaw case runs the real Pipe's build (e2e/fake_openclaw_pipe.py loads it).
+      # The OpenClaw case runs the real Pipe's build (e2e/fake_openclaw_pipe.py loads it), at a pinned commit: a push
+      # there does not change this repo's checks. Move it on purpose.
       - uses: actions/checkout@v7
         with:
           repository: Eliav2/openclaw-openwebui-integration
+          ref: 1958c8e09aa0c9eeed776be8867b4d081859c3d4
           path: pipe
       - uses: astral-sh/setup-uv@v10.3.3
       - uses: oven-sh/setup-bun@v2
       - name: A user service manager (stack.sh runs the Worker as a user unit)
         run: |
           sudo loginctl enable-linger "$USER"
-          bus="/run/user/$(id -u)/bus"
-          timeout 60 bash -c "until [ -S $bus ]; do sleep 1; done"
+          sudo systemctl start "user@$(id -u).service"   # returns once the manager is up (Type=notify)
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           echo "E2E_RUN=$RUNNER_TEMP/web-push-e2e" >> "$GITHUB_ENV"
       - name: Stack up
@@ -87,7 +88,7 @@ jobs:
       - name: E2E
         env:
           WEB_PUSH_E2E: "1"
-        run: xvfb-run -a uv run -q --with playwright==1.64.0 --with pytest pytest -q -rfEs e2e/test_web_push_e2e.py
+        run: xvfb-run -a uv run -q --with playwright==1.64.0 --with pytest==9.2.0 pytest -q -rfEs e2e/test_web_push_e2e.py
       - name: Stack logs
         if: failure()
         run: |

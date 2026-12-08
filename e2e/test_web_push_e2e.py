@@ -1658,6 +1658,7 @@ def chat_list_read(url):
 
 BOOT_READS = ("**/api/v1/users/user/settings", chat_list_read, "**/api/v1/chats/pinned")
 PINNED_PATH = "/api/v1/chats/pinned"
+CONTEXT_GONE = "Execution context was destroyed"   # Playwright's word for a page that unloaded under an evaluate
 KEPT_APP = "oc-shell-v1"   # oc-sw.js SHELL
 NO_API_CACHES = "() => caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith('oc-api-')).map((k) => caches.delete(k))))"
 
@@ -2993,8 +2994,9 @@ def test_a_draft_outlives_a_reload(owui, browser):
 
 
 # Every WebSocket the page opens (Open WebUI's socket.io among them), so a test can drop the connection.
-# Socket.IO over the WebSocket: "40" is the server's namespace connect (the socket can take events from then on).
-SIO_CONNECTED = "40"
+# Socket.IO over the WebSocket (Engine.IO message "4" + Socket.IO packet type): "40" the server's namespace connect (the
+# socket can take events from then on), "42" an event, "43" the answer to one sent with an ack id.
+SIO_CONNECTED, SIO_EVENT, SIO_ACK = "40", "42", "43"
 KEEP_SOCKETS = f"""(() => {{ const W = window.WebSocket; window.ocTestSockets = [];
   window.WebSocket = function (...a) {{ const w = new W(...a); window.ocTestSockets.push(w);
     w.addEventListener('message', (e) => {{ if (String(e.data).startsWith('{SIO_CONNECTED}')) w.ocConnected = true; }}); return w; }};
@@ -3237,8 +3239,16 @@ def test_a_send_that_fails_on_the_network_waits_and_goes_once(owui, browser):
     loads, stop = page_loads(page)
     try:
         send(page, "sent on lie-fi")
-        # The page shows the failed send: it reloads once, and that load's own send fails too. Then the message waits
-        # for the next load, held: no reload again, no send again (each load's send failing reloaded it, ELI-586).
+        # The message waits above the box. The page shows the failed send, so the network's next sign of life (an answered
+        # read) reloads it; Open WebUI may make no read of its own after the failed send, so the test makes one (a load
+        # already on its way, for a read of Open WebUI's, is the same). That load sends what waits, and fails too. Then the
+        # message waits for the next load, held: no reload again, no send again (each load's send failing reloaded it).
+        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+        try:
+            page.evaluate(f"() => fetch({json.dumps(PINNED_PATH)}).then(() => 0)")
+        except PlaywrightError as e:
+            if CONTEXT_GONE not in str(e):
+                raise
         page.wait_for_function("(c) => window.ocOutboxHeld === c", arg=chat, timeout=WAIT_MS)
         page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
         page.locator(NOTICE).wait_for(timeout=WAIT_MS)
@@ -3460,8 +3470,8 @@ ALL_DEVICES = []   # the pages of `pair`, for a failure's report
 # same event with an ack id is answered once the server has put the socket in every room of the user's channels.
 JOIN_ACK = 7041   # an ack id of this test's own, far above the page's (socket.io counts them from 0)
 JOIN_ROOMS = f"""(token) => {{ const w = window.ocTestSockets.find((s) => s.readyState === WebSocket.OPEN && s.ocConnected);
-    w.addEventListener('message', (e) => {{ if (String(e.data).startsWith('43{JOIN_ACK}')) window.ocInRooms = true; }});
-    w.send('42{JOIN_ACK}' + JSON.stringify(['user-join', {{auth: {{token}}}}])); }}"""
+    w.addEventListener('message', (e) => {{ if (String(e.data).startsWith('{SIO_ACK}{JOIN_ACK}')) window.ocInRooms = true; }});
+    w.send('{SIO_EVENT}{JOIN_ACK}' + JSON.stringify(['user-join', {{auth: {{token}}}}])); }}"""
 
 
 def in_channel_rooms(page, token):
