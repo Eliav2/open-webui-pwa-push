@@ -87,6 +87,31 @@ function page({ screen = [], server = chatOf(A1, true), path = "/c/" + CHAT, onL
   };
 }
 
+const NEW = "aaaaaaaa-0000-4000-8000-0000000000f1", B2 = "aaaaaaaa-0000-4000-8000-0000000000b2";
+
+test("W8 probe: the screen is AHEAD (a send whose save has not landed: unknown to the server) -> no reload, it would drop the message", async () => {
+  const p = page({ screen: [shown(A1), shown(NEW, true)], server: chatOf(A1, true) });
+  await p.away(60_000);
+  assert.equal(p.reads.length, 1);
+  assert.equal(p.reloads, 0);
+});
+
+test("the screen is ahead and saved, but the server's currentId has not moved yet -> no reload", async () => {
+  const server = chatOf(A1, true);
+  server.chat.history.messages[NEW] = { id: NEW, role: "user", parentId: A1 };
+  const p = page({ screen: [shown(A1), shown(NEW)], server });
+  await p.away(60_000);
+  assert.equal(p.reloads, 0);
+});
+
+test("the screen's last message is on another branch than the server's (the desktop regenerated it) -> reload", async () => {
+  const server = chatOf(A2, true);
+  server.chat.history.messages[B2] = { id: B2, role: "assistant", parentId: U2, done: true };   // the old reply, now a sibling
+  const p = page({ screen: [shown(A1), shown(U2), shown(B2)], server });
+  await p.away(60_000);
+  assert.equal(p.reloads, 1);
+});
+
 test("back from away: the desktop added a turn the screen does not have -> one reload into the server's chat", async () => {
   const p = page({ screen: [shown(A1)], server: chatOf(A2, true) });
   await p.away(60_000);

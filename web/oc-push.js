@@ -955,6 +955,23 @@
     const el = els[els.length - 1];
     return el ? { id: el.id.match(MESSAGE_EL)[1], running: !!el.querySelector(RUNNING_MARKS) } : null;
   }
+  // Reload only when the server is AHEAD of the screen, never when the screen is ahead (W8 on #24): a message sent here
+  // whose save has not landed (likeliest on the flaky network that makes reconnects) would be dropped by the reload.
+  //   - the screen's last message is unknown to the server: a send not saved yet -> no (the next trigger reads again);
+  //   - it is the server's last message: only if the server finished it and the screen still draws it running;
+  //   - the server's last message is a descendant of it (the server has more): yes;
+  //   - the server's last message is its ancestor (the screen's newer message is saved, the server's currentId not
+  //     moved yet): no;
+  //   - it is on another branch (another device regenerated or edited): yes, the server's branch is what was chosen last.
+  function serverAhead(msgs, leaf, last, s) {
+    if (!msgs[s.id]) return false;
+    if (s.id === leaf) return last.done !== false && s.running;
+    for (let id = msgs[s.id].parentId, seen = 0; id && seen < MAX_DEPTH; id = msgs[id]?.parentId, seen++) {
+      if (id === leaf) return false;
+    }
+    return true;
+  }
+  const MAX_DEPTH = 100000;   // a parent loop in a damaged history ends the walk
   // Open WebUI's own refresh, if it makes one, goes first: the screen is compared after it.
   const resyncSoon = () => setTimeout(() => resync().catch(() => {}), RESYNC_SETTLE_MS);
   async function resync() {
@@ -962,9 +979,8 @@
     if (!id || !navigator.onLine || !store.get("token") || keptChats.has(id) || reading.get(id) > 0) return;
     const h = (await call("/api/v1/chats/" + id, undefined, OWN_FRESH).catch(() => null))?.chat?.history;
     if (!h || id !== chatIdNow() || reading.get(id) > 0) return;
-    const leaf = h.currentId, last = (h.messages || {})[leaf], s = screenLeaf();
-    if (!leaf || !last || !s) return;
-    if (s.id === leaf && !(last.done !== false && s.running)) return;
+    const msgs = h.messages || {}, leaf = h.currentId, last = msgs[leaf], s = screenLeaf();
+    if (!leaf || !last || !s || !serverAhead(msgs, leaf, last, s)) return;
     let at = 0;
     try { at = Number(sessionStorage.getItem(RESYNC_AT)) || 0; } catch (_) { return; }
     if (Date.now() - at < RESYNC_AGAIN_MS) return;
