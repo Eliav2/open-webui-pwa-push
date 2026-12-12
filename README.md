@@ -267,6 +267,10 @@ Add Open WebUI to the Home Screen (Safari's Share > Add to Home Screen) and open
 
 In a Safari tab nothing of this runs (the page script stops at once there): no notifications, no offline open, no instant chat open.
 
+### Back to a chat after being away
+
+Open WebUI reads the chat on screen again only in two cases: when it opens the chat, and when its socket reconnects while the chat's last reply is unfinished and none of the chat's tasks runs (Open WebUI 0.13.5). Coming back to the app does not trigger a read. A phone put away while another device moved the chat on therefore kept the old messages, often with a finished reply's spinner still turning, until a manual reload. The page script now checks the chat itself when the page comes back to the front after 3 s or more away, when it is restored from the back/forward cache, and on every socket reconnect. It reads the chat from the network and reloads the page into it when the last message on screen is not the server's, or when the server's reply has finished while the screen still shows it running. A reply still running on the server is left to the socket. This reload happens at most once every 30 s, so a reload that does not help cannot loop. It works with push, offline open and instant chat open on or off (ELI-619).
+
 ### After a network change
 
 A change of network while Open WebUI loads (Wi-Fi to mobile) can fail one of its files, and Open WebUI then shows "500 Internal Error" for good, or stays half drawn. The page script asks a failed start read once more on the new network, and reloads the app once when the server can be reached again. This works with offline open on or off, and with push off.
