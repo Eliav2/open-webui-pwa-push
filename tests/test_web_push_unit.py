@@ -157,6 +157,34 @@ class ChannelPayloadTests(unittest.TestCase):
         self.assertLessEqual(len(web_push.channel_topic("ch1")), 32)
 
 
+class OpenWebUI014EventNamesTests(unittest.TestCase):
+    """Open WebUI 0.14.0 renamed the events: `chat.finished` became `chat.response_completed` and
+    `channel.message` became `channel.message_posted`. Both spellings are accepted, and the payload's
+    `kind` stays the old name, which is what the service worker and installed devices know."""
+
+    def renamed(self, event):
+        return {**event, "event": {"chat.finished": "chat.response_completed",
+                                   "channel.message": "channel.message_posted"}[event["event"]]}
+
+    def test_the_renamed_chat_event_is_judged_like_the_old_one(self):
+        self.assertTrue(web_push.should_send(self.renamed(finished()), PIPE))
+        self.assertFalse(web_push.should_send(self.renamed(finished(source="api")), PIPE))
+        self.assertTrue(web_push.should_send(self.renamed(finished(source="api", model="gpt-5")), PIPE))
+
+    def test_the_renamed_channel_event_obeys_the_kill_switch(self):
+        self.assertTrue(web_push.should_send(self.renamed(channel_message()), PIPE))
+        self.assertFalse(web_push.should_send(self.renamed(channel_message()), PIPE, channel_push=False))
+
+    def test_a_renamed_failure_is_still_not_sent(self):
+        self.assertFalse(web_push.should_send({**finished(), "event": "chat.response_failed"}, PIPE))
+
+    def test_the_payload_kind_stays_the_old_name(self):
+        self.assertEqual(web_push.build_payload(self.renamed(finished()))["kind"], "chat.finished")
+        self.assertEqual(web_push.build_channel_payload(self.renamed(channel_message()))["kind"], "channel.message")
+        self.assertEqual(web_push.build_payload(finished())["kind"], "chat.finished")
+        self.assertEqual(web_push.build_channel_payload(channel_message())["kind"], "channel.message")
+
+
 class PreviewTests(unittest.TestCase):
     """PREVIEW_CHARS > 0: a plain-text start of the reply as the notification body."""
 
