@@ -59,7 +59,7 @@ function page({ screen = [], server = chatOf(A1, true), path = "/c/" + CHAT, onL
       const url = String(input);
       if (url === "/api/v1/chats/" + CHAT) {
         reads.push(init?.headers?.["x-oc-own"]);
-        return { ok: true, status: 200, json: async () => server };
+        return { ok: true, status: 200, headers: new Headers(), json: async () => structuredClone(server) };
       }
       return { ok: true, status: 200, json: async () => ({}) };
     },
@@ -80,6 +80,8 @@ function page({ screen = [], server = chatOf(A1, true), path = "/c/" + CHAT, onL
     pageshow: async (persisted) => { for (const fn of listeners.pageshow || []) fn({ persisted }); await settle(); },
     socketUp: async () => { const s = new sandbox.WebSocket("wss://chat.example/ws/socket.io/?EIO=4"); s.emit("message"); await settle(); return s; },
     tick: (ms) => { now += ms; },
+    // Open WebUI's own read of the chat (its open or refresh): through the page script's fetch wrapper.
+    owuiRead: async () => { await (await sandbox.window.fetch("/api/v1/chats/" + CHAT)).json(); await settle(); },
     setScreen: (s) => { screen = s; },
     setServer: (s) => { server = s; },
     get reloads() { return reloads; },
@@ -104,12 +106,42 @@ test("the screen is ahead and saved, but the server's currentId has not moved ye
   assert.equal(p.reloads, 0);
 });
 
-test("the screen's last message is on another branch than the server's (the desktop regenerated it) -> reload", async () => {
+/** The server's chat with two replies to U2: A2 and B2 (siblings); `leaf` is its currentId. */
+const forked = (leaf, ts = {}) => {
   const server = chatOf(A2, true);
-  server.chat.history.messages[B2] = { id: B2, role: "assistant", parentId: U2, done: true };   // the old reply, now a sibling
-  const p = page({ screen: [shown(A1), shown(U2), shown(B2)], server });
+  server.chat.history.messages[B2] = { id: B2, role: "assistant", parentId: U2, done: true, timestamp: ts.B2 ?? 1 };
+  server.chat.history.messages[A2].timestamp = ts.A2 ?? 1;
+  server.chat.history.currentId = leaf;
+  return server;
+};
+
+test("another device moved the chat to another branch since this tab read it (regenerated) -> reload", async () => {
+  const p = page({ screen: [shown(A1), shown(U2), shown(B2)], server: forked(B2) });
+  await p.owuiRead();               // the tab opened the chat on B2
+  p.setServer(forked(A2));          // the desktop regenerated: the server's currentId is now A2
   await p.away(60_000);
   assert.equal(p.reloads, 1);
+});
+
+test("W8 probe: a branch picked on THIS page ('<' / '>' is never saved by Open WebUI 0.13.5) is not reloaded away, return after return", async () => {
+  const p = page({ screen: [shown(A1), shown(U2), shown(A2)], server: forked(A2) });
+  await p.owuiRead();                                     // opened on A2
+  p.setScreen([shown(A1), shown(U2), shown(B2)]);         // Eliav picks the other reply; the server still says A2
+  await p.away(60_000);
+  p.tick(60_000);                                         // past the 30 s reload guard: only the rule can hold it
+  await p.away(60_000);
+  assert.equal(p.reads.filter((r) => r === "fresh").length, 2, "both returns read the chat");
+  assert.equal(p.reloads, 0);
+});
+
+test("no read of the chat seen yet: another branch reloads only when the server's last message is newer than this page", async () => {
+  const loadS = 1_000_000 / 1000;   // the page's clock at load (the sandbox Date starts at 1 000 000 ms)
+  const older = page({ screen: [shown(A1), shown(U2), shown(B2)], server: forked(A2, { A2: loadS - 600 }) });
+  await older.away(60_000);
+  assert.equal(older.reloads, 0, "an old fork: a branch picked here");
+  const newer = page({ screen: [shown(A1), shown(U2), shown(B2)], server: forked(A2, { A2: loadS + 30 }) });
+  await newer.away(60_000);
+  assert.equal(newer.reloads, 1, "made after this page loaded: another device");
 });
 
 test("back from away: the desktop added a turn the screen does not have -> one reload into the server's chat", async () => {

@@ -342,6 +342,9 @@
     sessionStorage.removeItem(FRESH_RELOAD);
   } catch (_) {}
   const reading = new Map();     // chat -> Open WebUI's reads of it on their way (until their body is read)
+  // chat -> the server's currentId in this tab's last read of it (Open WebUI's own, or the resync's): ELI-619 tells a
+  // branch picked here ('<' / '>', which Open WebUI 0.13.5 never saves) from one another device chose since.
+  const seenLeaf = new Map();
   const BODY_READERS = ["json", "text", "blob", "arrayBuffer"];
   const BODY_WAIT_MS = 120000;
   const refreshedKept = new Set();   // chats whose refresh got the kept copy too (no network then)
@@ -411,6 +414,14 @@
           return body.call(this).finally(() => { keptClear(id); readOnly(); });
         };
       }
+      const json = res.json;
+      res.json = function () {
+        return json.call(this).then((v) => {
+          const leaf = v?.chat?.history?.currentId;
+          if (leaf) seenLeaf.set(id, leaf);
+          return v;
+        });
+      };
       return res;
     }, (err) => { done(); throw err; });
   };
@@ -963,14 +974,24 @@
   //   - the server's last message is its ancestor (the screen's newer message is saved, the server's currentId not
   //     moved yet): no;
   //   - it is on another branch (another device regenerated or edited): yes, the server's branch is what was chosen last.
-  function serverAhead(msgs, leaf, last, s) {
+  //   On another branch, the branch on screen may also be one picked HERE: Open WebUI 0.13.5 never saves a '<' / '>'
+  //   switch (Messages.svelte sets currentId locally), so the server's currentId is then just an older choice. It is
+  //   another device's only when the server's currentId changed since this tab last read the chat (seenLeaf) or, with
+  //   no read seen, when the server's last message is newer than this page.
+  const ancestorOf = (msgs, older, from) => {
+    for (let id = msgs[from]?.parentId, n = 0; id && n < MAX_DEPTH; id = msgs[id]?.parentId, n++) if (id === older) return true;
+    return false;
+  };
+  function serverAhead(chat, msgs, leaf, last, s) {
     if (!msgs[s.id]) return false;
     if (s.id === leaf) return last.done !== false && s.running;
-    for (let id = msgs[s.id].parentId, seen = 0; id && seen < MAX_DEPTH; id = msgs[id]?.parentId, seen++) {
-      if (id === leaf) return false;
-    }
-    return true;
+    if (ancestorOf(msgs, s.id, leaf)) return true;     // the server has more after the screen's last message
+    if (ancestorOf(msgs, leaf, s.id)) return false;    // the screen is ahead (saved, currentId not moved yet)
+    const seen = seenLeaf.get(chat);
+    return seen !== undefined ? leaf !== seen : (Number(last.timestamp) || 0) * SECOND_MS > loadedAt;
   }
+  const SECOND_MS = 1000;
+  const loadedAt = Date.now();
   const MAX_DEPTH = 100000;   // a parent loop in a damaged history ends the walk
   // Open WebUI's own refresh, if it makes one, goes first: the screen is compared after it.
   const resyncSoon = () => setTimeout(() => resync().catch(() => {}), RESYNC_SETTLE_MS);
@@ -980,7 +1001,10 @@
     const h = (await call("/api/v1/chats/" + id, undefined, OWN_FRESH).catch(() => null))?.chat?.history;
     if (!h || id !== chatIdNow() || reading.get(id) > 0) return;
     const msgs = h.messages || {}, leaf = h.currentId, last = msgs[leaf], s = screenLeaf();
-    if (!leaf || !last || !s || !serverAhead(msgs, leaf, last, s)) return;
+    if (!leaf || !last || !s) return;
+    const ahead = serverAhead(id, msgs, leaf, last, s);
+    seenLeaf.set(id, leaf);
+    if (!ahead) return;
     let at = 0;
     try { at = Number(sessionStorage.getItem(RESYNC_AT)) || 0; } catch (_) { return; }
     if (Date.now() - at < RESYNC_AGAIN_MS) return;
