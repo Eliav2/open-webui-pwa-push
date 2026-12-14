@@ -342,6 +342,9 @@
     sessionStorage.removeItem(FRESH_RELOAD);
   } catch (_) {}
   const reading = new Map();     // chat -> Open WebUI's reads of it on their way (until their body is read)
+  // chat -> the server's currentId in this tab's last read of it (Open WebUI's own, or the resync's): ELI-619 tells a
+  // branch picked here ('<' / '>', which Open WebUI 0.13.5 never saves) from one another device chose since.
+  const seenLeaf = new Map();
   const BODY_READERS = ["json", "text", "blob", "arrayBuffer"];
   const BODY_WAIT_MS = 120000;
   const refreshedKept = new Set();   // chats whose refresh got the kept copy too (no network then)
@@ -411,6 +414,14 @@
           return body.call(this).finally(() => { keptClear(id); readOnly(); });
         };
       }
+      const json = res.json;
+      res.json = function () {
+        return json.call(this).then((v) => {
+          const leaf = v?.chat?.history?.currentId;
+          if (leaf) seenLeaf.set(id, leaf);
+          return v;
+        });
+      };
       return res;
     }, (err) => { done(); throw err; });
   };
@@ -432,7 +443,7 @@
         if (!String(url).includes(SOCKET_PATH)) return;
         // Up once the server speaks (socket.io's open packet), not on the bare connect.
         let up = false;
-        this.addEventListener("message", () => { if (!up) sockets++; up = true; });
+        this.addEventListener("message", () => { if (!up) { sockets++; socketUp(); } up = true; });
         this.addEventListener("close", () => { if (up) sockets--; up = false; });
       }
     };
@@ -932,6 +943,81 @@
     // Mutes may have changed on another device.
     if (PUSH && store.get("token") && id) Promise.all([loadMutes(), loadFolder(id)]).then(drawBell).catch(() => {});
   });
+
+  // --- A chat left on screen while the app was away (ELI-619) ------------------
+  // Open WebUI 0.13.5 reads the chat on screen again on a socket reconnect only when none of its tasks runs and its
+  // last reply is unfinished (Chat.svelte handleSocketConnect), and never when the page comes back to the front
+  // (+layout.svelte handlePageVisible). Events sent while a phone's page was frozen or its socket down are lost: a
+  // phone that was away while another device moved the chat on kept the old messages, and a finished reply's
+  // spinner, until a manual reload. So, back in front after RESYNC_AWAY_MS (or restored from the back/forward
+  // cache), and on every socket reconnect, the page reads the chat from the network and reloads into it
+  // (reloadFresh) when the screen's last message is not the server's, or the server's is finished and the screen's
+  // still runs. At most one such reload per RESYNC_AGAIN_MS (a reload that does not fix it never loops).
+  const RESYNC_AWAY_MS = 3000, RESYNC_SETTLE_MS = 1500, RESYNC_AGAIN_MS = 30000, RESYNC_AT = "ocResyncAt";
+  const MESSAGE_EL = /^message-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+  const RUNNING_MARKS = ".animate-cursor-pulse, .shimmer, .animate-spin";   // Open WebUI's cursor, status shimmer, spinner
+  let awayAt = 0, socketsEverUp = false;
+  function socketUp() {
+    if (socketsEverUp) resyncSoon();
+    socketsEverUp = true;
+  }
+  function screenLeaf() {
+    const els = [...document.querySelectorAll('[id^="message-"]')].filter((e) => MESSAGE_EL.test(e.id));
+    const el = els[els.length - 1];
+    return el ? { id: el.id.match(MESSAGE_EL)[1], running: !!el.querySelector(RUNNING_MARKS) } : null;
+  }
+  // Reload only when the server is AHEAD of the screen, never when the screen is ahead (W8 on #24): a message sent here
+  // whose save has not landed (likeliest on the flaky network that makes reconnects) would be dropped by the reload.
+  //   - the screen's last message is unknown to the server: a send not saved yet -> no (the next trigger reads again);
+  //   - it is the server's last message: only if the server finished it and the screen still draws it running;
+  //   - the server's last message is a descendant of it (the server has more): yes;
+  //   - the server's last message is its ancestor (the screen's newer message is saved, the server's currentId not
+  //     moved yet): no;
+  //   - it is on another branch (another device regenerated or edited): yes, the server's branch is what was chosen last.
+  //   On another branch, the branch on screen may also be one picked HERE: Open WebUI 0.13.5 never saves a '<' / '>'
+  //   switch (Messages.svelte sets currentId locally), so the server's currentId is then just an older choice. It is
+  //   another device's only when the server's currentId changed since this tab last read the chat (seenLeaf) or, with
+  //   no read seen, when the server's last message is newer than this page.
+  const ancestorOf = (msgs, older, from) => {
+    for (let id = msgs[from]?.parentId, n = 0; id && n < MAX_DEPTH; id = msgs[id]?.parentId, n++) if (id === older) return true;
+    return false;
+  };
+  function serverAhead(chat, msgs, leaf, last, s) {
+    if (!msgs[s.id]) return false;
+    if (s.id === leaf) return last.done !== false && s.running;
+    if (ancestorOf(msgs, s.id, leaf)) return true;     // the server has more after the screen's last message
+    if (ancestorOf(msgs, leaf, s.id)) return false;    // the screen is ahead (saved, currentId not moved yet)
+    const seen = seenLeaf.get(chat);
+    return seen !== undefined ? leaf !== seen : (Number(last.timestamp) || 0) * SECOND_MS > loadedAt;
+  }
+  const SECOND_MS = 1000;
+  const loadedAt = Date.now();
+  const MAX_DEPTH = 100000;   // a parent loop in a damaged history ends the walk
+  // Open WebUI's own refresh, if it makes one, goes first: the screen is compared after it.
+  const resyncSoon = () => setTimeout(() => resync().catch(() => {}), RESYNC_SETTLE_MS);
+  async function resync() {
+    const id = chatIdNow();
+    if (!id || !navigator.onLine || !store.get("token") || keptChats.has(id) || reading.get(id) > 0) return;
+    const h = (await call("/api/v1/chats/" + id, undefined, OWN_FRESH).catch(() => null))?.chat?.history;
+    if (!h || id !== chatIdNow() || reading.get(id) > 0) return;
+    const msgs = h.messages || {}, leaf = h.currentId, last = msgs[leaf], s = screenLeaf();
+    if (!leaf || !last || !s) return;
+    const ahead = serverAhead(id, msgs, leaf, last, s);
+    seenLeaf.set(id, leaf);
+    if (!ahead) return;
+    let at = 0;
+    try { at = Number(sessionStorage.getItem(RESYNC_AT)) || 0; } catch (_) { return; }
+    if (Date.now() - at < RESYNC_AGAIN_MS) return;
+    try { sessionStorage.setItem(RESYNC_AT, String(Date.now())); } catch (_) { return; }
+    reloadFresh(id);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== VISIBLE) { awayAt = Date.now(); return; }
+    const away = awayAt ? Date.now() - awayAt : 0;
+    awayAt = 0;
+    if (away >= RESYNC_AWAY_MS) resyncSoon();
+  });
+  addEventListener("pageshow", (e) => { if (e.persisted) resyncSoon(); });
 
   // A tap on a notification while this page is open: the service worker asks
   // the page to open the chat (oc-sw.js "oc-open-chat"). It opens like a link in
