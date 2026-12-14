@@ -41,6 +41,7 @@ Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock
 ## Requirements
 
 - **Open WebUI 0.13.0 to 0.13.5.** The menu items, the bell and the notification's Reply use Open WebUI 0.13's pages and API; `e2e/` checks them against 0.13.5. A different version may draw its menus differently: then our items are left out and the browser console says so once; the rest keeps working.
+  The Event function also accepts the event names Open WebUI 0.14.0 gave them, `chat.response_completed` and `channel.message_posted`, so it keeps notifying across that upgrade; the notification's `kind` stays `chat.finished` / `channel.message`.
 - **HTTPS.** Browsers allow service workers only on HTTPS (or `localhost`).
 - **A proxy at the root of the Open WebUI hostname** where you can serve two paths, `/oc-sw.js` and `/static/loader.js`: the [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) in this repo, or [nginx](#serve-the-scripts-with-nginx). Open WebUI served under a sub-path (`example.com/openwebui/`) is not supported.
 - **Browsers:** Chrome, Edge and Firefox on desktop and Android. On **iPhone and iPad, iOS/iPadOS 16.4 or later, with Open WebUI added to the Home Screen** and opened from there. In a Safari tab the page script does nothing at all: no service worker, so no notifications, no offline open and no instant chat open.

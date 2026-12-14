@@ -32,6 +32,9 @@ CHAT_EVENT = "chat.finished"
 # `ui.enable_user_webhooks` setting is on (routers/channels.py send_notification). `data.user_id` is the
 # recipient, `data.sender_id` the author; the per-channel mute is applied there, a mention beating it.
 CHANNEL_EVENT = "channel.message"
+# Open WebUI 0.14.0 renamed both (its events catalog). The function accepts either spelling and, for the
+# payload's `kind`, which the service worker and installed devices know, always names them the old way.
+RENAMED_EVENTS = {"chat.response_completed": CHAT_EVENT, "channel.message_posted": CHANNEL_EVENT}
 # A channel's id in the log and in the push topic, apart from a chat's.
 CHANNEL_ID_PREFIX = "channel:"
 CHANNEL_DEFAULT_TITLE = "New message"   # a DM whose sender is unknown
@@ -170,7 +173,7 @@ def build_payload(event: dict, preview_chars: int = 0, fn: str = "", actions: li
     data = event.get("data") or {}
     chat_id = str(data.get("chat_id") or "")
     title = str(data.get("title") or event.get("message") or "Reply finished")[:MAX_TITLE_CHARS]
-    payload = {"v": 2, "kind": event.get("event"), "source": event.get("source"), "chat_id": chat_id,
+    payload = {"v": 2, "kind": event_kind(event), "source": event.get("source"), "chat_id": chat_id,
                "message_id": data.get("message_id"), "title": title,
                "url": (f"/c/{open_chat}?{SIDE_PARAM}={chat_id}" if open_chat else f"/c/{chat_id}") if chat_id else "/"}
     if fn:
@@ -201,7 +204,7 @@ def build_channel_payload(event: dict, preview_chars: int = 0, fn: str = "", sen
     channel_id = str(data.get("channel_id") or "")
     name = str(data.get("title") or "")
     title = (f"#{name}" if name else sender_name or CHANNEL_DEFAULT_TITLE)[:MAX_TITLE_CHARS]
-    payload = {"v": 2, "kind": event.get("event"), "source": event.get("source"), "channel_id": channel_id,
+    payload = {"v": 2, "kind": event_kind(event), "source": event.get("source"), "channel_id": channel_id,
                "message_id": data.get("message_id"), "title": title,
                "url": "/channels/" + quote(channel_id, safe="")}
     if fn:
@@ -322,14 +325,21 @@ def _side_tab_of(tab: dict, chat_id: str, parent: str) -> bool:
     return tab.get("kind") == SIDE_TAB_KIND or (tab.get("kind") == CHAT_TAB_KIND and tab.get("parentChatId") == parent)
 
 
+def event_kind(event: dict) -> str:
+    """The event's name as `CHAT_EVENT` / `CHANNEL_EVENT`, whichever Open WebUI spelled it."""
+    name = event.get("event")
+    return RENAMED_EVENTS.get(name, name)
+
+
 def should_send(event: dict, pipe_prefixes: list, channel_push: bool = True) -> bool:
-    """`chat.finished` and, while `channel_push` is on (valve CHANNEL_PUSH), `channel.message`. For an
+    """`chat.finished` and, while `channel_push` is on (valve CHANNEL_PUSH), `channel.message` (0.14.0 names
+    them `chat.response_completed` and `channel.message_posted`; both are accepted). For an
     OpenClaw model, only the Pipe's own `chat.finished`: Open WebUI's fires when the chat request
     ends, which for a reply the Pipe handed over is before the reply does, and the Pipe publishes
     every reply once it is saved (valve PUBLISH_CHAT_FINISHED)."""
-    if event.get("event") == CHANNEL_EVENT:
+    if event_kind(event) == CHANNEL_EVENT:
         return channel_push
-    if event.get("event") != CHAT_EVENT:
+    if event_kind(event) != CHAT_EVENT:
         return False
     model_id = str((event.get("data") or {}).get("model_id") or "")
     if any(model_id.startswith(p) for p in pipe_prefixes):
@@ -416,7 +426,7 @@ class Event:
         user_id = data.get("user_id") or (event.get("actor") or {}).get("id")
         if not user_id:
             return
-        channel = event.get("event") == CHANNEL_EVENT
+        channel = event_kind(event) == CHANNEL_EVENT
         if channel and (not data.get("channel_id") or user_id == data.get("sender_id")):
             return
         if channel and not await self._is_member(str(data["channel_id"]), user_id):
