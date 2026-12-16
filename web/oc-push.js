@@ -663,8 +663,11 @@
       removeEventListener("pointerdown", away, true);
       removeEventListener("keydown", away, true);
     }
-    // After this press (the one that opened it) has finished.
-    setTimeout(() => { addEventListener("pointerdown", away, true); addEventListener("keydown", away, true); });
+    // Escape works from the first moment: the menu opens inside the click now, and a key pressed at once is handled
+    // before a timer is (Chrome runs input first), so a key listener cannot wait for one. A press listener waits
+    // until the press that opened the menu has finished.
+    addEventListener("keydown", away, true);
+    setTimeout(() => addEventListener("pointerdown", away, true));
     document.body.appendChild(m);
     if (m.showPopover) { m.popover = "manual"; m.showPopover(); }
     // Below the anchor, toward the start of the line; inside the screen with a gutter,
@@ -1194,9 +1197,9 @@
     window[CONTRACT[chat ? "chat" : "folder"]] = "ok";
     if (!store.get("token")) return;
     if (PUSH && mutes === null) await loadMutes().catch(() => {});
-    // The menu's items come at once (ELI-628): the chat's folder is read behind them, the kept copy when there is one, and used
-    // when the mute menu opens; a folder mute is checked against the chat when chosen (chatIsIn).
-    if (PUSH && chat && chatFolder.chat !== chat) loadFolder(chat).catch(() => {});
+    // The chat's folder (for the "muted by folder" label): the kept copy when there is one (not the whole chat again, ELI-628);
+    // a folder mute is checked against the chat when chosen (chatIsIn).
+    if (PUSH && chat && chatFolder.chat !== chat) await loadFolder(chat).catch(() => {});
     if (PUSH && !chat) await loadFolders().catch(() => {});
     const put = () => {
       if (!menu.isConnected) return;
