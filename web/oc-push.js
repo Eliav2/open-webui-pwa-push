@@ -522,6 +522,20 @@
     chatFolder = { chat: id, folder };
   }
 
+  // Is `chat` in `folder` now? Asked of the folder's chat list (10 a page, the latest first), not of the chat: a long chat
+  // is megabytes (ELI-628). Not found within the first pages of a long list, the chat itself answers.
+  const FOLDER_LIST_PAGE = 10, FOLDER_LIST_PAGES = 5;
+  async function chatIsIn(chat, folder) {
+    for (let page = 1; page <= FOLDER_LIST_PAGES; page++) {
+      const list = await call("/api/v1/chats/folder/" + folder + "/list?page=" + page, undefined, OWN_FRESH).catch(() => null);
+      if (!Array.isArray(list)) break;
+      if (list.some((c) => c.id === chat)) return true;
+      if (list.length < FOLDER_LIST_PAGE) break;
+    }
+    await loadFolder(chat, true).catch(() => {});
+    return chatFolder.chat === chat && chatFolder.folder === folder;
+  }
+
   // seconds: 0 always, null unmute.
   async function setMute(list, id, seconds) {
     const next = await updateState((now) => {
@@ -611,6 +625,11 @@
       i.style.cssText = "display:block;width:100%;text-align:start;background:none;border:0;color:inherit;font:inherit;padding:8px 10px;border-radius:8px;cursor:pointer;overflow-wrap:anywhere";
       i.onclick = async () => {
         close();
+        // The folder the menu names is the one known when the chat opened: the chat may have been moved since.
+        if (chat && folder && list === FOLDERS && !(await chatIsIn(chat, folder))) {
+          drawBell();
+          return notice("This chat is in another folder now: open the bell again.");
+        }
         await setMute(list, target, seconds).catch(() => notice("Could not change notifications."));
       };
       m.appendChild(i);
@@ -722,11 +741,15 @@
     b.className = menuButton?.className || HEADER_BUTTON;
     b.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"></svg>';
     b.firstChild.style.width = b.firstChild.style.height = size ? size + "px" : BELL_SIZE;
-    // The chat may have moved to another folder since: read it again first.
+    // The menu opens at once, with the folder known from when the chat opened (loadFolder, a kept copy): reading the chat
+    // again for its folder is the whole chat, megabytes for a long one (ELI-628). That the chat is still in that folder
+    // is checked when a folder mute is chosen (chatIsIn).
     b.onclick = (e) => {
       e.stopPropagation();
       if (closedBy && b.contains(closedBy)) { closedBy = null; return; }   // that press closed it
-      loadFolder(id, true).catch(() => {}).then(() => muteMenu(b.getBoundingClientRect(), { chat: id, folder: chatFolder.chat === id ? chatFolder.folder : null }));
+      const open = () => muteMenu(b.getBoundingClientRect(), { chat: id, folder: chatFolder.chat === id ? chatFolder.folder : null });
+      if (chatFolder.chat === id) open();
+      else loadFolder(id).catch(() => {}).then(open);   // not read yet (the bell was pressed first)
     };
     box.insertBefore(b, spot.before || box.firstElementChild);
     drawBell();
@@ -1171,7 +1194,9 @@
     window[CONTRACT[chat ? "chat" : "folder"]] = "ok";
     if (!store.get("token")) return;
     if (PUSH && mutes === null) await loadMutes().catch(() => {});
-    if (PUSH && chat) await loadFolder(chat, true).catch(() => {});   // a chat can move to another folder
+    // The menu's items come at once (ELI-628): the chat's folder is read behind them, the kept copy when there is one, and used
+    // when the mute menu opens; a folder mute is checked against the chat when chosen (chatIsIn).
+    if (PUSH && chat && chatFolder.chat !== chat) loadFolder(chat).catch(() => {});
     if (PUSH && !chat) await loadFolders().catch(() => {});
     const put = () => {
       if (!menu.isConnected) return;

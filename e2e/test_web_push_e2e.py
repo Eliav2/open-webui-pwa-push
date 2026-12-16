@@ -2502,6 +2502,133 @@ def folder_with_tabs(token, titles, active=0):
     return fid, chats
 
 
+# ELI-628: the bell opened by reading the whole chat (c9dc45f0: 8.7 MB gzip, 27.9 MB JSON) only to learn its folder. What a
+# click may download is bounded; the page's fetches are logged here (url, bytes sent, bytes of the answer the page gets).
+MAX_CLICK_BYTES = 50 * 1024
+BIG_CHAT_BYTES = 4 * 1024 * 1024
+PHONE_DOWN_BYTES_S = 4_000_000 // 8   # 4 Mb/s
+NET_LOG = """(() => { if (window.ocE2eNet) return; const log = [], f = window.fetch;
+    window.ocE2eNet = {log, pending: 0};
+    window.fetch = function (input, init) {
+        const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+        const e = {path: url.pathname + url.search, sent: init && typeof init.body === 'string' ? init.body.length : 0, bytes: null};
+        log.push(e); window.ocE2eNet.pending++;
+        const p = f.apply(this, arguments);
+        p.then(async (r) => {
+            try { const rd = r.clone().body?.getReader(); let n = 0;
+                  while (rd) { const {done, value} = await rd.read(); if (done) break; n += value.length; } e.bytes = n; }
+            catch (_) {} finally { window.ocE2eNet.pending--; } }, () => { window.ocE2eNet.pending--; });
+        return p; };
+})()"""
+
+
+def signed_in_phone(pw, token):
+    """A phone-sized Chrome of its own, signed in, with notifications allowed: its first load subscribes it, so the bell is drawn."""
+    ctx = chrome(pw)
+    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    ctx.grant_permissions(["notifications"], origin=BASE)
+    ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
+    return ctx, (ctx.pages[0] if ctx.pages else ctx.new_page())
+
+
+def big_chat(token, model, title, size=BIG_CHAT_BYTES, per=40_000):
+    """A saved chat of `size` bytes in many messages (a chat that has been going on for months): a single huge message would
+    stall the page's markdown rendering, which is not what a long chat is."""
+    text = ("lorem ipsum dolor sit amet " * (per // 27 + 1))[:per]
+    msgs, prev, last = {}, None, None
+    for _ in range(max(1, size // (2 * per))):
+        u, a = str(uuid.uuid4()), str(uuid.uuid4())
+        msgs[u] = {"id": u, "role": "user", "content": "hi " + text[:per // 10], "parentId": prev, "childrenIds": [a]}
+        msgs[a] = {"id": a, "role": "assistant", "content": text, "parentId": u, "childrenIds": [], "model": model, "done": True}
+        if prev:
+            msgs[prev]["childrenIds"] = [u]
+        prev = last = a
+    return api("/api/v1/chats/new", {"chat": {"title": title, "models": [model], "history": {"messages": msgs, "currentId": last},
+                                              "messages": list(msgs.values())}}, token)["id"]
+
+
+def test_the_bell_opens_at_once_without_reading_the_chat(owui, pw):
+    """ELI-628: the bell's click read the whole chat (GET /api/v1/chats/<id>, fresh) to learn its folder before the menu
+    opened: seconds on a phone for a long chat. The folder is the one known from when the chat opened; the click
+    downloads nothing of the chat, and its folder mute is checked when it is chosen (next test)."""
+    token = owui
+    ctx, page = signed_in_phone(pw, token)
+    folder_name = "Light Bell " + uuid.uuid4().hex[:4]
+    folder = make_folder(token, folder_name)["id"]
+    chat = big_chat(token, "stub", "Long chat")
+    api(f"/api/v1/chats/{chat}/folder", {"folder_id": folder}, token)
+    ctx.add_init_script(NET_LOG)
+    cdp = None
+    try:
+        page.goto(BASE + "/")   # subscribed first, on a light page: the long chat is then only what is read
+        assert ready(page) in ("kept", "saved")
+        page.goto(f"{BASE}/c/{chat}")
+        assert ready(page) in ("kept", "saved")
+        bell = page.locator("#oc-push-bell")
+        bell.wait_for(timeout=WAIT_MS)
+        page.wait_for_function("() => window.ocE2eNet && window.ocE2eNet.pending === 0", timeout=WAIT_MS)
+        cdp = ctx.new_cdp_session(page)
+        cdp.send("Network.enable")
+        cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 150, "downloadThroughput": PHONE_DOWN_BYTES_S,
+                                                      "uploadThroughput": PHONE_DOWN_BYTES_S})
+        page.evaluate("() => { window.ocE2eNet.log.length = 0; }")
+        bell.click()
+        page.locator("#oc-push-mute-menu").wait_for(timeout=WAIT_MS)
+        page.wait_for_function("() => window.ocE2eNet.pending === 0", timeout=WAIT_MS)
+        log = page.evaluate("() => window.ocE2eNet.log")
+        assert not [e for e in log if e["path"].split("?")[0] == f"/api/v1/chats/{chat}"], log
+        assert [e for e in log if e["sent"] > MAX_CLICK_BYTES or (e["bytes"] or 0) > MAX_CLICK_BYTES] == [], log
+        # The folder is there to mute, from what was known when the chat opened.
+        assert page.get_by_role("menuitem", name=re.compile("^Mute folder")).count() == len(MUTE_FOR_LABELS)
+        assert folder_name in page.locator("#oc-push-mute-menu").inner_text()
+    finally:
+        put_state(token, {"mutes": "{}", "folder_mutes": "{}"})
+        api(f"/api/v1/chats/{chat}", token=token, method="DELETE")
+        ctx.close()
+
+
+MUTE_FOR_LABELS = ("for 1 hour", "for 8 hours", "always")   # oc-push.js MUTE_FOR
+
+
+def test_a_folder_mute_is_checked_against_the_chats_folder_when_it_is_chosen(owui, pw):
+    """ELI-628: the bell names the folder known from when the chat opened; the chat can have been moved since (another device).
+    Choosing a folder mute checks that first, from the folder's chat list: a chat that left the folder mutes nothing
+    and the next menu names the folder it is in now."""
+    token = owui
+    ctx, page = signed_in_phone(pw, token)
+    old_name, new_name = "Old " + uuid.uuid4().hex[:4], "New " + uuid.uuid4().hex[:4]
+    old, new = make_folder(token, old_name)["id"], make_folder(token, new_name)["id"]
+    chat, _ = new_chat(token, "stub", "Moved chat")
+    api(f"/api/v1/chats/{chat}/folder", {"folder_id": old}, token)
+    try:
+        page.goto(f"{BASE}/c/{chat}")
+        assert ready(page) in ("kept", "saved")
+        bell = page.locator("#oc-push-bell")
+        bell.wait_for(timeout=WAIT_MS)
+        bell.click()
+        menu = page.locator("#oc-push-mute-menu")
+        menu.wait_for(timeout=WAIT_MS)
+        assert old_name in menu.inner_text()
+        page.keyboard.press("Escape")
+        # Another device moves the chat.
+        api(f"/api/v1/chats/{chat}/folder", {"folder_id": new}, token)
+        bell.click()
+        menu.wait_for(timeout=WAIT_MS)
+        assert old_name in menu.inner_text(), "the click does not read the chat: the folder is the one known"
+        page.get_by_role("menuitem", name="Mute folder always").click()
+        page.locator("#oc-push-notice").wait_for(timeout=WAIT_MS)
+        assert "another folder" in page.locator("#oc-push-notice").inner_text()
+        assert json.loads(state(token).get("folder_mutes") or "{}") == {}, "nothing was muted"
+        bell.click()
+        menu.wait_for(timeout=WAIT_MS)
+        assert new_name in menu.inner_text() and old_name not in menu.inner_text()
+        page.get_by_role("menuitem", name="Mute folder always").click()
+        page.wait_for_function("(t) => document.getElementById('oc-push-bell')?.title === t", arg=f"Muted (folder {new_name})", timeout=WAIT_MS)
+    finally:
+        put_state(token, {"mutes": "{}", "folder_mutes": "{}"})
+        ctx.close()
+
+
 def test_the_bell_is_in_a_folders_chat_tab_for_that_tabs_chat(owui, pw):
     """ELI-571 (Open WebUI 0.13.5, desktop): an embedded chat (a chat tab of a folder) draws its menu button without
     #chat-context-menu-button, the bell's old anchor, so Eliav's folder view had no bell. It anchors on the tab chip's structure now,
