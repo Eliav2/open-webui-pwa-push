@@ -667,7 +667,7 @@
     // before a timer is (Chrome runs input first), so a key listener cannot wait for one. A press listener waits
     // until the press that opened the menu has finished.
     addEventListener("keydown", away, true);
-    setTimeout(() => addEventListener("pointerdown", away, true));
+    setTimeout(() => { if (m.isConnected) addEventListener("pointerdown", away, true); });   // not for a menu closed meanwhile
     document.body.appendChild(m);
     if (m.showPopover) { m.popover = "manual"; m.showPopover(); }
     // Below the anchor, toward the start of the line; inside the screen with a gutter,
