@@ -2671,6 +2671,8 @@ def test_the_bell_is_in_a_folders_chat_tab_for_that_tabs_chat(owui, pw):
         page.locator('[role=tab][title="Bell Tab B"]').click()
         page.wait_for_function(f"() => document.getElementById('oc-push-bell')?.dataset.chat === {json.dumps(b)}", timeout=WAIT_MS)
         page.evaluate("() => document.querySelectorAll('[data-panel-tab^=\"chat:\"] button[aria-haspopup]').forEach((x) => x.removeAttribute('aria-haspopup'))")
+        # The bell looks again when Open WebUI redraws (an attribute alone is no redraw): a draw of its own, as it does all the time.
+        page.evaluate("() => { const d = document.createElement('div'); document.body.appendChild(d); d.remove(); }")
         page.wait_for_function("() => !document.getElementById('oc-push-bell')", timeout=WAIT_MS)
         # The folder's own tab is no chat: no bell there.
         page.locator('[role=tab][id="chat-panel-main-chat"]').click()
