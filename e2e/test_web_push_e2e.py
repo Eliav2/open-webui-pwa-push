@@ -1374,22 +1374,19 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
         mm.get_by_role("menuitem", name="Mute for 1 hour").click()
         page.wait_for_function(f"() => window.ocPushMuted?.id === {json.dumps(g_chat)}", timeout=WAIT_MS)
         assert abs(json.loads(state(token)["mutes"])[g_chat] - (time.time() + 3600)) < 60
-        # Moved to another folder (ELI-628: the menu names the folder known from when the chat opened, not a read of the whole
-        # chat; choosing a folder mute checks the chat's folder first and the next menu names the new one).
+        # Moved to another folder (ELI-628: the menu finds the folder from the folders' chat lists, not a read of the whole chat).
         second = make_folder(token, "Second " + uuid.uuid4().hex[:4])
         api(f"/api/v1/chats/{g_chat}/folder", {"folder_id": second["id"]}, token)
         page.wait_for_timeout(MENU_DRAWN_WAIT_MS)
         if not page.locator(f'#sidebar a[href="/c/{g_chat}"]').count():   # the sidebar redrew it into the new folder
             page.locator(f'#folder-{second["id"]}-button button[aria-expanded]').first.click()
             page.locator(f'#sidebar a[href="/c/{g_chat}"]').wait_for(timeout=WAIT_MS)
+        page.evaluate("() => { delete window.ocPushFolderOf; }")
         menu = native_menu(page, CHAT_TRIGGER, g_chat)
-        menu.locator("[data-oc-push-item=mute]").click()
-        mm.wait_for(timeout=WAIT_MS)
-        assert name in mm.inner_text(), mm.inner_text()
-        mm.get_by_role("menuitem", name=re.compile("^Unmute folder")).click()
-        page.locator("#oc-push-notice").wait_for(timeout=WAIT_MS)
-        assert "another folder" in page.locator("#oc-push-notice").inner_text()
-        menu = native_menu(page, CHAT_TRIGGER, g_chat)
+        # The menu finds the chat's folder as it is now, in the folders' chat lists (a chat not read here is not read for it), and
+        # draws its items again with it: the old folder is not named. (The bell, which has the folder known from when the chat
+        # opened, checks a folder mute against the chat's folder when it is chosen: its own test.)
+        page.wait_for_function(f"() => window.ocPushFolderOf?.folder === {json.dumps(second['id'])}", timeout=WAIT_MS)
         menu.locator("[data-oc-push-item=mute]").click()
         mm.wait_for(timeout=WAIT_MS)
         assert second["name"] in mm.inner_text() and name not in mm.inner_text(), mm.inner_text()

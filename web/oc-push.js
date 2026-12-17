@@ -1269,9 +1269,11 @@
     // is checked against the chat when chosen (chatIsIn).
     if (PUSH && chat && chatFolder.chat !== chat) {
       folderOfChat(chat).then((folder) => {
-        if (folder === undefined || lightFolders.get(chat) === folder) return;
+        if (folder === undefined) return;
+        const drawn = folderKnown(chat);   // what the items say now: drawn again only when the folder is another
         lightFolders.set(chat, folder);
-        if (!menu.isConnected) return;
+        window.ocPushFolderOf = { chat, folder };   // for tests and tools
+        if (drawn === folder || !menu.isConnected) return;
         menu.querySelectorAll("[data-oc-push-item]").forEach((e) => e.remove());
         put();
       }).catch(() => {});
