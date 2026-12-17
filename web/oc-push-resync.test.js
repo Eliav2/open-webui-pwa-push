@@ -18,8 +18,8 @@ const chatOf = (leaf, done) => ({ chat: { history: { currentId: leaf, messages: 
   [A1]: { id: A1, role: "assistant", done: true }, [U2]: { id: U2, role: "user", parentId: A1 },
   [A2]: { id: A2, role: "assistant", parentId: U2, done } } } } });
 
-function page({ screen = [], server = chatOf(A1, true), path = "/c/" + CHAT, onLine = true } = {}) {
-  const listeners = {}, docListeners = {}, storage = new Map(), reads = [];
+function page({ screen = [], server = chatOf(A1, true), path = "/c/" + CHAT, onLine = true, listed } = {}) {
+  const listeners = {}, docListeners = {}, storage = new Map(), reads = [], lists = [];
   let reloads = 0, now = 1_000_000;
   const on = (bag) => (type, fn) => { (bag[type] ||= []).push(fn); };
   const element = () => ({
@@ -61,6 +61,11 @@ function page({ screen = [], server = chatOf(A1, true), path = "/c/" + CHAT, onL
         reads.push(init?.headers?.["x-oc-own"]);
         return { ok: true, status: 200, headers: new Headers(), json: async () => structuredClone(server) };
       }
+      // The chat list (ELI-628): the resync asks it when the chat was last saved before it reads the chat.
+      if (url.startsWith("/api/v1/chats/?")) {
+        lists.push(url);
+        return { ok: true, status: 200, json: async () => (listed === undefined ? [{ id: "other", updated_at: 1 }] : [{ id: CHAT, updated_at: listed }]) };
+      }
       return { ok: true, status: 200, json: async () => ({}) };
     },
     addEventListener: on(listeners),
@@ -84,6 +89,8 @@ function page({ screen = [], server = chatOf(A1, true), path = "/c/" + CHAT, onL
     owuiRead: async () => { await (await sandbox.window.fetch("/api/v1/chats/" + CHAT)).json(); await settle(); },
     setScreen: (s) => { screen = s; },
     setServer: (s) => { server = s; },
+    setListed: (n) => { listed = n; },
+    get lists() { return lists; },
     get reloads() { return reloads; },
     get reads() { return reads; },
   };
@@ -214,4 +221,50 @@ test("no reload loop: a second stale check within 30 s of the last reload only r
   p.tick(40_000);
   await p.away(5_000);
   assert.equal(p.reloads, 2);
+});
+
+// ELI-628: a long chat is megabytes, and every return to it read the whole chat. The chat list says when it was last saved.
+const saved = (n, leaf = chatOf(A1, true)) => ({ ...leaf, updated_at: n });
+const freshReads = (p) => p.reads.filter((r) => r === "fresh").length;
+
+test("back to a chat not saved since this tab read it, with no reply running on the screen: the chat is not read again", async () => {
+  const p = page({ screen: [shown(A1)], server: saved(100), listed: 100 });
+  await p.owuiRead();
+  await p.away(60_000);
+  assert.equal(p.lists.length, 1, "the chat list was asked");
+  assert.equal(freshReads(p), 0, "the chat itself was not");
+  assert.equal(p.reloads, 0);
+});
+
+test("the chat was saved since (the list's updated_at moved): it is read, and a server ahead of the screen reloads", async () => {
+  const p = page({ screen: [shown(A1)], server: saved(100), listed: 100 });
+  await p.owuiRead();
+  const server = saved(101, chatOf(A2, true));   // the desktop went on: the server has more after the screen's last message
+  p.setServer(server);
+  p.setListed(101);
+  await p.away(60_000);
+  assert.equal(freshReads(p), 1);
+  assert.equal(p.reloads, 1);
+});
+
+test("a reply still drawn as running is read for, even if the chat was not saved since: the screen may be stuck", async () => {
+  const p = page({ screen: [shown(A1, true)], server: saved(100), listed: 100 });
+  await p.owuiRead();
+  await p.away(60_000);
+  assert.equal(p.lists.length, 0, "the list is not asked then");
+  assert.equal(freshReads(p), 1);
+});
+
+test("the chat is not in the first pages of the list: it is read, as before", async () => {
+  const p = page({ screen: [shown(A1)], server: saved(100) });   // the list does not name the chat
+  await p.owuiRead();
+  await p.away(60_000);
+  assert.equal(freshReads(p), 1);
+});
+
+test("a chat read that carried no updated_at is never taken as 'not saved since'", async () => {
+  const p = page({ screen: [shown(A1)], server: chatOf(A1, true) });   // no updated_at in the read, none in the list
+  await p.owuiRead();
+  await p.away(60_000);
+  assert.equal(freshReads(p), 1);
 });
