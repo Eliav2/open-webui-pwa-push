@@ -1359,6 +1359,10 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
         shot(page, "web-push-g-chat-menu")
         item = menu.locator("[data-oc-push-item=mute]")
         item.wait_for(timeout=WAIT_MS)
+        # The items are drawn at once; the chat's folder is found in the folders' chat lists meanwhile (a chat not read on this
+        # device is never read for it), and they are drawn again saying the chat's folder is muted.
+        page.wait_for_function("""() => (document.querySelector('[role=menu] [data-oc-push-item=mute]')?.innerText || '')
+                                       .trim().startsWith('Muted')""", timeout=WAIT_MS)
         items = menu.evaluate(ITEMS)
         assert items.index("Mark as read") == items.index("Mark as unread") + 1, items
         assert items[items.index("Mark as read") + 1] == item.inner_text().strip(), items
