@@ -13,7 +13,7 @@ const PARENT = "parent01", SIDE = "side0001", TAB = "tab-side-1", MAIN_TAB = "ma
 
 // `panel`: "sheet" (a phone: the tab's element is not shown until the Tabs button is pressed) or "shown".
 // `tabs`: the parent's saved view.
-function page({ panel, tabs, search = "?oc-side=" + SIDE, activeId = TAB }) {
+function page({ panel, tabs, search = "?oc-side=" + SIDE, activeId = TAB, testHooks = false }) {
   const local = new Map([["token", "user-token"]]), session = new Map(), swListeners = {}, observers = new Set();
   const location = {
     pathname: "/c/" + PARENT, search, hash: "", origin: "https://chat.example",
@@ -80,6 +80,7 @@ function page({ panel, tabs, search = "?oc-side=" + SIDE, activeId = TAB }) {
   };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
+  if (testHooks) sandbox.ocPushTest = true;   // what the e2e's init script sets before the page script runs
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", "test-vapid-public-key").replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
   return { sandbox, location, state, views };
 }
@@ -148,4 +149,16 @@ test("a chat opened with no ?oc-side reads no view and presses nothing", async (
   await settle();
   assert.deepEqual(p.views, []);
   assert.deepEqual(p.state.clicks, []);
+});
+
+test("ocPushSide, a hook for tests and tools, is set only on a page that asked for it (window.ocPushTest)", async () => {
+  const asked = page({ panel: "shown", tabs: SIDE_TABS, activeId: MAIN_TAB, testHooks: true });
+  await asked.sandbox.ocPushReady;
+  await until(() => asked.sandbox.ocPushSide !== undefined);
+  assert.deepEqual({ ...asked.sandbox.ocPushSide }, { chat: PARENT, side: SIDE, opened: true });
+  const user = page({ panel: "shown", tabs: SIDE_TABS, activeId: MAIN_TAB });   // a user's page: the flag is not there
+  await user.sandbox.ocPushReady;
+  await until(() => user.state.selected === TAB);   // the tab was selected: the work is done
+  await settle();
+  assert.equal(user.sandbox.ocPushSide, undefined);
 });

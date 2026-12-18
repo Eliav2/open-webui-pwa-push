@@ -39,6 +39,9 @@
   // Open WebUI's (oc-sw.js kept chats; the kept-chat mark below). The kept copy does
   // for showing the bell; OWN_FRESH asks for the network's (before a mute).
   const OWN_READ = "x-oc-own", OWN_KEPT = "1", OWN_FRESH = "fresh";
+  // What a test or a tool may read of the page's work (ocPushSide, ocPushFolderOf): set only when the page was asked for it, by
+  // window.ocPushTest before this script runs (the e2e's init script, a live check's). A page of a user has neither.
+  const testHook = (name, value) => { if (window.ocPushTest) window[name] = value; };
   const call = (path, body, own = OWN_KEPT) => fetch(path, {
     method: body ? "POST" : "GET",
     headers: { Authorization: "Bearer " + store.get("token"), "Content-Type": "application/json", [OWN_READ]: own },
@@ -860,7 +863,7 @@
     }
     const tabEl = await appears(() => (shown(el()) ? el() : null));
     if (tabEl && chatIdNow() === id && tabEl.getAttribute("aria-selected") !== ARIA.yes) tabEl.click();
-    window.ocPushSide = { chat: id, side, opened: !!tabEl };   // for tests and tools
+    testHook("ocPushSide", { chat: id, side, opened: !!tabEl });
   }
   async function putReply(id, mode) {
     let text = "", drafts = null, draft = null;
@@ -1272,7 +1275,7 @@
         if (folder === undefined) return;
         const drawn = folderKnown(chat);   // what the items say now: drawn again only when the folder is another
         lightFolders.set(chat, folder);
-        window.ocPushFolderOf = { chat, folder };   // for tests and tools
+        testHook("ocPushFolderOf", { chat, folder });
         if (drawn === folder || !menu.isConnected) return;
         menu.querySelectorAll("[data-oc-push-item]").forEach((e) => e.remove());
         put();
