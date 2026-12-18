@@ -2888,9 +2888,8 @@ def old_worker_busy(owui, pw, hold):
     respondWith held) or answers at once and keeps open (HOLD_WAIT, waitUntil held), both in
     e2e/sw_inflight.js; released once the new worker is installed. (A request the worker lets go to
     the network does not hold the new one at all: it activates while that request is on its way.)"""
-    chat, _ = new_chat(owui, "stub", "Chat Old Worker Busy")
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    ctx.add_init_script(PAGE_READS)
     status = {}
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -2905,9 +2904,12 @@ def old_worker_busy(owui, pw, hold):
             while time.time() < end and not state() and status.get(NEW_VERSION_ID) not in past:
                 tab.wait_for_timeout(STATE_POLL_S * 1000)   # CDP events arrive while Playwright waits
             assert state(), status
-        page.goto(f"{BASE}/c/{chat}")
-        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        # A real controlled client, but no app fetches competing with the one event
+        # under test. Even a resolved respondWith can leave a response body outstanding.
+        page.goto(BASE + HELPER_PATH)
+        page.evaluate("() => navigator.serviceWorker.register('/oc-sw.js', {scope: '/'}).then(() => true)")
         controlled(page)
+        page.evaluate("() => { window.oldController = navigator.serviceWorker.controller; }")
         page.evaluate(f"() => {{ window.ocE2eHeld = fetch({json.dumps(hold)}).then((r) => r.text()); }}")
         settled(page, f"""() => new Promise((done) => {{
             navigator.serviceWorker.addEventListener('message', (e) => {{
@@ -2921,9 +2923,13 @@ def old_worker_busy(owui, pw, hold):
         assert page.evaluate("() => window.ocE2eHeld") == "go"
         try:
             until(lambda: status.get(NEW_VERSION_ID) == "activated", past=("redundant",))
+            page.wait_for_function("""() => window.oldController && navigator.serviceWorker.controller &&
+                navigator.serviceWorker.controller !== window.oldController &&
+                navigator.serviceWorker.controller.state === 'activated'""", timeout=WAIT_MS)
         except AssertionError:
             # What the old worker (still the page's) is busy with besides the held event.
             print("old worker in flight:", page.evaluate(INFLIGHT_ASK, INFLIGHT_WAIT_MS))
+            print("bodies the page never read:", page.evaluate("() => window.ocE2eUnread()"))
             raise
     finally:
         ctx.close()
