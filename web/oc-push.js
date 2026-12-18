@@ -39,9 +39,18 @@
   // Open WebUI's (oc-sw.js kept chats; the kept-chat mark below). The kept copy does
   // for showing the bell; OWN_FRESH asks for the network's (before a mute).
   const OWN_READ = "x-oc-own", OWN_KEPT = "1", OWN_FRESH = "fresh";
+  // 0.14.2+ uses an HttpOnly session cookie. Never synthesize a bearer
+  // (including "Bearer null") or turn the cookie into a cache identity.
+  let cookieUser = "";
+  const signedIn = () => store.get("token") || cookieUser;
+  const authHeaders = () => {
+    const token = store.get("token");
+    return token ? { Authorization: "Bearer " + token } : {};
+  };
+  const session = () => call("/api/v1/auths/", undefined, OWN_FRESH);
   const call = (path, body, own = OWN_KEPT) => fetch(path, {
     method: body ? "POST" : "GET",
-    headers: { Authorization: "Bearer " + store.get("token"), "Content-Type": "application/json", [OWN_READ]: own },
+    headers: { ...authHeaders(), "Content-Type": "application/json", [OWN_READ]: own },
     body: body ? JSON.stringify(body) : undefined,
   }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(path + " " + r.status))));
   // The function's state (devices, mutes) is in the user's Open WebUI settings under its own key, not in its
@@ -92,15 +101,27 @@
     return result;
   }
 
-  async function ensure() {
-    if (!store.get("token")) return "no-token";
+  const GRANTED = "granted", UNDECIDED = "default", SAVED = "saved", KEPT_DEVICE = "kept";
+  const NEEDS_ENABLE = "needs-enable", DENIED = "denied";
+  async function ensure(explicit = false) {
+    const cookie = !store.get("token");
+    if (cookie && !PUSH) return "no-token";
+    if (cookie) {
+      const user = await session().catch(() => null);
+      if (!user?.id) { cookieUser = ""; return "no-token"; }
+      if (explicit && user.id !== cookieUser) throw new Error("Account changed; reload this page");
+      cookieUser = user.id;
+    }
     // Open WebUI unregisters every service worker when it updates; this
     // registers ours again on the next page load.
     const reg = await navigator.serviceWorker.register("/oc-sw.js", { scope: "/" });
     await navigator.serviceWorker.ready;
     if (!PUSH) return PUSH_OFF;
-    if (Notification.permission !== "granted") return "no-permission";
-    const user = (await call("/api/v1/auths/"))?.id;
+    if (Notification.permission !== GRANTED) return "no-permission";
+    // Permission alone isn't consent to restore a device removed from the account.
+    if (cookie && !explicit) return NEEDS_ENABLE;
+    const user = cookie ? cookieUser : (await session())?.id;
+    if (!user) throw new Error("Sign in again");
     let sub = await reg.pushManager.getSubscription();
     // Another user signed in on this device, or the key changed: a new
     // subscription, so the old one stops receiving (its push service answers
@@ -122,8 +143,20 @@
   }
 
   // The permission prompt needs a click (iOS requires one).
+  let enabling;
   async function enable() {
-    return (await Notification.requestPermission()) === "granted" ? ensure() : "denied";
+    const permission = Notification.permission === UNDECIDED ? await Notification.requestPermission() : Notification.permission;
+    return permission === GRANTED ? ensure(true) : DENIED;
+  }
+  function enableHere() {
+    return enabling ||= enable().then(async (state) => {
+      window.ocPushState = state;
+      if (state === DENIED) return notice("Allow notifications in this site's browser settings, then tap the bell.");
+      if (state !== SAVED && state !== KEPT_DEVICE) return notice("Notifications not enabled. Reload and try again.");
+      await loadMutes();
+      drawBell();
+    }).catch(() => notice("Could not enable notifications. Reload and try again."))
+      .finally(() => { enabling = null; });
   }
 
   const pill = "position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;gap:4px;" +
@@ -600,7 +633,8 @@
   function drawBell() {
     const b = document.getElementById("oc-push-bell");
     if (!b) return;
-    const { muted, label } = bellState(b.dataset.chat);
+    const { muted, label } = hasDevices ? bellState(b.dataset.chat) :
+      { muted: true, label: "Enable notifications on this device" };
     b.setAttribute("aria-label", label + ": change");
     b.title = label;
     b.dataset.muted = muted === null ? "" : String(muted);
@@ -755,7 +789,7 @@
     const spot = bellSpot();
     const id = spot?.chat || chatIdNow();
     const old = document.getElementById("oc-push-bell");
-    if (!id || !spot || !hasDevices || mutes === null) { old?.remove(); return; }
+    if (!id || !spot || mutes === null) { old?.remove(); return; }
     const placed = spot.before ? old?.nextElementSibling === spot.before : spot.box.firstElementChild === old;
     if (old && old.dataset.chat === id && old.parentElement === spot.box && placed) return;
     old?.remove();
@@ -774,6 +808,7 @@
     b.onclick = (e) => {
       e.stopPropagation();
       if (closedBy && b.contains(closedBy)) { closedBy = null; return; }   // that press closed it
+      if (!hasDevices) return enableHere();
       const open = () => muteMenu(b.getBoundingClientRect(), { chat: id, folder: chatFolder.chat === id ? chatFolder.folder : null });
       if (chatFolder.chat === id) open();
       else loadFolder(id).catch(() => {}).then(open);   // not read yet (the bell was pressed first)
@@ -927,7 +962,7 @@
 
   async function chatPage() {
     seenHere().catch(() => {});
-    if (!store.get("token") || !PUSH) return;
+    if (!signedIn() || !PUSH) return;
     if (mutes === null) await loadMutes().catch(() => {});
     placeBell();
     pendingReply();
@@ -945,7 +980,7 @@
       const t = store.get("token");
       if (t && t !== ranFor) return run();
       window.ocPushState = state;
-      if (state === "no-permission") offer();
+      if (state === NO_PERMISSION) offer();
       chatPage();
       return state;
     });
@@ -970,7 +1005,7 @@
     readOnly();
     outboxNow();
     const t = store.get("token");
-    if (t && t !== ranFor) run();
+    if ((t && t !== ranFor) || (!t && !cookieUser && chatIdNow())) run();
     else chatPage();
   };
   for (const k of ["pushState", "replaceState"]) {
@@ -991,7 +1026,7 @@
     const id = chatIdNow();
     seenHere().catch(() => {});
     // Mutes may have changed on another device.
-    if (PUSH && store.get("token") && id) Promise.all([loadMutes(), loadFolder(id)]).then(drawBell).catch(() => {});
+    if (PUSH && signedIn() && id) Promise.all([loadMutes(), loadFolder(id)]).then(drawBell).catch(() => {});
   });
 
   // --- A chat left on screen while the app was away (ELI-619) ------------------
@@ -1367,7 +1402,13 @@
   const draftFetch = window.fetch;
   window.fetch = function (input, init) {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-    if (url.origin === location.origin && url.pathname === SIGNOUT) draftKeys().forEach(dropKey);
+    if (url.origin === location.origin && url.pathname === SIGNOUT) {
+      cookieUser = "";
+      mutes = null;
+      hasDevices = false;
+      document.getElementById("oc-push-bell")?.remove();
+      draftKeys().forEach(dropKey);
+    }
     if (url.origin === location.origin && url.pathname === COMPLETIONS && init?.body) {
       let chat = "";
       try { chat = JSON.parse(init.body).chat_id || ""; } catch (_) {}   // not JSON: not a send
