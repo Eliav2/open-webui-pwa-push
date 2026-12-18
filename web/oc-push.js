@@ -345,6 +345,8 @@
   // chat -> the server's currentId in this tab's last read of it (Open WebUI's own, or the resync's): ELI-619 tells a
   // branch picked here ('<' / '>', which Open WebUI 0.13.5 never saves) from one another device chose since.
   const seenLeaf = new Map();
+  // chat -> its updated_at in the same read: the resync asks the chat list for it first and reads the chat only when it moved.
+  const seenSaved = new Map();
   const BODY_READERS = ["json", "text", "blob", "arrayBuffer"];
   const BODY_WAIT_MS = 120000;
   const refreshedKept = new Set();   // chats whose refresh got the kept copy too (no network then)
@@ -419,6 +421,7 @@
         return json.call(this).then((v) => {
           const leaf = v?.chat?.history?.currentId;
           if (leaf) seenLeaf.set(id, leaf);
+          if (v?.updated_at !== undefined) seenSaved.set(id, v.updated_at);
           return v;
         });
       };
@@ -536,6 +539,27 @@
     return chatFolder.chat === chat && chatFolder.folder === folder;
   }
 
+  // The folder of a chat this page has not read, found without reading it (the chat's ⋯ in the sidebar; a long chat is megabytes,
+  // ELI-628): the folders' chat lists, 10 a page. A folder id; null: in none of the folders; undefined: not known (a list
+  // too long to search, or an error). chat -> folder, kept apart from chatFolder, which is the open chat's.
+  const lightFolders = new Map();
+  async function folderOfChat(chat) {
+    await loadFolders();
+    const inFolder = async (folder) => {
+      for (let page = 1; page <= FOLDER_LIST_PAGES; page++) {
+        const list = await call("/api/v1/chats/folder/" + folder + "/list?page=" + page, undefined, OWN_FRESH).catch(() => null);
+        if (!Array.isArray(list)) return undefined;
+        if (list.some((c) => c.id === chat)) return folder;
+        if (list.length < FOLDER_LIST_PAGE) return null;
+      }
+      return undefined;
+    };
+    const answers = await Promise.all(Object.keys(folders).map(inFolder));
+    return answers.find((f) => f) ?? (answers.includes(undefined) ? undefined : null);
+  }
+  // The folder this page knows a chat to be in: the open chat's, or what the chat's ⋯ found; null when it knows of none.
+  const folderKnown = (id) => (chatFolder.chat === id ? chatFolder.folder : lightFolders.get(id) ?? null);
+
   // seconds: 0 always, null unmute.
   async function setMute(list, id, seconds) {
     const next = await updateState((now) => {
@@ -568,7 +592,7 @@
   function bellState(id) {
     const own = until(CHATS, id);
     if (own !== null) return { muted: own, label: fmt(own) };
-    const f = chatFolder.chat === id ? mutedFolder(chatFolder.folder) : null;
+    const f = mutedFolder(folderKnown(id));
     if (f) return { muted: until(FOLDERS, f), label: fmt(until(FOLDERS, f)) + " (folder " + folderName(f) + ")" };
     return { muted: null, label: "Notifications on" };
   }
@@ -1019,17 +1043,38 @@
   const SECOND_MS = 1000;
   const loadedAt = Date.now();
   const MAX_DEPTH = 100000;   // a parent loop in a damaged history ends the walk
+  // When the chat was last saved, from the chat list (60 a page, the latest first, pinned and in folders too), not from the chat:
+  // a long chat is megabytes (ELI-628). undefined: not found in the first pages, or the list failed.
+  const CHAT_LIST_PAGE = 60, CHAT_LIST_PAGES = 3;
+  async function savedAt(chat) {
+    for (let page = 1; page <= CHAT_LIST_PAGES; page++) {
+      const list = await call("/api/v1/chats/?include_pinned=true&include_folders=true&page=" + page, undefined, OWN_FRESH).catch(() => null);
+      if (!Array.isArray(list)) return undefined;
+      const found = list.find((c) => c.id === chat);
+      if (found) return found.updated_at;
+      if (list.length < CHAT_LIST_PAGE) return undefined;
+    }
+    return undefined;
+  }
   // Open WebUI's own refresh, if it makes one, goes first: the screen is compared after it.
   const resyncSoon = () => setTimeout(() => resync().catch(() => {}), RESYNC_SETTLE_MS);
   async function resync() {
     const id = chatIdNow();
     if (!id || !navigator.onLine || !store.get("token") || keptChats.has(id) || reading.get(id) > 0) return;
-    const h = (await call("/api/v1/chats/" + id, undefined, OWN_FRESH).catch(() => null))?.chat?.history;
+    // Saved since this tab last read it? A screen with no reply running, and a chat not saved since this tab's last read of it, is
+    // not behind: nothing is read. Anything else reads the chat, as before.
+    const on = screenLeaf();
+    const was = seenSaved.get(id);
+    if (on && !on.running && was !== undefined && (await savedAt(id)) === was) return;
+    if (id !== chatIdNow() || reading.get(id) > 0) return;
+    const read = await call("/api/v1/chats/" + id, undefined, OWN_FRESH).catch(() => null);
+    const h = read?.chat?.history;
     if (!h || id !== chatIdNow() || reading.get(id) > 0) return;
     const msgs = h.messages || {}, leaf = h.currentId, last = msgs[leaf], s = screenLeaf();
     if (!leaf || !last || !s) return;
     const ahead = serverAhead(id, msgs, leaf, last, s);
     seenLeaf.set(id, leaf);
+    if (read.updated_at !== undefined) seenSaved.set(id, read.updated_at);
     if (!ahead) return;
     let at = 0;
     try { at = Number(sessionStorage.getItem(RESYNC_AT)) || 0; } catch (_) { return; }
@@ -1197,9 +1242,6 @@
     window[CONTRACT[chat ? "chat" : "folder"]] = "ok";
     if (!store.get("token")) return;
     if (PUSH && mutes === null) await loadMutes().catch(() => {});
-    // The chat's folder (for the "muted by folder" label): the kept copy when there is one (not the whole chat again, ELI-628);
-    // a folder mute is checked against the chat when chosen (chatIsIn).
-    if (PUSH && chat && chatFolder.chat !== chat) await loadFolder(chat).catch(() => {});
     if (PUSH && !chat) await loadFolders().catch(() => {});
     const put = () => {
       if (!menu.isConnected) return;
@@ -1214,7 +1256,7 @@
       if (chat) {
         const state = bellState(chat);
         ourItem(native, prev, "mute", muteLabel(state) || "Mute notifications", BELL + (state.muted === null ? "" : SLASH),
-          (r) => muteMenu(r, { chat, folder: chatFolder.chat === chat ? chatFolder.folder : null }));
+          (r) => muteMenu(r, { chat, folder: folderKnown(chat) }));
       } else {
         const by = mutedFolder(what.folder);
         ourItem(native, prev, "mute", by ? fmt(until(FOLDERS, by)) + (by === what.folder ? "" : " (" + folderName(by) + ")") : "Mute folder",
@@ -1222,6 +1264,20 @@
       }
     };
     put();
+    // The chat's folder (for the "muted by folder" label): the open chat's is known; another chat's is looked up in the folders'
+    // chat lists while the menu is open, never by reading the chat (ELI-628), and the items are drawn again with it. A folder mute
+    // is checked against the chat when chosen (chatIsIn).
+    if (PUSH && chat && chatFolder.chat !== chat) {
+      folderOfChat(chat).then((folder) => {
+        if (folder === undefined) return;
+        const drawn = folderKnown(chat);   // what the items say now: drawn again only when the folder is another
+        lightFolders.set(chat, folder);
+        window.ocPushFolderOf = { chat, folder };   // for tests and tools
+        if (drawn === folder || !menu.isConnected) return;
+        menu.querySelectorAll("[data-oc-push-item]").forEach((e) => e.remove());
+        put();
+      }).catch(() => {});
+    }
     // Open WebUI may redraw the menu's items while it is open: put ours back.
     const watch = new MutationObserver(() => {
       if (!menu.isConnected) return watch.disconnect();
@@ -1332,11 +1388,16 @@
     const list = tokenUser() ? draftKeys(own) : [];
     if (!list.length || !navigator.onLine) return;
     if (!(await call("/api/v1/auths/", null, OWN_FRESH).catch(() => null))?.id) return;
+    const gone = (res) => res?.status === NO_CHAT && !res.headers.get(NOT_SAVED_HEADER) && !res.headers.get(KEPT_HEADER);
+    const ask = (path) => fetch(path, {
+      headers: { Authorization: "Bearer " + store.get("token"), [OWN_READ]: OWN_FRESH },
+    }).catch(() => null);
     for (const k of list) {
-      const res = await fetch("/api/v1/chats/" + k.slice(own.length), {
-        headers: { Authorization: "Bearer " + store.get("token"), [OWN_READ]: OWN_FRESH },
-      }).catch(() => null);
-      if (res?.status === NO_CHAT && !res.headers.get(NOT_SAVED_HEADER) && !res.headers.get(KEPT_HEADER)) dropKey(k);
+      const chat = k.slice(own.length);
+      // The chat's pinned flag answers 200 for the user's own chat and the same 401 for one that is not there, in a few bytes
+      // (ELI-628: the chat itself is megabytes). Only that 401 is asked again of the chat, which answers for a chat the user
+      // does not own but may write in.
+      if (gone(await ask("/api/v1/chats/" + chat + "/pinned")) && gone(await ask("/api/v1/chats/" + chat))) dropKey(k);
     }
   }
   dropGoneDrafts();
