@@ -461,6 +461,33 @@ def browser(owui, pw):
     ctx.close()
 
 
+def allow_notifications(ctx):
+    """What the user's Allow in the prompt does: notifications and push for this origin."""
+    ctx.grant_permissions(["notifications"], origin=BASE)
+    # The permission lasts as long as this session (detached, it is "default" again), so it stays
+    # attached, on a tab of its own: one on the page undoes ctx.set_offline on its next load.
+    ctx.new_cdp_session(ctx.new_page()).send("Browser.setPermission", {
+        "permission": {"name": "push", "userVisibleOnly": True}, "setting": "granted", "origin": BASE})
+
+
+@pytest.fixture(scope="module")
+def subscribed(owui, browser, push_service):
+    """The browser has allowed notifications and this device is subscribed and connected to the push
+    service: a test that needs it asks for it, so it passes alone and in any order. In the suite the
+    sign-up test above has done it by then (its own offer flow needs the permission undecided, so
+    the grant stays in it), and this finds the permission granted and does nothing."""
+    ctx, page = browser
+    page.goto(BASE + "/")
+    if ready(page) == "no-permission":
+        allow_notifications(ctx)
+        page.bring_to_front()
+        page.get_by_role("button", name="Enable notifications for replies").click()
+        page.wait_for_function("() => window.ocPushState !== 'no-permission'", timeout=WAIT_MS)
+        assert page.evaluate("() => window.ocPushState") == "saved"
+    assert ready(page) in ("kept", "saved")
+    push_connection_live(ctx, BASE)
+
+
 def test_a_fresh_sign_up_gets_the_offer_without_a_reload(owui, pw):
     # Open WebUI signs up (and in) on the client: it stores the token and navigates without
     # loading a page. The page script loaded signed out must notice and offer, once.
@@ -493,12 +520,7 @@ def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser, push_se
     if os.environ.get("E2E_SHOTS"):
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)   # Open WebUI drawn around it
         page.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "web-push-offer.png"))
-    # What the user's Allow in the prompt does: notifications and push for this origin.
-    ctx.grant_permissions(["notifications"], origin=BASE)
-    # The permission lasts as long as this session (detached, it is "default" again), so it stays
-    # attached, on a tab of its own: one on the page undoes ctx.set_offline on its next load.
-    ctx.new_cdp_session(ctx.new_page()).send("Browser.setPermission", {
-        "permission": {"name": "push", "userVisibleOnly": True}, "setting": "granted", "origin": BASE})
+    allow_notifications(ctx)
     page.bring_to_front()
     page.get_by_role("button", name="Enable notifications for replies").click()
     page.wait_for_function("() => window.ocPushState !== 'no-permission'", timeout=WAIT_MS)
@@ -847,20 +869,24 @@ def read(page, chat_id):
     return sorted(n["tag"] for n in page.evaluate(NOTES))
 
 
-def test_opening_a_chat_clears_its_notifications(owui, browser, push_service):
+def test_opening_a_chat_clears_its_notifications(owui, browser, push_service, subscribed):
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
     assert ready(page) in ("kept", "saved")
     other = behind(ctx, page)
     page.evaluate(CLEAR)
+    # Chrome closes a shown notification by itself after about 25 s (measured here: 25.3 s), and a push
+    # takes seconds to arrive: the three replies are all sent first, so the three show together and the
+    # first is not gone by the time the last shows.
     chats = {}
     for name in ("X", "Y", "Z"):
         chat, msg = new_chat(token, "stub", "Chat " + name)
         reply(token, "stub", chat, msg)
+        chats[name] = chat
+    for chat in chats.values():
         (d,) = seen_for(page, chat)
         assert d["shown"]
-        chats[name] = chat
     tag = {k: f"chat-{v}" for k, v in chats.items()}
     assert sorted(n["tag"] for n in page.evaluate(NOTES)) == sorted(tag.values())
     # Opened by any route, not only the notification: a page load ...
