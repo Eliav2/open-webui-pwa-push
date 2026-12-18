@@ -55,7 +55,7 @@ fi
 # that fails to bind and a test that then talks to the other one.
 for port in "$owui_port" "$worker_port" "$inspector_port"; do
   if ss -ltn "sport = :$port" | grep -q LISTEN; then
-    echo "port $port is already in use: another stack? (E2E_NAME=$name; the ports are E2E_OWUI_PORT / E2E_WORKER_PORT / E2E_INSPECTOR_PORT)" >&2
+    echo "port $port is already in use, by another stack or process, or by an earlier run of this one (E2E_NAME=$name: stack.sh down <run_dir> stops it); the ports are E2E_OWUI_PORT / E2E_WORKER_PORT / E2E_INSPECTOR_PORT" >&2
     exit 1
   fi
 done
