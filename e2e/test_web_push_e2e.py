@@ -39,6 +39,7 @@ BASE = os.environ.get("E2E_BASE", "http://localhost:18787")   # the Worker
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 CHROME = os.environ.get("E2E_CHROME", "/usr/bin/google-chrome")
+CONTEXT_GONE = "Execution context was destroyed"   # Playwright's word for a page that unloaded under an evaluate
 WAIT_MS = 60000  # a safety net for each state wait, never expected to expire
 DIAG_LOG_S = 300    # push_diagnostics: the function's log lines of the last 5 minutes
 DIAG_CHARS = 6000   # and at most this much of each chrome:// page
@@ -237,8 +238,14 @@ def settled(page, check, arg=None):
     wait for a Promise (a Promise is truthy), so a check on caches is polled here instead."""
     end = time.time() + WAIT_MS / 1000
     while time.time() < end:
-        if page.evaluate(check, arg):
-            return
+        try:
+            if page.evaluate(check, arg):
+                return
+        except PlaywrightError as e:
+            # The document unloaded under the check (Open WebUI reloads itself when a chunk of its app failed to load):
+            # the state is the next document's to answer, so ask again.
+            if CONTEXT_GONE not in str(e):
+                raise
         time.sleep(STATE_POLL_S)
     print(sw_diagnostics(page))
     raise AssertionError("never settled: " + check[:120])
@@ -1693,7 +1700,6 @@ def chat_list_read(url):
 
 BOOT_READS = ("**/api/v1/users/user/settings", chat_list_read, "**/api/v1/chats/pinned")
 PINNED_PATH = "/api/v1/chats/pinned"
-CONTEXT_GONE = "Execution context was destroyed"   # Playwright's word for a page that unloaded under an evaluate
 KEPT_APP = "oc-shell-v1"   # oc-sw.js SHELL
 NO_API_CACHES = "() => caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith('oc-api-')).map((k) => caches.delete(k))))"
 
@@ -2317,7 +2323,7 @@ def warm_kept(page, chat):
     # Open WebUI 0.13.5 awaits the user's machines before it sets the model list, and follows a chat only
     # once the models are in (ELI-564): a person who opened the chat before has that list kept too.
     # (An Open WebUI without that list, 0.13.2: nothing to wait for.)
-    if page.evaluate("() => fetch('/api/v1/machines/', {headers: {Authorization: 'Bearer ' + localStorage.token}}).then((r) => r.status)") == 404:
+    if page.evaluate("() => fetch('/api/v1/machines/', {headers: {Authorization: 'Bearer ' + localStorage.token}}).then((r) => r.text().then(() => r.status))") == 404:
         return
     settled(page, """() => caches.keys().then(async (ks) => {
         for (const k of ks.filter((k) => k.startsWith('oc-api-')))
@@ -2848,7 +2854,7 @@ def test_a_sign_out_drops_the_kept_chats(owui, pw):
         warm_kept(page, chat)
         type_draft(page, chat, "a draft before the sign-out")
         assert page.evaluate(DRAFT_COPIES), "the draft has no copy that outlives the tab"
-        page.evaluate("() => fetch('/api/v1/auths/signout', {method: 'POST', credentials: 'include'})")
+        page.evaluate("() => fetch('/api/v1/auths/signout', {method: 'POST', credentials: 'include'}).then((r) => r.text())")
         settled(page, "() => caches.keys().then((ks) => !ks.some((k) => k.startsWith('oc-api-')))")
         assert page.evaluate(DRAFT_COPIES) == [], "a draft copy stayed after the sign-out"
     finally:
@@ -2993,6 +2999,38 @@ def took_over(tab):
             return True
         tab.wait_for_timeout(STATE_POLL_S * 1000)   # CDP events arrive while Playwright waits
     return False
+
+
+def test_settled_asks_again_when_the_page_unloads_under_its_check(pw):
+    """Open WebUI reloads itself when a chunk of its app fails to load (a 500 under load), and a check running in the old
+    document then fails with "Execution context was destroyed". That is the page not yet settled, not a failed test
+    (run 50273708762: the draft test died in warm())."""
+    browser = pw.chromium.launch()
+    try:
+        page = browser.new_page()
+        page.goto("about:blank")
+        # The first document's check reloads it and never answers; the reloaded document (window.name is kept) answers.
+        settled(page, """() => { if (window.name === 'seen') return true; window.name = 'seen'; location.reload();
+            return new Promise(() => {}); }""")
+    finally:
+        browser.close()
+
+
+@needs_offline
+def test_warm_kept_leaves_none_of_its_own_reads_unread(owui, pw):
+    """The service worker counts as busy until every body it answered with is read, and a new worker waits for it
+    (the kill-switch test's takeover, run 50273708762 attempt 1: the machines probe of warm_kept was never read)."""
+    chat, _ = new_chat(owui, "stub", "Chat Unread Probe")
+    ctx = chrome(pw)
+    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    ctx.add_init_script(PAGE_READS)
+    try:
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        warm_kept(page, chat)
+        unread = [u for u in page.evaluate("() => window.ocE2eUnread()") if "/api/v1/machines/" in u]
+        assert not unread, unread
+    finally:
+        ctx.close()
 
 
 @needs_offline
@@ -3474,7 +3512,7 @@ def test_a_send_that_fails_on_the_network_waits_and_goes_once(owui, browser):
         # message waits for the next load, held: no reload again, no send again (each load's send failing reloaded it).
         page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
         try:
-            page.evaluate(f"() => fetch({json.dumps(PINNED_PATH)}).then(() => 0)")
+            page.evaluate(f"() => fetch({json.dumps(PINNED_PATH)}).then((r) => r.text()).then(() => 0)")
         except PlaywrightError as e:
             if CONTEXT_GONE not in str(e):
                 raise
