@@ -1,5 +1,5 @@
 // For Cloudflare's "Deploy to Cloudflare" button (README.md): the Worker example, from the repo's root so it
-// can import web/. No routes: add <your Open WebUI host>/oc-sw.js and /static/loader.js to the deployed Worker.
+// can import web/. No routes: add <your Open WebUI host>/oc-sw.js, /static/loader.js and /oc-push-state to the deployed Worker.
 // To deploy by hand, use examples/cloudflare-worker/wrangler.example.jsonc instead.
 {
   "name": "open-webui-pwa-push",

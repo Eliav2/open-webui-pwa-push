@@ -34,7 +34,7 @@ It works with **any Open WebUI**, whatever models you use. Nothing in Open WebUI
 | Page script | [`web/oc-push.js`](./web/oc-push.js) | `/static/loader.js` | Registers the service worker; offers "Enable notifications" and saves each device's subscription; adds the bell and the menu items; the offline and "Updating…" pills | everything |
 | Event function | [`openclaw_web_push.py`](./openclaw_web_push.py) | an Open WebUI function | On each `chat.finished` and each `channel.message`, sends a push to each of the user's devices | push only |
 
-Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock install), but it rebuilds `/static` on every start, so both scripts come from the proxy, not from Open WebUI's files. The [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) and [nginx](#serve-the-scripts-with-nginx) examples answer exactly those two paths and pass everything else through.
+Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock install), but it rebuilds `/static` on every start, so both scripts come from the proxy, not from Open WebUI's files. The [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) and [nginx](#serve-the-scripts-with-nginx) examples serve those two scripts. Cookie sessions also need the Worker route below.
 
 **Push is optional.** Without the VAPID key and the function id the proxy serves the same scripts with push off (SW-only mode): offline open and instant chat open work, and nothing about notifications shows. Checked on a live install with the function on, turned off, and deleted: the service worker registered, a chat opened before came from the kept copy, and with every request to the server blocked the chat still opened, read-only.
 
@@ -100,7 +100,7 @@ Open Open WebUI and click **Enable notifications** ([below](#enable-notification
 
 ### Serve the scripts with a Cloudflare Worker
 
-[`examples/cloudflare-worker`](./examples/cloudflare-worker) is a Worker for exactly two routes of your Open WebUI hostname: `/oc-sw.js`, which it serves itself, and `/static/loader.js`, which it fetches from Open WebUI and appends the page script to. It never runs on `/api`, `/ws` or `/_app`.
+[`examples/cloudflare-worker`](./examples/cloudflare-worker) is a Worker for three routes of your Open WebUI hostname: `/oc-sw.js`, which it serves itself, and `/static/loader.js`, which it fetches from Open WebUI and appends the page script to. For cookie sessions add `/oc-push-state` on that same host, behind the same access controls. The Worker checks the requested account against Open WebUI using the same incoming cookie for authentication and settings access. Without this route, cookie-based push settings are unavailable; there is no fallback to unbound writes. The static nginx example alone is not sufficient for cookie sessions. It never runs on `/api`, `/ws` or `/_app`.
 
 Its settings (`vars`):
 
@@ -135,7 +135,7 @@ Or with Cloudflare's button, which copies this repo into your GitHub account and
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Eliav2/open-webui-pwa-push)
 
-Then, in the Worker's **Settings > Domains & Routes**, add the two routes `<your Open WebUI host>/oc-sw.js` and `<your Open WebUI host>/static/loader.js`, and for push add `VAPID_PUBLIC_KEY` and `FUNCTION_ID` under **Settings > Variables**.
+Then, in the Worker's **Settings > Domains & Routes**, add the three routes `<your Open WebUI host>/oc-push-state`, `<your Open WebUI host>/oc-sw.js` and `<your Open WebUI host>/static/loader.js`, and for push add `VAPID_PUBLIC_KEY` and `FUNCTION_ID` under **Settings > Variables**.
 
 **Behind Cloudflare Access**, add a second Access application with a **Bypass** policy for `/oc-sw.js` and the icons (`/static/favicon.png`, `/static/logo.png`, `/static/apple-touch-icon.png`, `/static/web-app-manifest-*.png`). The browser checks for a new service worker without your Access session, and iOS fetches the Home Screen icon without it. These are static files with no data in them. Do not bypass all of `/static`.
 

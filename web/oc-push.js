@@ -41,7 +41,48 @@
   const OWN_READ = "x-oc-own", OWN_KEPT = "1", OWN_FRESH = "fresh";
   // 0.14.2+ uses an HttpOnly session cookie. Never synthesize a bearer
   // (including "Bearer null") or turn the cookie into a cache identity.
-  let cookieUser = "";
+  let cookieUser = "", generation = 0;
+  const identity = () => ({ generation, user: cookieUser, token: store.get("token") });
+  const current = (a) => a.generation === generation && a.user === cookieUser && a.token === store.get("token");
+  function invalidate() {
+    generation++;
+    cookieUser = "";
+    mutes = loadingMutes = null;
+    hasDevices = false;
+    window.ocPushState = "no-token";
+    document.getElementById("oc-push-bell")?.remove();
+    document.getElementById("oc-push-mute-menu")?.remove();
+  }
+  function check(a) {
+    if (!current(a)) throw new Error("Account changed");
+  }
+  async function validate(a) {
+    check(a);
+    if (a.token) return;
+    const user = await session().catch(() => null);
+    check(a);
+    if (!a.user || user?.id !== a.user) {
+      invalidate();
+      throw new Error("Reload to confirm the account");
+    }
+  }
+  async function boundState(a, body) {
+    check(a);
+    if (!a.user) throw new Error("No session");
+    const response = await fetch("/oc-push-state", {
+      method: body ? "POST" : "GET", cache: "no-store", redirect: "error",
+      headers: { "x-oc-account": a.user, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const result = response.ok && await response.json();
+    check(a);
+    if (result?.account !== a.user) {
+      invalidate();
+      throw new Error("Account check failed");
+    }
+    await validate(a);
+    return result.state;
+  }
   const signedIn = () => store.get("token") || cookieUser;
   const authHeaders = () => {
     const token = store.get("token");
@@ -50,6 +91,7 @@
   const session = () => call("/api/v1/auths/", undefined, OWN_FRESH);
   const call = (path, body, own = OWN_KEPT) => fetch(path, {
     method: body ? "POST" : "GET",
+    credentials: store.get("token") ? "omit" : "same-origin",
     headers: { ...authHeaders(), "Content-Type": "application/json", [OWN_READ]: own },
     body: body ? JSON.stringify(body) : undefined,
   }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(path + " " + r.status))));
@@ -61,16 +103,25 @@
   // `own`: the worker answers a read marked OWN_KEPT with the network's copy while it comes in time (the kept one only when
   // it is slow or down), and OWN_FRESH (the read before a write) with the network's alone: a kept copy of the state read
   // before a write put an old state back over a mute written a moment before (Open WebUI 0.13.5).
-  async function loadState(own = OWN_KEPT) {
+  async function loadState(own = OWN_KEPT, a = identity()) {
+    if (!a.token) return boundState(a);
     const [settings, legacy] = await Promise.all([call(SETTINGS, undefined, own), call("/api/v1/functions/id/" + FN + "/valves/user", undefined, own)]);
+    check(a);
     return { ...(legacy || {}), ...(settings?.[STATE_KEY_PREFIX + FN] || {}) };
   }
   // Read the state right before the write and change some fields. Two devices writing at the same moment can
   // still lose one write; the next write of either heals it.
-  async function updateState(change) {
-    const now = await loadState(OWN_FRESH);
+  async function updateState(change, a = identity()) {
+    await validate(a);
+    const now = await loadState(OWN_FRESH, a);
+    check(a);
     const next = { ...now, ...change(now) };
-    await call(SETTINGS + "/update", { [STATE_KEY_PREFIX + FN]: next });
+    const body = { [STATE_KEY_PREFIX + FN]: next };
+    await validate(a);
+    check(a);
+    if (a.token) await call(SETTINGS + "/update", body);
+    else await boundState(a, body);
+    check(a);
     return next;
   }
   const parse = (raw, empty) => { try { return JSON.parse(raw || empty) || JSON.parse(empty); } catch (_) { return JSON.parse(empty); } };
@@ -82,9 +133,10 @@
   const GONE = "gone", FINGERPRINT_CHARS = 32, HEX = 16, HEX_DIGITS = 2;
   const fingerprint = async (endpoint) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint)))]
     .map((b) => b.toString(HEX).padStart(HEX_DIGITS, "0")).join("").slice(0, FINGERPRINT_CHARS);
-  async function save(sub) {
+  async function save(sub, a) {
     const s = sub.toJSON();
     const print = await fingerprint(s.endpoint);
+    check(a);
     let result = "kept";
     let device = store.get("ocPushDevice");
     if (!device) { device = crypto.randomUUID(); store.set("ocPushDevice", device); }
@@ -97,47 +149,61 @@
       list = list.filter((x) => x.device !== device);
       list.push({ ...s, device, ua: navigator.userAgent.slice(0, 120), at: Date.now() });
       return { subscriptions: JSON.stringify(list) };
-    });
+    }, a);
+    check(a);
     return result;
   }
 
   const GRANTED = "granted", UNDECIDED = "default", SAVED = "saved", KEPT_DEVICE = "kept";
   const NEEDS_ENABLE = "needs-enable", DENIED = "denied";
   async function ensure(explicit = false) {
-    const cookie = !store.get("token");
+    const before = identity();
+    const cookie = !before.token;
     if (cookie && !PUSH) return "no-token";
     if (cookie) {
       const user = await session().catch(() => null);
-      if (!user?.id) { cookieUser = ""; return "no-token"; }
+      check(before);
+      if (!user?.id) { invalidate(); return "no-token"; }
+      if (cookieUser && user.id !== cookieUser) invalidate();
       if (explicit && user.id !== cookieUser) throw new Error("Account changed; reload this page");
       cookieUser = user.id;
     }
     // Open WebUI unregisters every service worker when it updates; this
     // registers ours again on the next page load.
+    const a = identity();
     const reg = await navigator.serviceWorker.register("/oc-sw.js", { scope: "/" });
     await navigator.serviceWorker.ready;
     if (!PUSH) return PUSH_OFF;
-    if (Notification.permission !== GRANTED) return "no-permission";
-    // Permission alone isn't consent to restore a device removed from the account.
-    if (cookie && !explicit) return NEEDS_ENABLE;
-    const user = cookie ? cookieUser : (await session())?.id;
+    if (!cookie && Notification.permission !== GRANTED) return NO_PERMISSION;
+    check(a);
+    const user = cookie ? a.user : (await session())?.id;
     if (!user) throw new Error("Sign in again");
     let sub = await reg.pushManager.getSubscription();
     // Another user signed in on this device, or the key changed: a new
     // subscription, so the old one stops receiving (its push service answers
     // 410 and the function drops it).
     if (sub && (store.get("ocPushUser") !== user || !sameKey(sub.options?.applicationServerKey))) {
+      await validate(a);
       await sub.unsubscribe();
       sub = null;
     }
-    const subscribe = () => reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID) });
+    check(a);
+    if (Notification.permission !== GRANTED) return "no-permission";
+    // Permission alone isn't consent to restore a device removed from the account.
+    if (cookie && !explicit) return NEEDS_ENABLE;
+    const subscribe = async () => {
+      await validate(a);
+      return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID) });
+    };
     sub ||= await subscribe();
-    let result = await save(sub);
+    let result = await save(sub, a);
     // Retired by the push service: a new subscription in its place.
     if (result === GONE) {
+      await validate(a);
       await sub.unsubscribe();
-      result = await save(await subscribe());
+      result = await save(await subscribe(), a);
     }
+    check(a);
     store.set("ocPushUser", user);
     return result;
   }
@@ -145,11 +211,15 @@
   // The permission prompt needs a click (iOS requires one).
   let enabling;
   async function enable() {
+    const a = identity();
     const permission = Notification.permission === UNDECIDED ? await Notification.requestPermission() : Notification.permission;
+    check(a);
     return permission === GRANTED ? ensure(true) : DENIED;
   }
   function enableHere() {
+    const a = identity();
     return enabling ||= enable().then(async (state) => {
+      check(a);
       window.ocPushState = state;
       if (state === DENIED) return notice("Allow notifications in this site's browser settings, then tap the bell.");
       if (state !== SAVED && state !== KEPT_DEVICE) return notice("Notifications not enabled. Reload and try again.");
@@ -538,13 +608,17 @@
   // share the one read on its way instead of each asking the server.
   let loadingMutes = null, problemShown = "";
   function loadMutes() {
-    return loadingMutes ||= loadState().then((v) => {
+    if (loadingMutes) return loadingMutes;
+    const a = identity();
+    const pending = loadState().then((v) => {
+      check(a);
       mutes = { [CHATS]: parse(v[CHATS], "{}"), [FOLDERS]: parse(v[FOLDERS], "{}") };
       hasDevices = parse(v.subscriptions, "[]").length > 0;
       // The function could not send this user's notifications (openclaw_web_push.py
       // push_problem, e.g. no usable VAPID subject): say why, once per page.
       if (v.push_problem && hasDevices && v.push_problem !== problemShown) notice(problemShown = v.push_problem, { stay: true });
-    }).finally(() => { loadingMutes = null; });
+    }).finally(() => { if (loadingMutes === pending) loadingMutes = null; });
+    return loadingMutes = pending;
   }
 
   async function loadFolders() {
@@ -595,6 +669,7 @@
 
   // seconds: 0 always, null unmute.
   async function setMute(list, id, seconds) {
+    const a = identity();
     const next = await updateState((now) => {
       const m = parse(now[list], "{}");
       const nowS = Math.floor(Date.now() / 1000);
@@ -602,7 +677,8 @@
       if (seconds === null) delete m[id];
       else m[id] = seconds ? nowS + seconds : 0;
       return { [list]: JSON.stringify(m) };
-    });
+    }, a);
+    check(a);
     mutes = { ...mutes, [list]: parse(next[list], "{}") };
     drawBell();
     window.ocPushMuted = { list, id, seconds };   // for tests and tools
@@ -973,9 +1049,12 @@
 
   // One run at a time; each run is for the token it started with.
   let running = null, ranFor;
-  const run = () => running ||= (ranFor = store.get("token"), ensure())
+  const run = () => {
+    const started = generation;
+    return running ||= (ranFor = store.get("token"), ensure())
     .catch((e) => "error:" + e.message).then((state) => {
       running = null;
+      if (started !== generation) return "no-token";
       // The token changed while this run was on its way: the result is stale.
       const t = store.get("token");
       if (t && t !== ranFor) return run();
@@ -984,6 +1063,7 @@
       chatPage();
       return state;
     });
+  };
 
   // Open WebUI signs in, signs up and signs out without a page load: it stores
   // the token, then navigates on the client (SvelteKit calls history.pushState
@@ -1403,10 +1483,7 @@
   window.fetch = function (input, init) {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
     if (url.origin === location.origin && url.pathname === SIGNOUT) {
-      cookieUser = "";
-      mutes = null;
-      hasDevices = false;
-      document.getElementById("oc-push-bell")?.remove();
+      invalidate();
       draftKeys().forEach(dropKey);
     }
     if (url.origin === location.origin && url.pathname === COMPLETIONS && init?.body) {

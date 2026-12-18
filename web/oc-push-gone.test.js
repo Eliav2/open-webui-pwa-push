@@ -22,7 +22,14 @@ function page(state, legacy = null, opts = {}) {
   const local = new Map([["token", "user-token"], ["ocPushUser", "u1"], ["ocPushDevice", "dev1"]]);
   if (opts.cookie) local.delete("token");
   if (opts.dismissed) local.set("ocPushOffer", "dismissed");
+  if (opts.previous) local.set("ocPushUser", opts.previous);
   const writes = [], unsubscribed = [];
+  let user = "u1", reads = 0;
+  async function stateRead() {
+    const result = JSON.stringify(opts.cookie ? {account:user, state: settings[STATE]} : settings);
+    await opts.onRead?.(++reads, () => { user = "u2"; });
+    return new Response(result);
+  }
   const keyBytes = Uint8Array.from(Buffer.from(VAPID, "base64url"));
   const subscription = (endpoint) => ({
     endpoint, options: { applicationServerKey: keyBytes.buffer },
@@ -37,16 +44,21 @@ function page(state, legacy = null, opts = {}) {
   const fetch = async (url, init = {}) => {
     if (opts.cookie && new Headers(init.headers).has("Authorization")) throw Error("unexpected bearer");
     const u = String(url);
-    if (u.endsWith("/users/user/settings/update")) {
+    if (u === "/oc-push-state") {
+      if (opts.missing) return new Response("missing", {status:404});
+      if (init.headers["x-oc-account"] !== user) return new Response("", {status:403});
+      if (!init.body) return stateRead();
+    }
+    if (u === "/oc-push-state" || u.endsWith("/users/user/settings/update")) {
       const body = JSON.parse(init.body);
       writes.push(body[STATE]);
       Object.assign(settings, body);
-      return new Response(JSON.stringify(settings));
+      return new Response(JSON.stringify(opts.cookie ? { account:user } : settings));
     }
-    if (u.endsWith("/users/user/settings")) return new Response(JSON.stringify(settings));
+    if (u.endsWith("/users/user/settings")) return stateRead();
     if (u.endsWith("/valves/user")) return new Response(JSON.stringify(legacy));
     if (u.includes("/valves/user/")) throw new Error("the user valves are not written any more: " + u);
-    if (u.endsWith("/api/v1/auths/")) return new Response(JSON.stringify({ id: "u1" }));
+    if (u.endsWith("/api/v1/auths/")) return new Response(JSON.stringify({ id: user }));
     return new Response("{}");
   };
   const element = () => ({
@@ -84,7 +96,7 @@ function page(state, legacy = null, opts = {}) {
     sandbox.location.pathname = "/c/12345678";
     sandbox.Notification.permission = opts.permission || "granted";
     box.getClientRects = () => [{}];
-    box.insertBefore = (b) => { bell = box.firstElementChild = b; b.parentElement = box; };
+    box.insertBefore = (b) => { bell = box.firstElementChild = b; b.remove = () => { bell = null; }; b.parentElement = box; };
     sandbox.document.getElementById = (id) => id === "oc-push-bell" ? bell : null;
     sandbox.document.querySelector = (sel) => sel.startsWith("nav ") ? box : null;
     sandbox.document.createElement = () => ({...element(), firstChild: element(), querySelector: element});
@@ -167,4 +179,45 @@ test("cookie session: blocked notifications do not touch a subscription", async 
   assert.equal(p.subscribes, 0);
   assert.equal(p.writes.length, 0);
   assert.deepEqual(p.unsubscribed, []);
+});
+
+test("cookie account changes during enable: never send A's settings to B", async () => {
+  const p = page({subscriptions:"[]", mutes:'{"a":0}'}, null, {
+    cookie:true, onRead(n, swap) { if (n === 2) swap(); },
+  });
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  await p.bell.onclick({stopPropagation() {}});
+  assert.equal(p.writes.length, 0);
+  assert.notEqual(p.sandbox.ocPushState, "saved");
+});
+
+test("a settings read that completes after logout cannot restore the bell", async () => {
+  let release;
+  const p = page({subscriptions:"[]"}, null, {
+    cookie:true, onRead() { return new Promise(resolve => { release = resolve; }); },
+  });
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  await p.sandbox.fetch("/api/v1/auths/signout", {method:"POST"});
+  release();
+  await new Promise(setImmediate);
+  assert.ok(!p.bell);
+});
+
+test("cookie login removes the old account subscription even without an enable click", async () => {
+  const p = page({subscriptions:"[]"}, null, {cookie:true, previous:"u2"});
+  await p.sandbox.ocPushReady;
+  assert.deepEqual(p.unsubscribed, [OLD]);
+  assert.equal(p.subscribes, 0);
+  assert.equal(p.writes.length, 0);
+});
+
+test("no binding route: no fallback to a direct cookie write", async () => {
+  const p = page({subscriptions:"[]"}, null, {cookie:true, missing:true});
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  assert.ok(!p.bell);
+  assert.equal(p.writes.length, 0);
+  assert.equal(p.subscribes, 0);
 });
