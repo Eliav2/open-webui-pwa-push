@@ -51,6 +51,14 @@ if [ "$cmd" = offline ] || [ "$cmd" = chats ]; then
   start_worker
   exit 0
 fi
+# A port another stack (or any process) already listens on: refuse now, naming it, instead of a Worker or Open WebUI
+# that fails to bind and a test that then talks to the other one.
+for port in "$owui_port" "$worker_port" "$inspector_port"; do
+  if ss -ltn "sport = :$port" | grep -q LISTEN; then
+    echo "port $port is already in use: another stack? (E2E_NAME=$name; the ports are E2E_OWUI_PORT / E2E_WORKER_PORT / E2E_INSPECTOR_PORT)" >&2
+    exit 1
+  fi
+done
 pipe_build=$(realpath "$3")
 mkdir -p "$run/data" "$run/keys" "$run/pipe" "$run/worker/src"
 cp "$pipe_build" "$run/pipe/openclaw_pipe.py"
