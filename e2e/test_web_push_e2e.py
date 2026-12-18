@@ -876,15 +876,17 @@ def test_opening_a_chat_clears_its_notifications(owui, browser, push_service, su
     assert ready(page) in ("kept", "saved")
     other = behind(ctx, page)
     page.evaluate(CLEAR)
+    # Chrome closes a shown notification by itself after about 25 s (measured here: 25.3 s), and a push
+    # takes seconds to arrive: the three replies are all sent first, so the three show together and the
+    # first is not gone by the time the last shows.
     chats = {}
     for name in ("X", "Y", "Z"):
         chat, msg = new_chat(token, "stub", "Chat " + name)
         reply(token, "stub", chat, msg)
+        chats[name] = chat
+    for chat in chats.values():
         (d,) = seen_for(page, chat)
         assert d["shown"]
-        chats[name] = chat
-        # what is showing as each one arrives: a notification that went before the last came shows here
-        print(f"chat {name} shown {time.strftime('%H:%M:%S')}, showing:", sorted(n["tag"][-6:] for n in page.evaluate(NOTES)))
     tag = {k: f"chat-{v}" for k, v in chats.items()}
     assert sorted(n["tag"] for n in page.evaluate(NOTES)) == sorted(tag.values())
     # Opened by any route, not only the notification: a page load ...
