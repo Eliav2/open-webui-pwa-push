@@ -34,12 +34,12 @@ function page(state, legacy = null, opts = {}) {
   const subscription = (endpoint) => ({
     endpoint, options: { applicationServerKey: keyBytes.buffer },
     toJSON: () => ({ endpoint, keys: { p256dh: "p", auth: "a" } }),
-    unsubscribe: async () => { unsubscribed.push(endpoint); return true; },
+    unsubscribe: async () => { unsubscribed.push(endpoint); if (current?.endpoint === endpoint) current = null; return true; },
   });
   let current = opts.empty ? null : subscription(OLD), subscribes = 0;
   const reg = {
     pushManager: { getSubscription: async () => current, subscribe: async () => { subscribes += 1; await opts.onSubscribe?.(); return (current = subscription(NEW)); } },
-    update: async () => {}, getNotifications: async () => opts.notifications || [],
+    update: async () => {}, getNotifications: async ({tag} = {}) => (opts.notifications || []).filter(n => !tag || n.tag === tag),
   };
   const fetch = async (url, init = {}) => {
     if (opts.cookie && new Headers(init.headers).has("Authorization")) throw Error("unexpected bearer");
@@ -66,6 +66,7 @@ function page(state, legacy = null, opts = {}) {
     style: {}, dataset: {}, children: [], setAttribute() {}, addEventListener() {}, appendChild(c) { return c; },
     prepend() {}, remove() {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null,
   });
+  const markers = new Set();
   const sandbox = {
     navigator: {
       userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", onLine: true, maxTouchPoints: 5,
@@ -84,7 +85,7 @@ function page(state, legacy = null, opts = {}) {
     },
     history: { state: null, pushState() {}, replaceState() {} },
     location: { pathname: "/", search: "", hash: "", origin: "https://chat.example", href: "https://chat.example/" },
-    fetch, caches: { has: async () => false, open: async () => ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
+    fetch, caches: { has: async () => false, open: async name => name === "oc-push-signed-out" ? { keys: async () => [...markers], put: async k => markers.add(k), delete: async k => markers.delete(k) } : ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
     MutationObserver: class { observe() {} disconnect() {} },
     WebSocket: class {}, addEventListener() {},
     setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); return t; }, clearTimeout,
@@ -105,7 +106,7 @@ function page(state, legacy = null, opts = {}) {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", VAPID).replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
-  return { sandbox, get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; } };
+  return { sandbox, markers, get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; } };
 }
 
 const saved = (writes) => JSON.parse(writes.at(-1)?.subscriptions || "[]").map((s) => s.endpoint);
@@ -260,3 +261,43 @@ test("missed logout: confirmed signed-out cookie session revokes, server failure
     assert.equal(p.writes.length, 0);
   }
 });
+
+// Real push handler, same fake CacheStorage as the page. A late push must
+// neither display a notification nor forward its payload to the new account.
+async function latePush(caches) {
+  const listeners = {}, delivered = [];
+  const self = {
+    navigator: { userAgent: "Chrome", maxTouchPoints: 0 },
+    location: {origin:"https://chat.example"},
+    clients: {matchAll: async () => [{ postMessage: () => delivered.push("page") }]},
+    registration: {getNotifications: async () => [], showNotification: async () => delivered.push("shown")},
+    addEventListener: (name, handler) => { listeners[name] = handler; },
+  };
+  vm.runInNewContext(fs.readFileSync(new URL("oc-sw.js", import.meta.url), "utf8"), {self, caches, URL, Response});
+  let work;
+  listeners.push({data:{json:()=>({chat_id:"other",icon:"/fake.png"})},waitUntil:p=>{work=p;}});
+  await work;
+  return delivered;
+}
+
+for (const empty of [false, true]) {
+  test("direct cookie A to B: revoke all before B opts in, subscription missing=" + empty, async () => {
+    let closed = 0;
+    const p = page({subscriptions:"[]"}, null, {cookie:true, previous:"u2", empty,
+      notifications:[{tag:"chat-other", close(){closed++;}}]});
+    await p.sandbox.ocPushReady;
+    await new Promise(setImmediate);
+    assert.equal(closed, 1);
+    assert.deepEqual(p.unsubscribed, empty ? [] : [OLD]);
+    assert.equal(p.markers.size, 1);
+    assert.equal(p.subscribes, 0);
+    assert.equal(p.writes.length, 0);
+    assert.deepEqual(await latePush(p.sandbox.caches), []);
+    await p.bell.onclick({stopPropagation() {}});
+    assert.equal(p.sandbox.ocPushState, "saved");
+    assert.equal(p.sandbox.localStorage.getItem("ocPushUser"), "u1");
+    assert.equal(p.subscribes, 1);
+    assert.deepEqual(saved(p.writes), [NEW]);
+    assert.equal(p.markers.size, 0);
+  });
+}

@@ -77,6 +77,7 @@
     check(a);
     if (!a.user || user?.id !== a.user) {
       invalidate();
+      if (user?.id && user.id !== a.user) await revokePush();
       throw new Error("Reload to confirm the account");
     }
   }
@@ -91,6 +92,8 @@
     const result = response.ok && await response.json();
     check(a);
     if (result?.account !== a.user) {
+      // A rejected binding can mean the cookie changed while the request ran.
+      await validate(a);
       invalidate();
       throw new Error("Account check failed");
     }
@@ -185,7 +188,23 @@
       });
       if (!current(before)) return "no-token";
       if (!user?.id) { invalidate(); return "no-token"; }
-      if (cookieUser && user.id !== cookieUser) invalidate();
+      const previous = store.get("ocPushUser");
+      // Cookie replacement need not go through signout. A notification can
+      // still be visible after its subscription is gone. Revoke before taking
+      // the new identity snapshot, not just when getSubscription returns one.
+      if ((previous && previous !== user.id) || (cookieUser && user.id !== cookieUser)) {
+        const cleanup = revokePush();   // advances the shared logout epoch synchronously
+        const after = identity();
+        await cleanup;
+        check(after);
+        if (explicit || cookieUser) {
+          invalidate();
+          throw new Error("Account changed; reload this page");
+        }
+        const confirmed = await session();
+        check(after);
+        if (confirmed?.id !== user.id) throw new Error("Account changed again");
+      }
       if (explicit && user.id !== cookieUser) throw new Error("Account changed; reload this page");
       cookieUser = user.id;
     }
