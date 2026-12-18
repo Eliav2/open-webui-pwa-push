@@ -19,14 +19,18 @@ const ACCOUNT = "x-oc-account", COOKIE = "cookie", SETTINGS = "/api/v1/users/use
 // caller-selected authorization, paths, redirects, or unrelated settings.
 async function pushState(req, env, url) {
   const account = req.headers.get(ACCOUNT), cookie = req.headers.get(COOKIE);
-  const write = req.method === POST;
+  const write = req.method === POST, origin = req.headers.get("origin");
   const deny = () => new Response(null, { status: DENIED });
   if (!account || !cookie || !env.FUNCTION_ID || (!write && req.method !== GET) ||
-      (write && req.headers.get("origin") !== url.origin)) return deny();
+      (write && origin !== url.origin)) return deny();
   const key = "web_push:" + env.FUNCTION_ID;
   const read = async (path, init = {}) => {
+    const headers = { cookie, "content-type": "application/json" };
+    // OWUI checks cookie writes for same-origin. Relay only the validated
+    // browser Origin on this fixed write, never on auth or settings reads.
+    if (write && init.method === POST && path === SETTINGS + "/update") headers.origin = origin;
     const res = await fetch(new URL(path, url.origin), {
-      ...init, headers: { cookie, "content-type": "application/json" }, redirect: "manual", cache: "no-store",
+      ...init, headers, redirect: "manual", cache: "no-store",
     });
     // workerd rejects redirect: "error" before dispatch. Manual + ok rejects
     // Access redirects without following them or forwarding the cookie.

@@ -8,24 +8,28 @@ const src = fs.readFileSync(new URL("../examples/cloudflare-worker/src/index.js"
   .replace(/^import .*$/gm, "").replace("export default", "globalThis.worker =");
 const origin = "https://owui.invalid";
 async function submit(cookie, expected, source = origin) {
-  const writes = [];
+  const writes = [], upstream = [];
   let browserCookie = cookie;
   const sandbox = { URL, Response, fetch: async (url, init) => {
+    upstream.push(url.pathname);
+    assert.equal(url.origin, origin);
     const principal = init.headers.cookie;
     if (url.pathname === "/api/v1/auths/") {
+      assert.equal(init.headers.origin, undefined);
       browserCookie = "B";
       return Response.json({ id: principal });
     }
     assert.equal(url.pathname, "/api/v1/users/user/settings/update");
+    if (init.headers.origin !== origin) return new Response(null, {status:403});
     writes.push({ principal, body: JSON.parse(init.body) });
     return Response.json({});
   }};
   vm.runInNewContext(src, sandbox);
   const result = await sandbox.worker.fetch(new Request(origin + "/oc-push-state", {
-    method: "POST", headers: { cookie: browserCookie, origin: source, "x-oc-account": expected },
+    method: "POST", headers: { cookie: browserCookie, ...(source === null ? {} : {origin: source}), "x-oc-account": expected },
     body: JSON.stringify({ "web_push:test": { subscriptions: "[]" }, ui: { language: "x" } }),
   }), { FUNCTION_ID: "test" });
-  return { status: result.status, writes, browserCookie };
+  return { status: result.status, writes, browserCookie, upstream };
 }
 
 test("a switch before the request arrives is refused by the Worker", async () => {
@@ -41,11 +45,14 @@ test("a switch after authentication cannot redirect the write to B", async () =>
   assert.deepEqual(r.writes, [{ principal: "A", body: {"web_push:test":{subscriptions:"[]"}} }]);
 });
 
-test("a foreign origin cannot submit a cookie mutation", async () => {
-  const r = await submit("A", "A", "https://other.invalid");
-  assert.equal(r.status, 403);
-  assert.deepEqual(r.writes, []);
-});
+for (const source of [null, "null", "https://other.invalid"]) {
+  test("reject missing or untrusted Origin: " + JSON.stringify(source), async () => {
+    const r = await submit("A", "A", source);
+    assert.deepEqual(r.upstream, []);
+    assert.equal(r.status, 403);
+    assert.deepEqual(r.writes, []);
+  });
+}
 
 // workerd rejects redirect:"error" before dispatch. Model that restriction,
 // and verify a redirect is never followed with the caller's cookie.
