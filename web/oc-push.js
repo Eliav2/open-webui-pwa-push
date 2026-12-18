@@ -42,8 +42,22 @@
   // 0.14.2+ uses an HttpOnly session cookie. Never synthesize a bearer
   // (including "Bearer null") or turn the cookie into a cache identity.
   let cookieUser = "", generation = 0;
-  const identity = () => ({ generation, user: cookieUser, token: store.get("token") });
-  const current = (a) => a.generation === generation && a.user === cookieUser && a.token === store.get("token");
+  const PUSH_BLOCK = "oc-push-signed-out", LOGOUT_KEY = "ocPushLogout";
+  async function revokePush() {
+    store.set(LOGOUT_KEY, crypto.randomUUID());
+    store.set("ocPushUser", "");
+    const block = caches.open(PUSH_BLOCK).then(c => c.put("/logout/" + crypto.randomUUID(), new Response("")));
+    const registration = navigator.serviceWorker.getRegistration("/");
+    await Promise.allSettled([block,
+      registration.then(async reg => (await reg?.pushManager?.getSubscription())?.unsubscribe()),
+      registration.then(async reg => {
+        for (const n of await reg?.getNotifications() || []) n.close();
+      }),
+    ]);
+  }
+  addEventListener("storage", (event) => { if (event.key === LOGOUT_KEY) invalidate(); });
+  const identity = () => ({ generation, logout: store.get(LOGOUT_KEY), user: cookieUser, token: store.get("token") });
+  const current = (a) => a.generation === generation && a.logout === store.get(LOGOUT_KEY) && a.user === cookieUser && a.token === store.get("token");
   function invalidate() {
     generation++;
     cookieUser = "";
@@ -94,7 +108,7 @@
     credentials: store.get("token") ? "omit" : "same-origin",
     headers: { ...authHeaders(), "Content-Type": "application/json", [OWN_READ]: own },
     body: body ? JSON.stringify(body) : undefined,
-  }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(path + " " + r.status))));
+  }).then((r) => (r.ok ? r.json() : Promise.reject(Object.assign(new Error(path + " " + r.status), {status:r.status}))));
   // The function's state (devices, mutes) is in the user's Open WebUI settings under its own key, not in its
   // user valves (ELI-442). Open WebUI 0.13's settings update replaces only the top-level keys it is sent. What
   // 0.6.0 kept in the user valves is read under it, field by field, so it carries over on the first write. A failed
@@ -161,8 +175,15 @@
     const cookie = !before.token;
     if (cookie && !PUSH) return "no-token";
     if (cookie) {
-      const user = await session().catch(() => null);
-      check(before);
+      const user = await session().catch(async error => {
+        check(before);
+        if (error.status === UNAUTHORIZED && store.get("ocPushUser")) {
+          invalidate();
+          await revokePush();
+        }
+        return null;
+      });
+      if (!current(before)) return "no-token";
       if (!user?.id) { invalidate(); return "no-token"; }
       if (cookieUser && user.id !== cookieUser) invalidate();
       if (explicit && user.id !== cookieUser) throw new Error("Account changed; reload this page");
@@ -191,9 +212,15 @@
     if (Notification.permission !== GRANTED) return "no-permission";
     // Permission alone isn't consent to restore a device removed from the account.
     if (cookie && !explicit) return NEEDS_ENABLE;
+    const block = await caches.open(PUSH_BLOCK);
+    const markers = await block.keys();
+    if (!explicit && markers.length) return NEEDS_ENABLE;
     const subscribe = async () => {
       await validate(a);
-      return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID) });
+      const fresh = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID) });
+      try { await validate(a); check(a); }
+      catch (error) { await fresh.unsubscribe(); throw error; }
+      return fresh;
     };
     sub ||= await subscribe();
     let result = await save(sub, a);
@@ -204,6 +231,12 @@
       result = await save(await subscribe(), a);
     }
     check(a);
+    if (explicit && result !== GONE) {
+      await validate(a);
+      check(a);
+      await Promise.all(markers.map(k => block.delete(k)));
+      check(a);
+    }
     store.set("ocPushUser", user);
     return result;
   }
@@ -706,10 +739,11 @@
     return { muted: null, label: "Notifications on" };
   }
 
+  const needsReconnect = () => cookieUser && store.get(LOGOUT_KEY) && store.get("ocPushUser") !== cookieUser;
   function drawBell() {
     const b = document.getElementById("oc-push-bell");
     if (!b) return;
-    const { muted, label } = hasDevices ? bellState(b.dataset.chat) :
+    const { muted, label } = hasDevices && !needsReconnect() ? bellState(b.dataset.chat) :
       { muted: true, label: "Enable notifications on this device" };
     b.setAttribute("aria-label", label + ": change");
     b.title = label;
@@ -884,7 +918,7 @@
     b.onclick = (e) => {
       e.stopPropagation();
       if (closedBy && b.contains(closedBy)) { closedBy = null; return; }   // that press closed it
-      if (!hasDevices) return enableHere();
+      if (!hasDevices || needsReconnect()) return enableHere();
       const open = () => muteMenu(b.getBoundingClientRect(), { chat: id, folder: chatFolder.chat === id ? chatFolder.folder : null });
       if (chatFolder.chat === id) open();
       else loadFolder(id).catch(() => {}).then(open);   // not read yet (the bell was pressed first)
@@ -1485,6 +1519,7 @@
     if (url.origin === location.origin && url.pathname === SIGNOUT) {
       invalidate();
       draftKeys().forEach(dropKey);
+      return revokePush().catch(() => {}).then(() => draftFetch.call(this, input, init));
     }
     if (url.origin === location.origin && url.pathname === COMPLETIONS && init?.body) {
       let chat = "";

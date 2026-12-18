@@ -9,13 +9,14 @@ import vm from "node:vm";
 const SW = process.env.OC_SW || new URL("oc-sw.js", import.meta.url);
 const MAX_LINES = 5;
 
-function worker({ site = {} } = {}) {
+function worker({ site = {}, stores = new Map() } = {}) {
   const listeners = {};
   const shown = new Map();   // tag -> notification
   let clock = 0;             // each notification's timestamp
   // Cache Storage: one store per name, urls as keys.
-  const stores = new Map();
+
   const caches = {
+    async keys() { return [...stores.keys()]; },
     async open(name) {
       if (!stores.has(name)) stores.set(name, new Map());
       const m = stores.get(name);
@@ -93,7 +94,7 @@ function worker({ site = {} } = {}) {
   }
   // A swipe: Android removes the notification, then Chrome fires notificationclose.
   const swipe = (n) => { n.close(); return fire("notificationclose", n); };
-  return { push, shown, tag: (id) => shown.get("chat-" + id), channel: (id) => shown.get("channel-" + id), fire, swipe, reads, caches, fetched, calls, server, opened };
+  return { registration, push, shown, tag: (id) => shown.get("chat-" + id), channel: (id) => shown.get("channel-" + id), fire, swipe, reads, caches, fetched, calls, server, opened };
 }
 
 const reply = (chat, body, title = "Trip plan") => ({ chat_id: chat, title, body, url: "/c/" + chat });
@@ -350,4 +351,47 @@ test("a push with neither chat_id nor channel_id still shows, under one shared t
   const w = worker();
   await w.push({ title: "x", url: "/" });
   assert.equal([...w.shown.keys()].join(), "chat-none");
+});
+
+const logout = (w) => w.fire("fetch", null, {request:{url:"https://chat.example/api/v1/auths/signout",method:"POST"}});
+test("logout revokes, closes shown notifications and blocks push even after a worker restart", async () => {
+  const stores = new Map();
+  const w = worker({stores});
+  let revoked = 0;
+  w.registration.pushManager = {getSubscription: async () => ({unsubscribe: async () => revoked++})};
+  await w.push(reply("a", "private"));
+  assert.equal(w.shown.size, 1);
+  await logout(w);
+  assert.equal(revoked, 1);
+  assert.equal(w.shown.size, 0);
+  const restarted = worker({stores});
+  await restarted.push(reply("a", "late"));
+  assert.equal(restarted.shown.size, 0);
+});
+
+test("logout during showNotification closes its late result", async () => {
+  const w = worker();
+  let release;
+  const show = w.registration.showNotification;
+  w.registration.showNotification = async (...args) => {
+    await new Promise(resolve => { release = resolve; });
+    await show(...args);
+  };
+  const work = w.push(reply("a","late"));
+  await new Promise(setImmediate);
+  await logout(w);
+  release();
+  await work;
+  assert.equal(w.shown.size, 0);
+});
+
+test("subscription change after signout never renews, and drops a browser replacement", async () => {
+  const w = worker();
+  let renewals = 0, revoked = 0;
+  w.registration.pushManager = {subscribe: async () => renewals++, getSubscription: async () => null};
+  await logout(w);
+  await w.fire("pushsubscriptionchange", null, {oldSubscription:{options:{applicationServerKey:"fake"}},
+    newSubscription:{unsubscribe: async () => revoked++}});
+  assert.equal(renewals, 0);
+  assert.equal(revoked, 1);
 });

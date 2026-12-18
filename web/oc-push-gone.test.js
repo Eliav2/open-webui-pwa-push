@@ -38,8 +38,8 @@ function page(state, legacy = null, opts = {}) {
   });
   let current = opts.empty ? null : subscription(OLD), subscribes = 0;
   const reg = {
-    pushManager: { getSubscription: async () => current, subscribe: async () => { subscribes += 1; return (current = subscription(NEW)); } },
-    update: async () => {}, getNotifications: async () => [],
+    pushManager: { getSubscription: async () => current, subscribe: async () => { subscribes += 1; await opts.onSubscribe?.(); return (current = subscription(NEW)); } },
+    update: async () => {}, getNotifications: async () => opts.notifications || [],
   };
   const fetch = async (url, init = {}) => {
     if (opts.cookie && new Headers(init.headers).has("Authorization")) throw Error("unexpected bearer");
@@ -58,6 +58,7 @@ function page(state, legacy = null, opts = {}) {
     if (u.endsWith("/users/user/settings")) return stateRead();
     if (u.endsWith("/valves/user")) return new Response(JSON.stringify(legacy));
     if (u.includes("/valves/user/")) throw new Error("the user valves are not written any more: " + u);
+    if (u.endsWith("/api/v1/auths/") && opts.authStatus) return new Response("", {status:opts.authStatus});
     if (u.endsWith("/api/v1/auths/")) return new Response(JSON.stringify({ id: user }));
     return new Response("{}");
   };
@@ -83,7 +84,7 @@ function page(state, legacy = null, opts = {}) {
     },
     history: { state: null, pushState() {}, replaceState() {} },
     location: { pathname: "/", search: "", hash: "", origin: "https://chat.example", href: "https://chat.example/" },
-    fetch, caches: { has: async () => false, open: async () => ({ match: async () => undefined, put: async () => {}, delete: async () => false }) },
+    fetch, caches: { has: async () => false, open: async () => ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
     MutationObserver: class { observe() {} disconnect() {} },
     WebSocket: class {}, addEventListener() {},
     setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); return t; }, clearTimeout,
@@ -220,4 +221,42 @@ test("no binding route: no fallback to a direct cookie write", async () => {
   assert.ok(!p.bell);
   assert.equal(p.writes.length, 0);
   assert.equal(p.subscribes, 0);
+});
+
+test("a page signing out closes visible notifications and revokes without writing settings", async () => {
+  let closed = 0;
+  const p = page({subscriptions:"[]"}, null, {cookie:true, notifications:[{tag:"chat-other", close(){closed++;}}]});
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  closed = 0;
+  await p.sandbox.fetch("/api/v1/auths/signout", {method:"POST"});
+  await new Promise(setImmediate);
+  assert.deepEqual(p.unsubscribed,[OLD]);
+  assert.equal(closed,1);
+  assert.equal(p.writes.length,0);
+  assert.equal(p.sandbox.ocPushState,"no-token");
+});
+
+test("a subscribe that finishes after logout is revoked and never saved", async () => {
+  let release;
+  const p = page({subscriptions:"[]"}, null, {cookie:true,empty:true,onSubscribe:()=>new Promise(r=>{release=r;})});
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  const pending = p.bell.onclick({stopPropagation() {}});
+  await new Promise(setImmediate);
+  await p.sandbox.fetch("/api/v1/auths/signout",{method:"POST"});
+  release();
+  await pending;
+  assert.deepEqual(p.unsubscribed,[NEW]);
+  assert.equal(p.writes.length,0);
+  assert.equal(p.sandbox.ocPushState,"no-token");
+});
+
+test("missed logout: confirmed signed-out cookie session revokes, server failure does not", async () => {
+  for (const authStatus of [401, 503]) {
+    const p = page({}, null, { cookie:true, authStatus });
+    await p.sandbox.ocPushReady;
+    assert.deepEqual(p.unsubscribed, authStatus === 401 ? [OLD] : []);
+    assert.equal(p.writes.length, 0);
+  }
 });
