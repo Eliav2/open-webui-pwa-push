@@ -582,7 +582,15 @@ async function savedFirst(e, req, cacheName, key, onFresh, keep = keepable) {
     return res;
   }, () => null);
   e.waitUntil(net);
-  return (await cache.match(key)) || (await net) || Response.error();
+  const saved = await cache.match(key);
+  // On a Worker upgrade the old loader lacks the layout predicate. Prefer a
+  // fresh loader once, without evicting the last usable copy while offline.
+  if (saved && new URL(req.url).pathname === LOADER_PATH &&
+      !(await saved.clone().text()).includes("ocNativeChatMuted")) {
+    const updated = await Promise.race([net, after(LIE_FI_MS).then(() => null)]);
+    if (updated && keep(updated)) return updated;
+  }
+  return saved || (await net) || Response.error();
 }
 
 const bootVersion = new Map();   // page (client id) -> its load's /api/version answer (a promise)
@@ -737,6 +745,42 @@ async function pruneShell(page, cache) {
 // Open WebUI's page loads its hashed files; a login page (Cloudflare Access) or
 // an error page does not, and is never kept as the app.
 const isAppPage = async (res) => (await res.text()).includes(IMMUTABLE);
+
+// OWUI 0.14.3 emits the final chat alert directly from its layout, before
+// any Event function can mute it. Only transform the response to this page;
+// the immutable HTTP and Cache Storage entries always stay upstream bytes.
+const LOADER_PATH = "/static/loader.js";
+const CHAT_LAYOUT = "/_app/immutable/nodes/0.DSkDkiHd.js";
+const CHAT_LAYOUT_HASH = "0ad1a4336b5983d7a00a625730c5d33a87558deb1c64dfe3ff311c6bf2eec450";
+const CHAT_LAYOUT_VERSION = "0.14.3";
+const ALERT_BRANCH = "R&&!I&&((V()?.notificationSound";
+const GUARDED_ALERT = "R&&!I&&!(await window.ocNativeChatMuted?.(t.chat_id,E()?.id))&&((V()?.notificationSound";
+async function chatLayout(req, original) {
+  const fallback = reason => {
+    console.error("[oc-push] native chat mute guard NOT applied:", reason);
+    return original;
+  };
+  if (!original.ok || original.redirected || req.integrity ||
+      ["content-digest", "digest", "signature", "repr-digest"].some(k => original.headers.has(k))) {
+    return fallback("nonstandard response or integrity constraint");
+  }
+  try {
+    const version = await fetch(VERSION_PATH, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(LIE_FI_MS) });
+    if (!version.ok || (await version.json()).version !== CHAT_LAYOUT_VERSION) return fallback("version mismatch");
+    const bytes = await original.clone().arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const hash = Array.from(digest, b => b.toString(HEX).padStart(BYTE_DIGITS, "0")).join("");
+    if (hash !== CHAT_LAYOUT_HASH) return fallback("hash mismatch");
+    const js = new TextDecoder().decode(bytes);
+    if (!js.includes(ALERT_BRANCH) || js.indexOf(ALERT_BRANCH) !== js.lastIndexOf(ALERT_BRANCH)) {
+      return fallback("expected exactly one alert site");
+    }
+    const headers = new Headers(original.headers);
+    for (const h of ["content-length", "content-encoding", "etag", "last-modified", "accept-ranges"]) headers.delete(h);
+    headers.set("cache-control", "no-store");
+    return new Response(js.replace(ALERT_BRANCH, GUARDED_ALERT), { headers });
+  } catch { return fallback("version or asset unavailable"); }
+}
 
 async function cacheFirst(e, req) {
   const cache = await caches.open(SHELL);
@@ -1004,7 +1048,8 @@ self.addEventListener("fetch", (e) => {
   if (req.mode === NAVIGATE) {
     e.respondWith(navigate(e, req));
   } else if (path.startsWith(IMMUTABLE)) {
-    e.respondWith(cacheFirst(e, req));
+    const response = cacheFirst(e, req);
+    e.respondWith(path === CHAT_LAYOUT && !url.search ? response.then(r => chatLayout(req, r)) : response);
   } else if (SAVED_FIRST.some((p) => path.startsWith(p))) {
     e.respondWith(savedFirst(e, req, SHELL, req));
   } else if (FRESH_FIRST.some((p) => path.startsWith(p))) {

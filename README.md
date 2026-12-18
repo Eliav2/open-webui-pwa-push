@@ -229,6 +229,8 @@ In a chat, a bell in Open WebUI's header shows whether the chat notifies. Click 
 
 ### Mute a folder
 
+**Open tabs (stock 0.14.3 only).** With offline open on, after the new service worker controls a reloaded tab, the same mutes gate the stock completion sound, notification and toast for the event chat. Calendar and channel alerts are separate. Only the pinned layout file with matching version, SHA-256 and a single known call site qualifies. The worker keeps the original cached bytes and applies the guard only to the response. On a verification failure the worker logs an error and returns stock code unchanged. A changed layout path, an uncontrolled page, or unavailable mute data can still give stock alerts. Background push checks mutes separately before sending.
+
 In a chat that is in a folder, the bell's menu has a second part for the folder: **Mute folder for 1 hour**, **for 8 hours**, **always**, or **Unmute folder**. A folder's own ⋯ menu has **Mute folder** after Open WebUI's "Mark all as read". A folder's mute covers the chats in it and in every folder inside it, so a folder of automated chats can stay quiet while your own chats notify. Folder mutes are kept like chat mutes (the `folder_mutes` state).
 
 <p align="center">

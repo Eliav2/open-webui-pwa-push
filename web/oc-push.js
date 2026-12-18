@@ -642,11 +642,11 @@
   let mutes = null, hasDevices = false;
   // This chat's folder and the user's folders, read when the bell is placed.
   let chatFolder = { chat: "", folder: null }, folders = {};
-  const until = (list, id) => {
-    const u = mutes?.[list]?.[id];
+  const muteDeadline = u => {
     if (typeof u !== "number") return null;
     return u === 0 || u * 1000 > Date.now() ? u : null;
   };
+  const until = (list, id) => muteDeadline(mutes?.[list]?.[id]);
   // The muted folder holding this chat's folder (itself or one above it).
   function mutedFolder(id) {
     for (const seen = new Set(); id && !seen.has(id); id = folders[id]?.parent_id) {
@@ -718,6 +718,51 @@
   }
   // The folder this page knows a chat to be in: the open chat's, or what the chat's ⋯ found; null when it knows of none.
   const folderKnown = (id) => (chatFolder.chat === id ? chatFolder.folder : lightFolders.get(id) ?? null);
+
+  // The stock layout supplies the event chat and its own signed-in user.
+  // Never infer the sender from the open tab, notification text or title.
+  // Read mutes afresh (including edits on another device) without changing
+  // this page's bell state. Limit folder reads to muted subtrees.
+  async function nativeChatMuted(chat, user) {
+    const a = identity();
+    if (!chat || !user || user !== a.user || a.token) return false;
+    try {
+      const state = await loadState(OWN_FRESH, a);
+      check(a);
+      const active = value => muteDeadline(value) !== null;
+      if (active(parse(state[CHATS], "{}")[chat])) return true;
+      const muted = parse(state[FOLDERS], "{}");
+      if (!Object.values(muted).some(active)) return false;
+      const tree = new Map((await call("/api/v1/folders/", undefined, OWN_FRESH)).map(f => [f.id, f.parent_id]));
+      const covered = id => {
+        const seen = new Set();
+        while (id && !seen.has(id)) {
+          if (active(muted[id])) return true;
+          seen.add(id);
+          id = tree.get(id);
+        }
+        return false;
+      };
+      for (const id of tree.keys()) {
+        if (!covered(id)) continue;
+        for (let page = 1; ; page++) {
+          check(a);
+          const list = await call("/api/v1/chats/folder/" + encodeURIComponent(id) + "/list?page=" + page, undefined, OWN_FRESH);
+          if (list.some(c => c.id === chat)) {
+            await validate(a);
+            return true;
+          }
+          if (list.length < FOLDER_LIST_PAGE) break;
+        }
+      }
+      await validate(a);
+      return false;
+    } catch {
+      // Never show an old account's delayed alert after an identity change.
+      return !current(a);
+    }
+  }
+  if (PUSH) window.ocNativeChatMuted = nativeChatMuted;
 
   // seconds: 0 always, null unmute.
   async function setMute(list, id, seconds) {

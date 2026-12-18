@@ -847,7 +847,8 @@ class NotificationImageTests(unittest.TestCase):
     def test_the_service_worker_carries_no_picture_of_its_own(self):
         src = open(os.path.join(ROOT, "web", "oc-sw.js")).read()
         self.assertNotIn("data:image/", src)
-        self.assertIn("icon: p.icon || await ownIcon(),", src)
+        self.assertIn("const icon = p.icon || await ownIcon();", src)
+        self.assertRegex(src, r"showNotification\(s.title, \{[^}]*\bicon,")
 
 
 class SubjectValveTests(unittest.TestCase):
