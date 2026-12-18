@@ -46,3 +46,45 @@ test("a foreign origin cannot submit a cookie mutation", async () => {
   assert.equal(r.status, 403);
   assert.deepEqual(r.writes, []);
 });
+
+// workerd rejects redirect:"error" before dispatch. Model that restriction,
+// and verify a redirect is never followed with the caller's cookie.
+async function readState(failPath, status) {
+  const paths = [];
+  const sandbox = { URL, Response, fetch: async (url, init) => {
+    if (init.redirect !== "manual") throw new TypeError("expected workerd manual redirect mode");
+    paths.push(url.pathname);
+    assert.deepEqual(Object.keys(init.headers).sort(), ["content-type", "cookie"]);
+    if (url.pathname === failPath) return new Response(null, {status, headers:{location:"https://access.invalid/"}});
+    if (url.pathname === "/api/v1/auths/") return Response.json({id:"A"});
+    if (url.pathname === "/api/v1/users/user/settings") return Response.json({"web_push:test": {subscriptions:"[]"}});
+    return Response.json(null); // OWUI: authenticated, no legacy record
+  }};
+  vm.runInNewContext(src, sandbox);
+  const response = await sandbox.worker.fetch(new Request(origin + "/oc-push-state", {
+    headers: {cookie:"fake", "x-oc-account":"A", "CF-Access-Client-Secret":"fake-only"},
+  }), {FUNCTION_ID:"test"});
+  return {response, paths};
+}
+
+test("workerd can read settings with a null legacy record without forwarding Access headers", async () => {
+  const {response, paths} = await readState();
+  assert.equal(response.status, 200);
+  assert.equal(paths.length, 3);
+  assert.deepEqual(await response.json(), {account:"A", state:{subscriptions:"[]"}});
+});
+
+for (const status of [302, 401, 403]) {
+  test("auth " + status + " stops before settings or legacy", async () => {
+    const {response, paths} = await readState("/api/v1/auths/", status);
+    assert.equal(response.ok, false);
+    assert.deepEqual(paths, ["/api/v1/auths/"]);
+  });
+}
+for (const path of ["/api/v1/users/user/settings", "/api/v1/functions/id/test/valves/user"]) {
+  test("a failed read is not empty state: " + path, async () => {
+    const {response, paths} = await readState(path, 503);
+    assert.equal(response.ok, false);
+    assert.ok(paths.includes(path));
+  });
+}

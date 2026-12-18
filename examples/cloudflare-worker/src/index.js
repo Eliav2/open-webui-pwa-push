@@ -26,8 +26,10 @@ async function pushState(req, env, url) {
   const key = "web_push:" + env.FUNCTION_ID;
   const read = async (path, init = {}) => {
     const res = await fetch(new URL(path, url.origin), {
-      ...init, headers: { cookie, "content-type": "application/json" }, redirect: "error", cache: "no-store",
+      ...init, headers: { cookie, "content-type": "application/json" }, redirect: "manual", cache: "no-store",
     });
+    // workerd rejects redirect: "error" before dispatch. Manual + ok rejects
+    // Access redirects without following them or forwarding the cookie.
     if (!res.ok) throw new Error("Open WebUI rejected the request");
     return res.json();
   };
