@@ -3005,7 +3005,7 @@ def test_settled_asks_again_when_the_page_unloads_under_its_check(pw):
     """Open WebUI reloads itself when a chunk of its app fails to load (a 500 under load), and a check running in the old
     document then fails with "Execution context was destroyed". That is the page not yet settled, not a failed test
     (run 50273708762: the draft test died in warm())."""
-    browser = pw.chromium.launch()
+    browser = pw.chromium.launch(executable_path=CHROME)   # the job installs Google Chrome only
     try:
         page = browser.new_page()
         page.goto("about:blank")
