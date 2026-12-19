@@ -115,7 +115,10 @@ function worker({ chats = "1", offline = "1", fastClock = false, storage = cache
     // fastClock: the worker's waits (a slow network is given LIE_FI_MS, seconds) last a few ms.
     setTimeout: fastClock ? (f, ms) => setTimeout(f, Math.ceil(ms / FAST_CLOCK_DIVISOR)) : setTimeout, fetch: (input, init) => {
       const url = new URL(typeof input === "string" ? input : input.url, ORIGIN);
+      if (/^\/api\/v1\/auths\/(signin|signout|signup)$/.test(url.pathname) && !authn.hold)
+        return Promise.resolve(new SiteResponse("{}"));
       if (url.pathname !== "/api/v1/auths/") return net.fetch(input, init);
+      authn.checks = (authn.checks || 0) + 1;
       if (authn.offline) return Promise.reject(new TypeError("offline"));
       const token = new Headers(init?.headers || input.headers).get("authorization");
       const id = token === TOKEN_B ? "B" : authn.user;
@@ -701,7 +704,7 @@ test("cookie privacy: a new account cannot join a held A request across logout",
   const w=worker();
   const a=privateRead(w);
   await asked(w,chatUrl(CHAT),1);
-  w.read(logoutPath,{method:"POST"});
+  await w.read(logoutPath,{method:"POST"});
   w.authn.user="B";
   const b=privateRead(w);
   await turn(); await turn();
@@ -775,3 +778,67 @@ test("cookie privacy: simultaneous direct switch cannot join or store the old re
   await w.settled();
   assert.equal(await text(await until(privateRead(w), () => fail502(w))), "only B");
 });
+
+// A second client signs out while the origin still accepts the original user.
+// Without respondWith the browser itself issues the same auth request.
+function transition(w, url, auth) {
+  w.authn.hold = true;
+  return w.read(url, {auth, method:"POST", client:"other-tab"}) || w.net.fetch(url);
+}
+for (const auth of [null, TOKEN_A]) {
+  const mode = auth ? "bearer" : "cookie";
+  test(mode+" two-tab logout: no repopulation during logout, no fallback afterwards", async () => {
+    const w = worker();
+    await seedPrivate(w,auth);
+    const checks = w.authn.checks;
+    const logout = transition(w,logoutPath,auth);
+    await turn();
+    const during = await until(privateRead(w,auth),()=>w.net.answer(chatUrl(CHAT),chat(CHAT,"private A late")));
+    w.net.answer(logoutPath,"{}");
+    assert.equal((await logout).status,OK);
+    w.authn.offline = true;
+    const after = await until(privateRead(w,auth),()=>w.net.fail(chatUrl(CHAT)));
+    await noPrivate(after);
+    await noPrivate(during);
+    assert.equal(w.net.count(logoutPath),1);
+    assert.equal(w.net.count(chatUrl(CHAT)),1);
+    assert.equal(w.authn.checks,checks+1);
+    await w.settled();
+    for (const m of w.caches.stores.values()) assert.ok(!m.has(chatUrl(CHAT)));
+  });
+
+  for (const logoutFirst of [true,false]) test(mode+" overlapping changes: logout settles first="+logoutFirst,async()=>{
+    const w=worker();
+    await seedPrivate(w,auth);
+    const signin=ORIGIN+"/api/v1/auths/signin";
+    const logout=transition(w,logoutPath,auth);
+    const login=transition(w,signin,auth);
+    const failed=assert.rejects(login,/Failed to fetch/);
+    if (logoutFirst) { w.net.answer(logoutPath,"{}"); await logout; }
+    else { w.net.fail(signin); await failed; }
+    const during=await until(privateRead(w,auth),()=>w.net.answer(chatUrl(CHAT),chat(CHAT,"private A")));
+    if (logoutFirst) { w.net.fail(signin); await failed; }
+    else { w.net.answer(logoutPath,"{}"); await logout; }
+    await noPrivate(during);
+    w.authn.offline=true;
+    await noPrivate(await until(privateRead(w,auth),()=>fail502(w)));
+    w.authn.offline=false;
+    await seedPrivate(w,auth);
+    w.authn.offline=true;
+    assert.equal(await text(await until(privateRead(w,auth),()=>fail502(w))),"private A");
+  });
+
+  test(mode+" worker eviction: same still-open tab must reverify before offline use",async()=>{
+    const w=worker();
+    await seedPrivate(w,auth);
+    const next=worker({storage:w.caches});
+    next.authn.offline=true;
+    const result=await until(privateRead(next,auth),()=>next.net.fail(chatUrl(CHAT)));
+    assert.equal(result.status,503);
+    await noPrivate(result);
+    next.authn.offline=false;
+    await seedPrivate(next,auth);
+    next.authn.offline=true;
+    assert.equal(await text(await until(privateRead(next,auth),()=>fail502(next))),"private A");
+  });
+}
