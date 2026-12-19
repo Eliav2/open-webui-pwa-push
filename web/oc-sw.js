@@ -922,13 +922,24 @@ const OMIT = "omit", WHO = "/api/v1/auths/", ABORT = "AbortError", ID_TYPE = "st
 const ACCOUNT_CHANGE = /^\/api\/v1\/auths\/(?:signin|signup|signout)\/?$/;
 let chatEpoch = 0, activeChatSession = null, authTransitions = 0;
 const live = (session, req) => !authTransitions && session === activeChatSession && !req.signal?.aborted;
+// Kept-chat caches this worker dropped (a sign-out, a denial, another user): never taken back up offline, even while
+// their deletion is still on its way.
+const droppedChats = new Set();
 function invalidateChats() {
   chatEpoch++;
   const previous = activeChatSession;
   activeChatSession = null;
   tasksMoot.clear();
-  return previous ? caches.delete(previous.name) : Promise.resolve();
+  if (!previous) return Promise.resolve();
+  droppedChats.add(previous.name);
+  return caches.delete(previous.name);
 }
+// With a bearer token the token is the credential: its kept chats are named by its hash, so a reload while offline (a new
+// client) and a worker the browser stopped and started again (a phone, after about 30 s idle) still open them (ELI-651:
+// offline open). Another token is another name; a sign-out or a denial deletes them, and a new sign-in is a new token.
+// Without a token (the session cookie, which the worker cannot read) a generation is bound to the clients it verified.
+const TOKEN_CHATS = "t";
+const tokenChats = (auth) => CHAT_PREFIX + TOKEN_CHATS + auth.slice(API_PREFIX.length);
 
 async function purgeOldPrivate() {
   const shell = await caches.open(SHELL);
@@ -971,16 +982,23 @@ async function verifiedChatSession(e) {
     return null;
   }
   if (id === undefined) {
-    return previous && previous.auth === auth && previous.clients.has(e.clientId) ? previous : null;
+    if (previous) return previous.auth === auth && (auth || previous.clients.has(e.clientId)) ? previous : null;
+    // No session in this worker (stopped and started again): with a token, that token's own kept chats.
+    if (!auth || droppedChats.has(tokenChats(auth)) || !(await caches.has(tokenChats(auth)))) return null;
+    if (authTransitions || epoch !== chatEpoch || req.signal?.aborted) return null;
+    if (activeChatSession) return activeChatSession.auth === auth ? activeChatSession : null;
+    return activeChatSession = { id: undefined, auth, name: tokenChats(auth), clients: new Set(), reads: new Map() };
   }
   if (!id) {
     await invalidateChats();
     return null;
   }
+  // A session taken up offline (its user not known then) is that user's once verified with the same token.
+  if (previous && previous.id === undefined && previous.auth === auth) previous.id = id;
   if (previous && (previous.id !== id || previous.auth !== auth)) e.waitUntil(invalidateChats());
-  const session = activeChatSession ||= {
-    id, auth, name: CHAT_PREFIX + crypto.randomUUID(), clients: new Set(), reads: new Map(),
-  };
+  const name = auth ? tokenChats(auth) : CHAT_PREFIX + crypto.randomUUID();
+  droppedChats.delete(name);   // verified now: this token's chats may be kept again
+  const session = activeChatSession ||= { id, auth, name, clients: new Set(), reads: new Map() };
   if (!previous) {
     // A restarted worker cannot authenticate a previous generation by its
     // cache name. Reclaim those orphaned buckets on first verification.
