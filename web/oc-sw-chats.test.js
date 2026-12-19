@@ -94,9 +94,10 @@ function network() {
   };
 }
 
-function worker({ chats = "1", offline = "1", fastClock = false } = {}) {
+function worker({ chats = "1", offline = "1", fastClock = false, storage = cacheStorage() } = {}) {
   const listeners = {};
-  const caches = cacheStorage();
+  const caches = storage;
+  const authn = { user: "A", offline: false };
   const net = network();
   const pending = new Set();
   const told = [];   // what the worker posted to the page
@@ -112,7 +113,14 @@ function worker({ chats = "1", offline = "1", fastClock = false } = {}) {
   vm.runInNewContext(source, {
     self, URL, console, clearTimeout, caches,
     // fastClock: the worker's waits (a slow network is given LIE_FI_MS, seconds) last a few ms.
-    setTimeout: fastClock ? (f, ms) => setTimeout(f, Math.ceil(ms / FAST_CLOCK_DIVISOR)) : setTimeout, fetch: net.fetch,
+    setTimeout: fastClock ? (f, ms) => setTimeout(f, Math.ceil(ms / FAST_CLOCK_DIVISOR)) : setTimeout, fetch: (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input.url, ORIGIN);
+      if (url.pathname !== "/api/v1/auths/") return net.fetch(input, init);
+      if (authn.offline) return Promise.reject(new TypeError("offline"));
+      const token = new Headers(init?.headers || input.headers).get("authorization");
+      const id = token === TOKEN_B ? "B" : authn.user;
+      return Promise.resolve(new SiteResponse(JSON.stringify({id}), { status: id ? 200 : 401 }));
+    },
     Response: SiteResponse, Request, Headers, Blob, TextEncoder, crypto, JSON, Promise, Map, Set, Math, Date, Object,
   });
   // A request of the page `client`; resolves to the worker's answer (null: not answered by it).
@@ -120,14 +128,14 @@ function worker({ chats = "1", offline = "1", fastClock = false } = {}) {
   // `decided`: the worker has looked for its kept copy (a kept chat's read does that
   // once) or asked the network, and done what follows up to its next wait: answered, asked the network, or
   // joined a request on its way. Answer the network after it, not before.
-  function read(url, { auth = TOKEN_A, method = "GET", own = false, open = false } = {}) {
+  function read(url, { auth = TOKEN_A, method = "GET", own = false, open = false, client = "page", signal } = {}) {
     let answer = null;
     const before = caches.matches(url), asked = net.count(url);
     const headers = { ...(auth ? { authorization: auth } : {}), ...(own ? { "x-oc-own": own === true ? "1" : own } : {}),
       ...(open ? { "x-oc-open": "1" } : {}) };
-    const request = new Request(url, { method, headers });
+    const request = new Request(url, { method, headers, signal });
     listeners.fetch({
-      request, clientId: "page",
+      request, clientId: client,
       respondWith: (p) => { answer = p; },
       waitUntil: (p) => { pending.add(p); p.finally(() => pending.delete(p)); },
     });
@@ -139,7 +147,8 @@ function worker({ chats = "1", offline = "1", fastClock = false } = {}) {
   async function settled() {
     while (pending.size) await Promise.allSettled([...pending]);
   }
-  return { read, net, caches, settled, told };
+  return { read, net, caches, settled, told, authn,
+    activate: () => listeners.activate({waitUntil: p => pending.add(p.finally(() => pending.clear()))}) };
 }
 
 const chat = (id, text, size = 0) => JSON.stringify({ id, chat: { history: { text, pad: "x".repeat(size) } } });
@@ -629,3 +638,83 @@ for (const [mode, auth] of [["token", TOKEN_A], ["cookie (no Authorization heade
     assert.equal(await text(res), "old");
   });
 }
+
+const logoutPath = ORIGIN + "/api/v1/auths/signout";
+const privateRead = (w, auth = null, opts = {}) => w.read(chatUrl(CHAT), {auth, open:true, ...opts});
+const fail502 = w => w.net.answer(chatUrl(CHAT), "down", BAD_GATEWAY);
+async function seedPrivate(w,auth=null) {
+  await opened(w,CHAT,chat(CHAT,"private A"),{auth});
+}
+async function noPrivate(response) {
+  assert.doesNotMatch(await response.text(), /private A/);
+}
+
+for (const auth of [null,TOKEN_A]) {
+  const mode = auth ? "bearer" : "cookie";
+  for (const status of [401,403,404]) test(mode+" privacy: denial "+status+" then 502 cannot revive a copy",async()=>{
+    const w=worker();
+    await seedPrivate(w,auth);
+    const denial=await until(privateRead(w,auth),()=>w.net.answer(chatUrl(CHAT),"denied",status));
+    assert.equal(denial.status,status);
+    await noPrivate(await until(privateRead(w,auth),()=>fail502(w)));
+  });
+  for (const status of [200,502]) test(mode+" privacy: late "+status+" after logout cannot return or store A",async()=>{
+    const w=worker();
+    await seedPrivate(w,auth);
+    const held=privateRead(w,auth);
+    await asked(w,chatUrl(CHAT),2);
+    w.read(logoutPath,{method:"POST"});
+    w.net.answer(chatUrl(CHAT),status===200?chat(CHAT,"private A late"):"down",status);
+    await noPrivate(await held);
+    await w.settled();
+    for(const store of w.caches.stores.values()) assert.ok(!store.has(chatUrl(CHAT)));
+  });
+  test(mode+" privacy: abort is neither a retry nor a fallback",async()=>{
+    const w=worker();
+    await seedPrivate(w,auth);
+    const held=privateRead(w,auth);
+    await asked(w,chatUrl(CHAT),2);
+    const request=w.net.asked.at(-1);
+    request.done=true;
+    request.reject(new DOMException("cancelled","AbortError"));
+    await noPrivate(await until(held,()=>fail502(w)));
+    assert.equal(w.net.count(chatUrl(CHAT)),2);
+  });
+}
+test("cookie privacy: a direct A to B switch cannot use A's saved chat",async()=>{
+  const w=worker();
+  await seedPrivate(w);
+  w.authn.user="B";
+  await noPrivate(await until(privateRead(w),()=>fail502(w)));
+});
+test("cookie privacy: verified offline client only, never a new tab or unknown identity",async()=>{
+  const w=worker();
+  await seedPrivate(w);
+  w.authn.offline=true;
+  assert.equal(await text(await until(privateRead(w),()=>w.net.fail(chatUrl(CHAT)))),"private A");
+  await noPrivate(await until(privateRead(w,null,{client:"unknown"}),()=>fail502(w)));
+  const next=worker({storage:w.caches});
+  next.authn.offline=true;
+  await noPrivate(await until(privateRead(next),()=>fail502(next)));
+});
+test("cookie privacy: a new account cannot join a held A request across logout",async()=>{
+  const w=worker();
+  const a=privateRead(w);
+  await asked(w,chatUrl(CHAT),1);
+  w.read(logoutPath,{method:"POST"});
+  w.authn.user="B";
+  const b=privateRead(w);
+  await turn(); await turn();
+  const first=w.net.asked[0];
+  first.done=true; first.resolve(new SiteResponse(chat(CHAT,"private A")));
+  await noPrivate(await until(b,()=>fail502(w)));
+  await noPrivate(await a);
+  assert.equal(w.net.count(chatUrl(CHAT)),2);
+});
+test("cookie privacy: activate purges legacy private shell entries without losing the app",async()=>{
+  const w=worker(),shell=await w.caches.open("oc-shell-v1");
+  for(const key of [chatUrl(CHAT),"/api/v1/auths/","/api/v1/users/user/settings","/"]) await shell.put(key,new SiteResponse("old"));
+  w.activate(); await w.settled();
+  assert.ok(await shell.match("/"));
+  for(const key of [chatUrl(CHAT),"/api/v1/auths/","/api/v1/users/user/settings"]) assert.equal(await shell.match(key),undefined);
+});
