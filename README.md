@@ -34,7 +34,7 @@ It works with **any Open WebUI**, whatever models you use. Nothing in Open WebUI
 | Page script | [`web/oc-push.js`](./web/oc-push.js) | `/static/loader.js` | Registers the service worker; offers "Enable notifications" and saves each device's subscription; adds the bell and the menu items; the offline and "Updating…" pills | everything |
 | Event function | [`openclaw_web_push.py`](./openclaw_web_push.py) | an Open WebUI function | On each `chat.finished` and each `channel.message`, sends a push to each of the user's devices | push only |
 
-Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock install), but it rebuilds `/static` on every start, so both scripts come from the proxy, not from Open WebUI's files. The [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) and [nginx](#serve-the-scripts-with-nginx) examples answer exactly those two paths and pass everything else through.
+Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock install), but it rebuilds `/static` on every start, so both scripts come from the proxy, not from Open WebUI's files. The [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) and [nginx](#serve-the-scripts-with-nginx) examples serve those two scripts. Cookie sessions also need the Worker route below.
 
 **Push is optional.** Without the VAPID key and the function id the proxy serves the same scripts with push off (SW-only mode): offline open and instant chat open work, and nothing about notifications shows. Checked on a live install with the function on, turned off, and deleted: the service worker registered, a chat opened before came from the kept copy, and with every request to the server blocked the chat still opened, read-only.
 
@@ -100,7 +100,7 @@ Open Open WebUI and click **Enable notifications** ([below](#enable-notification
 
 ### Serve the scripts with a Cloudflare Worker
 
-[`examples/cloudflare-worker`](./examples/cloudflare-worker) is a Worker for exactly two routes of your Open WebUI hostname: `/oc-sw.js`, which it serves itself, and `/static/loader.js`, which it fetches from Open WebUI and appends the page script to. It never runs on `/api`, `/ws` or `/_app`.
+[`examples/cloudflare-worker`](./examples/cloudflare-worker) is a Worker for three routes of your Open WebUI hostname: `/oc-sw.js`, which it serves itself, and `/static/loader.js`, which it fetches from Open WebUI and appends the page script to. For cookie sessions add `/oc-push-state` on that same host, behind the same access controls. The Worker checks the requested account against Open WebUI using the same incoming cookie for authentication and settings access. Without this route, cookie-based push settings are unavailable; there is no fallback to unbound writes. The static nginx example alone is not sufficient for cookie sessions. It never runs on `/api`, `/ws` or `/_app`.
 
 Its settings (`vars`):
 
@@ -135,7 +135,7 @@ Or with Cloudflare's button, which copies this repo into your GitHub account and
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Eliav2/open-webui-pwa-push)
 
-Then, in the Worker's **Settings > Domains & Routes**, add the two routes `<your Open WebUI host>/oc-sw.js` and `<your Open WebUI host>/static/loader.js`, and for push add `VAPID_PUBLIC_KEY` and `FUNCTION_ID` under **Settings > Variables**.
+Then, in the Worker's **Settings > Domains & Routes**, add the three routes `<your Open WebUI host>/oc-push-state`, `<your Open WebUI host>/oc-sw.js` and `<your Open WebUI host>/static/loader.js`, and for push add `VAPID_PUBLIC_KEY` and `FUNCTION_ID` under **Settings > Variables**.
 
 **Behind Cloudflare Access**, add a second Access application with a **Bypass** policy for `/oc-sw.js` and the icons (`/static/favicon.png`, `/static/logo.png`, `/static/apple-touch-icon.png`, `/static/web-app-manifest-*.png`). The browser checks for a new service worker without your Access session, and iOS fetches the Home Screen icon without it. These are static files with no data in them. Do not bypass all of `/static`.
 
@@ -220,7 +220,7 @@ If the reply cannot be sent (signed out, the session expired, offline, the chat'
 
 ### Mute a chat
 
-In a chat, a bell in Open WebUI's header shows whether the chat notifies. Click it for **Mute for 1 hour**, **Mute for 8 hours**, **Mute always** or **Unmute**; a muted chat's bell is crossed out and its menu says until when. The same menu opens from **Mute notifications** in the chat's ⋯ menu in the sidebar, and **Mute 8 h** can be a notification button ([`NOTIFICATION_ACTIONS`](#settings)). A mute is kept on the server (the function's `mutes` state), so it applies to every device of yours; it is per user, so muting a shared chat mutes it only for you. The bell and the menu item show once a device of yours is enabled.
+In a chat, a bell in Open WebUI's header shows whether the chat notifies. Click it for **Mute for 1 hour**, **Mute for 8 hours**, **Mute always** or **Unmute**; a muted chat's bell is crossed out and its menu says until when. The same menu opens from **Mute notifications** in the chat's ⋯ menu in the sidebar, and **Mute 8 h** can be a notification button ([`NOTIFICATION_ACTIONS`](#settings)). A mute is kept on the server (the function's `mutes` state), so it applies to every device of yours; it is per user, so muting a shared chat mutes it only for you. If the account has no devices, the bell instead says **Enable notifications on this device**. On cookie-session Open WebUI (0.14.2+), reloading alone never re-enrols a device. Tap the bell on the phone to enable it, and allow notifications if prompted. If blocked, allow notifications in the browser’s site settings first. The sidebar mute item needs an enabled device.
 
 <p align="center">
   <img src="./docs/img/bell.png" alt="The bell's menu in a chat: notifications on, Mute for 1 hour, for 8 hours, always" width="220">
@@ -228,6 +228,8 @@ In a chat, a bell in Open WebUI's header shows whether the chat notifies. Click 
 </p>
 
 ### Mute a folder
+
+**Open tabs (stock 0.14.3 only).** With offline open on, after the new service worker controls a reloaded tab, the same mutes gate the stock completion sound, notification and toast for the event chat. Calendar and channel alerts are separate. Only the pinned layout file with matching version, SHA-256 and a single known call site qualifies. The worker keeps the original cached bytes and applies the guard only to the response. On a verification failure the worker logs an error and returns stock code unchanged. A changed layout path, an uncontrolled page, or unavailable mute data can still give stock alerts. Background push checks mutes separately before sending.
 
 In a chat that is in a folder, the bell's menu has a second part for the folder: **Mute folder for 1 hour**, **for 8 hours**, **always**, or **Unmute folder**. A folder's own ⋯ menu has **Mute folder** after Open WebUI's "Mark all as read". A folder's mute covers the chats in it and in every folder inside it, so a folder of automated chats can stay quiet while your own chats notify. Folder mutes are kept like chat mutes (the `folder_mutes` state).
 
@@ -311,7 +313,7 @@ The function has no user valves. Each user's devices, mutes and the like (`subsc
 - **A new service worker** takes over by itself, on the next page load or when an app left open comes back to the front. Nothing to clear or reinstall.
 - **After an Open WebUI update**, Open WebUI removes every service worker. The next time you open it on a device, it registers again with a new subscription, which replaces the old one. Replies that finish before that are not notified on that device.
 - **Another user on the same device:** when someone else signs in, the page script drops the old subscription and makes a new one for them. Signing out alone does not.
-- **Gone subscriptions:** a device whose push service answers 404 or 410 is removed from the user's list, and its next page load makes a new subscription in place of the dead one the browser may still hold. A subscription less than 10 minutes old is kept instead: Chrome's push service (FCM) refuses a brand-new one for a few seconds.
+- **Gone subscriptions:** a device whose push service answers 404 or 410 is removed from the user's list, and on cookie sessions the next explicit enable replaces a retired endpoint. Signing out revokes the local subscription, clears shown notifications and blocks background renewal. Tap the bell after signing back in to re-enable this device. A subscription less than 10 minutes old is kept instead: Chrome's push service (FCM) refuses a brand-new one for a few seconds.
 - **A brand-new device may get its first notification about 30 s late:** that's FCM taking the new subscription; the function sends a notification it refused once more when the subscription is 30 s old.
 - **Tap to open:** a tap focuses an open Open WebUI window and opens the chat inside it, as a click in the sidebar does (no reload), or opens a new window when none is open.
 - **The log:** what the function did is in Open WebUI's log, each line ending with the chat's id (`web push: sent to fcm.googleapis.com chat_id=…`, `web push: chat is muted, nothing sent chat_id=…`); for a channel the id reads `channel:<id>`.

@@ -17,39 +17,56 @@ const OLD = "https://fcm.example/send/retired", NEW = "https://fcm.example/send/
 const STATE = "web_push:web_push";   // the function's state in the user's settings (ELI-442)
 
 // `state`: what the settings hold under STATE; `legacy`: what 0.6.0 kept in the user valves (null: no record).
-function page(state, legacy = null) {
+function page(state, legacy = null, opts = {}) {
   const settings = { ui: { theme: "dark" }, [STATE]: state };
   const local = new Map([["token", "user-token"], ["ocPushUser", "u1"], ["ocPushDevice", "dev1"]]);
+  if (opts.cookie) local.delete("token");
+  if (opts.dismissed) local.set("ocPushOffer", "dismissed");
+  if (opts.previous) local.set("ocPushUser", opts.previous);
   const writes = [], unsubscribed = [];
+  let user = "u1", reads = 0;
+  async function stateRead() {
+    const result = JSON.stringify(opts.cookie ? {account:user, state: settings[STATE]} : settings);
+    await opts.onRead?.(++reads, () => { user = "u2"; });
+    return new Response(result);
+  }
   const keyBytes = Uint8Array.from(Buffer.from(VAPID, "base64url"));
   const subscription = (endpoint) => ({
     endpoint, options: { applicationServerKey: keyBytes.buffer },
     toJSON: () => ({ endpoint, keys: { p256dh: "p", auth: "a" } }),
-    unsubscribe: async () => { unsubscribed.push(endpoint); return true; },
+    unsubscribe: async () => { unsubscribed.push(endpoint); if (current?.endpoint === endpoint) current = null; return true; },
   });
-  let current = subscription(OLD), subscribes = 0;
+  let current = opts.empty ? null : subscription(OLD), subscribes = 0;
   const reg = {
-    pushManager: { getSubscription: async () => current, subscribe: async () => { subscribes += 1; return (current = subscription(NEW)); } },
-    update: async () => {}, getNotifications: async () => [],
+    pushManager: { getSubscription: async () => current, subscribe: async () => { subscribes += 1; await opts.onSubscribe?.(); return (current = subscription(NEW)); } },
+    update: async () => {}, getNotifications: async ({tag} = {}) => (opts.notifications || []).filter(n => !tag || n.tag === tag),
   };
   const fetch = async (url, init = {}) => {
+    if (opts.cookie && new Headers(init.headers).has("Authorization")) throw Error("unexpected bearer");
     const u = String(url);
-    if (u.endsWith("/users/user/settings/update")) {
+    if (u === "/oc-push-state") {
+      if (opts.missing) return new Response("missing", {status:404});
+      if (init.headers["x-oc-account"] !== user) return new Response("", {status:403});
+      if (!init.body) return stateRead();
+    }
+    if (u === "/oc-push-state" || u.endsWith("/users/user/settings/update")) {
       const body = JSON.parse(init.body);
       writes.push(body[STATE]);
       Object.assign(settings, body);
-      return new Response(JSON.stringify(settings));
+      return new Response(JSON.stringify(opts.cookie ? { account:user } : settings));
     }
-    if (u.endsWith("/users/user/settings")) return new Response(JSON.stringify(settings));
+    if (u.endsWith("/users/user/settings")) return stateRead();
     if (u.endsWith("/valves/user")) return new Response(JSON.stringify(legacy));
     if (u.includes("/valves/user/")) throw new Error("the user valves are not written any more: " + u);
-    if (u.endsWith("/api/v1/auths/")) return new Response(JSON.stringify({ id: "u1" }));
+    if (u.endsWith("/api/v1/auths/") && opts.authStatus) return new Response("", {status:opts.authStatus});
+    if (u.endsWith("/api/v1/auths/")) return new Response(JSON.stringify({ id: user }));
     return new Response("{}");
   };
   const element = () => ({
     style: {}, dataset: {}, children: [], setAttribute() {}, addEventListener() {}, appendChild(c) { return c; },
     prepend() {}, remove() {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null,
   });
+  const markers = new Set();
   const sandbox = {
     navigator: {
       userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", onLine: true, maxTouchPoints: 5,
@@ -68,17 +85,28 @@ function page(state, legacy = null) {
     },
     history: { state: null, pushState() {}, replaceState() {} },
     location: { pathname: "/", search: "", hash: "", origin: "https://chat.example", href: "https://chat.example/" },
-    fetch, caches: { has: async () => false, open: async () => ({ match: async () => undefined, put: async () => {}, delete: async () => false }) },
+    fetch, caches: { has: async () => false, open: async name => name === "oc-push-signed-out" ? { keys: async () => [...markers], put: async k => markers.add(k), delete: async k => markers.delete(k) } : ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
     MutationObserver: class { observe() {} disconnect() {} },
     WebSocket: class {}, addEventListener() {},
     setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); return t; }, clearTimeout,
     URL, URLSearchParams, Headers, Request: class {}, Response, crypto: globalThis.crypto, TextEncoder,
     atob, queueMicrotask, console,
   };
+  const box = element();
+  let bell;
+  if (opts.cookie) {
+    sandbox.location.pathname = "/c/12345678";
+    sandbox.Notification.permission = opts.permission || "granted";
+    box.getClientRects = () => [{}];
+    box.insertBefore = (b) => { bell = box.firstElementChild = b; b.remove = () => { bell = null; }; b.parentElement = box; };
+    sandbox.document.getElementById = (id) => id === "oc-push-bell" ? bell : null;
+    sandbox.document.querySelector = (sel) => sel.startsWith("nav ") ? box : null;
+    sandbox.document.createElement = () => ({...element(), firstChild: element(), querySelector: element});
+  }
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", VAPID).replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
-  return { sandbox, writes, unsubscribed, get subscribes() { return subscribes; } };
+  return { sandbox, markers, get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; } };
 }
 
 const saved = (writes) => JSON.parse(writes.at(-1)?.subscriptions || "[]").map((s) => s.endpoint);
@@ -112,3 +140,164 @@ test("the state of 0.6.0 (user valves, nothing under the new key yet) is read, a
   assert.deepEqual(saved(p.writes), [NEW]);
   assert.equal(p.writes.at(-1).mutes, "{\"c9\":0}", "a field only the old valves had is carried over");
 });
+
+test("cookie session: no devices still mounts a bell, without subscribing or prompting", async () => {
+  const p = page({ subscriptions: "[]" }, null, { cookie: true, empty: true, permission: "default" });
+  assert.equal(await p.sandbox.ocPushReady, "no-permission");
+  await new Promise(setImmediate);
+  assert.equal(p.bell?.id, "oc-push-bell");
+  assert.equal(p.subscribes, 0);
+  assert.equal(p.writes.length, 0);
+});
+
+test("cookie session: a retired endpoint needs a deliberate tap and is replaced once", async () => {
+  const p = page({ subscriptions: "[]", gone: JSON.stringify([fingerprint(OLD)]) }, null, { cookie: true });
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  assert.equal(p.subscribes, 0);
+  assert.equal(p.writes.length, 0);
+  await Promise.all([p.bell.onclick({stopPropagation() {}}), p.bell.onclick({stopPropagation() {}})]);
+  assert.equal(p.subscribes, 1);
+  assert.deepEqual(saved(p.writes), [NEW]);
+});
+
+test("cookie session: dismissed and permission granted does not re-enrol on reload", async () => {
+  const p = page({ subscriptions: "[]" }, null, { cookie: true, dismissed: true, empty: true });
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  assert.ok(p.bell);
+  assert.equal(p.subscribes, 0);
+  assert.equal(p.writes.length, 0);
+});
+
+test("cookie session: blocked notifications do not touch a subscription", async () => {
+  const p = page({ subscriptions: "[]" }, null, { cookie: true, permission: "denied" });
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  let prompts = 0;
+  p.sandbox.Notification.requestPermission = () => { prompts++; };
+  await p.bell.onclick({stopPropagation() {}});
+  assert.equal(prompts, 0);
+  assert.equal(p.subscribes, 0);
+  assert.equal(p.writes.length, 0);
+  assert.deepEqual(p.unsubscribed, []);
+});
+
+test("cookie account changes during enable: never send A's settings to B", async () => {
+  const p = page({subscriptions:"[]", mutes:'{"a":0}'}, null, {
+    cookie:true, onRead(n, swap) { if (n === 2) swap(); },
+  });
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  await p.bell.onclick({stopPropagation() {}});
+  assert.equal(p.writes.length, 0);
+  assert.notEqual(p.sandbox.ocPushState, "saved");
+});
+
+test("a settings read that completes after logout cannot restore the bell", async () => {
+  let release;
+  const p = page({subscriptions:"[]"}, null, {
+    cookie:true, onRead() { return new Promise(resolve => { release = resolve; }); },
+  });
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  await p.sandbox.fetch("/api/v1/auths/signout", {method:"POST"});
+  release();
+  await new Promise(setImmediate);
+  assert.ok(!p.bell);
+});
+
+test("cookie login removes the old account subscription even without an enable click", async () => {
+  const p = page({subscriptions:"[]"}, null, {cookie:true, previous:"u2"});
+  await p.sandbox.ocPushReady;
+  assert.deepEqual(p.unsubscribed, [OLD]);
+  assert.equal(p.subscribes, 0);
+  assert.equal(p.writes.length, 0);
+});
+
+test("no binding route: no fallback to a direct cookie write", async () => {
+  const p = page({subscriptions:"[]"}, null, {cookie:true, missing:true});
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  assert.ok(!p.bell);
+  assert.equal(p.writes.length, 0);
+  assert.equal(p.subscribes, 0);
+});
+
+test("a page signing out closes visible notifications and revokes without writing settings", async () => {
+  let closed = 0;
+  const p = page({subscriptions:"[]"}, null, {cookie:true, notifications:[{tag:"chat-other", close(){closed++;}}]});
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  closed = 0;
+  await p.sandbox.fetch("/api/v1/auths/signout", {method:"POST"});
+  await new Promise(setImmediate);
+  assert.deepEqual(p.unsubscribed,[OLD]);
+  assert.equal(closed,1);
+  assert.equal(p.writes.length,0);
+  assert.equal(p.sandbox.ocPushState,"no-token");
+});
+
+test("a subscribe that finishes after logout is revoked and never saved", async () => {
+  let release;
+  const p = page({subscriptions:"[]"}, null, {cookie:true,empty:true,onSubscribe:()=>new Promise(r=>{release=r;})});
+  await p.sandbox.ocPushReady;
+  await new Promise(setImmediate);
+  const pending = p.bell.onclick({stopPropagation() {}});
+  await new Promise(setImmediate);
+  await p.sandbox.fetch("/api/v1/auths/signout",{method:"POST"});
+  release();
+  await pending;
+  assert.deepEqual(p.unsubscribed,[NEW]);
+  assert.equal(p.writes.length,0);
+  assert.equal(p.sandbox.ocPushState,"no-token");
+});
+
+test("missed logout: confirmed signed-out cookie session revokes, server failure does not", async () => {
+  for (const authStatus of [401, 503]) {
+    const p = page({}, null, { cookie:true, authStatus });
+    await p.sandbox.ocPushReady;
+    assert.deepEqual(p.unsubscribed, authStatus === 401 ? [OLD] : []);
+    assert.equal(p.writes.length, 0);
+  }
+});
+
+// Real push handler, same fake CacheStorage as the page. A late push must
+// neither display a notification nor forward its payload to the new account.
+async function latePush(caches) {
+  const listeners = {}, delivered = [];
+  const self = {
+    navigator: { userAgent: "Chrome", maxTouchPoints: 0 },
+    location: {origin:"https://chat.example"},
+    clients: {matchAll: async () => [{ postMessage: () => delivered.push("page") }]},
+    registration: {getNotifications: async () => [], showNotification: async () => delivered.push("shown")},
+    addEventListener: (name, handler) => { listeners[name] = handler; },
+  };
+  vm.runInNewContext(fs.readFileSync(new URL("oc-sw.js", import.meta.url), "utf8"), {self, caches, URL, Response});
+  let work;
+  listeners.push({data:{json:()=>({chat_id:"other",icon:"/fake.png"})},waitUntil:p=>{work=p;}});
+  await work;
+  return delivered;
+}
+
+for (const empty of [false, true]) {
+  test("direct cookie A to B: revoke all before B opts in, subscription missing=" + empty, async () => {
+    let closed = 0;
+    const p = page({subscriptions:"[]"}, null, {cookie:true, previous:"u2", empty,
+      notifications:[{tag:"chat-other", close(){closed++;}}]});
+    await p.sandbox.ocPushReady;
+    await new Promise(setImmediate);
+    assert.equal(closed, 1);
+    assert.deepEqual(p.unsubscribed, empty ? [] : [OLD]);
+    assert.equal(p.markers.size, 1);
+    assert.equal(p.subscribes, 0);
+    assert.equal(p.writes.length, 0);
+    assert.deepEqual(await latePush(p.sandbox.caches), []);
+    await p.bell.onclick({stopPropagation() {}});
+    assert.equal(p.sandbox.ocPushState, "saved");
+    assert.equal(p.sandbox.localStorage.getItem("ocPushUser"), "u1");
+    assert.equal(p.subscribes, 1);
+    assert.deepEqual(saved(p.writes), [NEW]);
+    assert.equal(p.markers.size, 0);
+  });
+}

@@ -39,11 +39,79 @@
   // Open WebUI's (oc-sw.js kept chats; the kept-chat mark below). The kept copy does
   // for showing the bell; OWN_FRESH asks for the network's (before a mute).
   const OWN_READ = "x-oc-own", OWN_KEPT = "1", OWN_FRESH = "fresh";
+  // 0.14.2+ uses an HttpOnly session cookie. Never synthesize a bearer
+  // (including "Bearer null") or turn the cookie into a cache identity.
+  let cookieUser = "", generation = 0;
+  const PUSH_BLOCK = "oc-push-signed-out", LOGOUT_KEY = "ocPushLogout";
+  async function revokePush() {
+    store.set(LOGOUT_KEY, crypto.randomUUID());
+    store.set("ocPushUser", "");
+    const block = caches.open(PUSH_BLOCK).then(c => c.put("/logout/" + crypto.randomUUID(), new Response("")));
+    const registration = navigator.serviceWorker.getRegistration("/");
+    await Promise.allSettled([block,
+      registration.then(async reg => (await reg?.pushManager?.getSubscription())?.unsubscribe()),
+      registration.then(async reg => {
+        for (const n of await reg?.getNotifications() || []) n.close();
+      }),
+    ]);
+  }
+  addEventListener("storage", (event) => { if (event.key === LOGOUT_KEY) invalidate(); });
+  const identity = () => ({ generation, logout: store.get(LOGOUT_KEY), user: cookieUser, token: store.get("token") });
+  const current = (a) => a.generation === generation && a.logout === store.get(LOGOUT_KEY) && a.user === cookieUser && a.token === store.get("token");
+  function invalidate() {
+    generation++;
+    cookieUser = "";
+    mutes = loadingMutes = null;
+    hasDevices = false;
+    window.ocPushState = "no-token";
+    document.getElementById("oc-push-bell")?.remove();
+    document.getElementById("oc-push-mute-menu")?.remove();
+  }
+  function check(a) {
+    if (!current(a)) throw new Error("Account changed");
+  }
+  async function validate(a) {
+    check(a);
+    if (a.token) return;
+    const user = await session().catch(() => null);
+    check(a);
+    if (!a.user || user?.id !== a.user) {
+      invalidate();
+      if (user?.id && user.id !== a.user) await revokePush();
+      throw new Error("Reload to confirm the account");
+    }
+  }
+  async function boundState(a, body) {
+    check(a);
+    if (!a.user) throw new Error("No session");
+    const response = await fetch("/oc-push-state", {
+      method: body ? "POST" : "GET", cache: "no-store", redirect: "error",
+      headers: { "x-oc-account": a.user, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const result = response.ok && await response.json();
+    check(a);
+    if (result?.account !== a.user) {
+      // A rejected binding can mean the cookie changed while the request ran.
+      await validate(a);
+      invalidate();
+      throw new Error("Account check failed");
+    }
+    await validate(a);
+    return result.state;
+  }
+  const signedIn = () => store.get("token") || cookieUser;
+  const authHeaders = () => {
+    const token = store.get("token");
+    return token ? { Authorization: "Bearer " + token } : {};
+  };
+  const session = () => call("/api/v1/auths/", undefined, OWN_FRESH);
   const call = (path, body, own = OWN_KEPT) => fetch(path, {
     method: body ? "POST" : "GET",
-    headers: { Authorization: "Bearer " + store.get("token"), "Content-Type": "application/json", [OWN_READ]: own },
+    credentials: store.get("token") ? "omit" : "same-origin",
+    headers: { ...authHeaders(), "Content-Type": "application/json", [OWN_READ]: own },
     body: body ? JSON.stringify(body) : undefined,
-  }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(path + " " + r.status))));
+  }).then((r) => (r.ok ? r.json() : Promise.reject(Object.assign(new Error(path + " " + r.status), {status:r.status}))));
   // The function's state (devices, mutes) is in the user's Open WebUI settings under its own key, not in its
   // user valves (ELI-442). Open WebUI 0.13's settings update replaces only the top-level keys it is sent. What
   // 0.6.0 kept in the user valves is read under it, field by field, so it carries over on the first write. A failed
@@ -52,16 +120,25 @@
   // `own`: the worker answers a read marked OWN_KEPT with the network's copy while it comes in time (the kept one only when
   // it is slow or down), and OWN_FRESH (the read before a write) with the network's alone: a kept copy of the state read
   // before a write put an old state back over a mute written a moment before (Open WebUI 0.13.5).
-  async function loadState(own = OWN_KEPT) {
+  async function loadState(own = OWN_KEPT, a = identity()) {
+    if (!a.token) return boundState(a);
     const [settings, legacy] = await Promise.all([call(SETTINGS, undefined, own), call("/api/v1/functions/id/" + FN + "/valves/user", undefined, own)]);
+    check(a);
     return { ...(legacy || {}), ...(settings?.[STATE_KEY_PREFIX + FN] || {}) };
   }
   // Read the state right before the write and change some fields. Two devices writing at the same moment can
   // still lose one write; the next write of either heals it.
-  async function updateState(change) {
-    const now = await loadState(OWN_FRESH);
+  async function updateState(change, a = identity()) {
+    await validate(a);
+    const now = await loadState(OWN_FRESH, a);
+    check(a);
     const next = { ...now, ...change(now) };
-    await call(SETTINGS + "/update", { [STATE_KEY_PREFIX + FN]: next });
+    const body = { [STATE_KEY_PREFIX + FN]: next };
+    await validate(a);
+    check(a);
+    if (a.token) await call(SETTINGS + "/update", body);
+    else await boundState(a, body);
+    check(a);
     return next;
   }
   const parse = (raw, empty) => { try { return JSON.parse(raw || empty) || JSON.parse(empty); } catch (_) { return JSON.parse(empty); } };
@@ -73,9 +150,10 @@
   const GONE = "gone", FINGERPRINT_CHARS = 32, HEX = 16, HEX_DIGITS = 2;
   const fingerprint = async (endpoint) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint)))]
     .map((b) => b.toString(HEX).padStart(HEX_DIGITS, "0")).join("").slice(0, FINGERPRINT_CHARS);
-  async function save(sub) {
+  async function save(sub, a) {
     const s = sub.toJSON();
     const print = await fingerprint(s.endpoint);
+    check(a);
     let result = "kept";
     let device = store.get("ocPushDevice");
     if (!device) { device = crypto.randomUUID(); store.set("ocPushDevice", device); }
@@ -88,42 +166,119 @@
       list = list.filter((x) => x.device !== device);
       list.push({ ...s, device, ua: navigator.userAgent.slice(0, 120), at: Date.now() });
       return { subscriptions: JSON.stringify(list) };
-    });
+    }, a);
+    check(a);
     return result;
   }
 
-  async function ensure() {
-    if (!store.get("token")) return "no-token";
+  const GRANTED = "granted", UNDECIDED = "default", SAVED = "saved", KEPT_DEVICE = "kept";
+  const NEEDS_ENABLE = "needs-enable", DENIED = "denied";
+  async function ensure(explicit = false) {
+    const before = identity();
+    const cookie = !before.token;
+    if (cookie && !PUSH) return "no-token";
+    if (cookie) {
+      const user = await session().catch(async error => {
+        check(before);
+        if (error.status === UNAUTHORIZED && store.get("ocPushUser")) {
+          invalidate();
+          await revokePush();
+        }
+        return null;
+      });
+      if (!current(before)) return "no-token";
+      if (!user?.id) { invalidate(); return "no-token"; }
+      const previous = store.get("ocPushUser");
+      // Cookie replacement need not go through signout. A notification can
+      // still be visible after its subscription is gone. Revoke before taking
+      // the new identity snapshot, not just when getSubscription returns one.
+      if ((previous && previous !== user.id) || (cookieUser && user.id !== cookieUser)) {
+        const cleanup = revokePush();   // advances the shared logout epoch synchronously
+        const after = identity();
+        await cleanup;
+        check(after);
+        if (explicit || cookieUser) {
+          invalidate();
+          throw new Error("Account changed; reload this page");
+        }
+        const confirmed = await session();
+        check(after);
+        if (confirmed?.id !== user.id) throw new Error("Account changed again");
+      }
+      if (explicit && user.id !== cookieUser) throw new Error("Account changed; reload this page");
+      cookieUser = user.id;
+    }
     // Open WebUI unregisters every service worker when it updates; this
     // registers ours again on the next page load.
+    const a = identity();
     const reg = await navigator.serviceWorker.register("/oc-sw.js", { scope: "/" });
     await navigator.serviceWorker.ready;
     if (!PUSH) return PUSH_OFF;
-    if (Notification.permission !== "granted") return "no-permission";
-    const user = (await call("/api/v1/auths/"))?.id;
+    if (!cookie && Notification.permission !== GRANTED) return NO_PERMISSION;
+    check(a);
+    const user = cookie ? a.user : (await session())?.id;
+    if (!user) throw new Error("Sign in again");
     let sub = await reg.pushManager.getSubscription();
     // Another user signed in on this device, or the key changed: a new
     // subscription, so the old one stops receiving (its push service answers
     // 410 and the function drops it).
     if (sub && (store.get("ocPushUser") !== user || !sameKey(sub.options?.applicationServerKey))) {
+      await validate(a);
       await sub.unsubscribe();
       sub = null;
     }
-    const subscribe = () => reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID) });
+    check(a);
+    if (Notification.permission !== GRANTED) return "no-permission";
+    // Permission alone isn't consent to restore a device removed from the account.
+    if (cookie && !explicit) return NEEDS_ENABLE;
+    const block = await caches.open(PUSH_BLOCK);
+    const markers = await block.keys();
+    if (!explicit && markers.length) return NEEDS_ENABLE;
+    const subscribe = async () => {
+      await validate(a);
+      const fresh = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID) });
+      try { await validate(a); check(a); }
+      catch (error) { await fresh.unsubscribe(); throw error; }
+      return fresh;
+    };
     sub ||= await subscribe();
-    let result = await save(sub);
+    let result = await save(sub, a);
     // Retired by the push service: a new subscription in its place.
     if (result === GONE) {
+      await validate(a);
       await sub.unsubscribe();
-      result = await save(await subscribe());
+      result = await save(await subscribe(), a);
+    }
+    check(a);
+    if (explicit && result !== GONE) {
+      await validate(a);
+      check(a);
+      await Promise.all(markers.map(k => block.delete(k)));
+      check(a);
     }
     store.set("ocPushUser", user);
     return result;
   }
 
   // The permission prompt needs a click (iOS requires one).
+  let enabling;
   async function enable() {
-    return (await Notification.requestPermission()) === "granted" ? ensure() : "denied";
+    const a = identity();
+    const permission = Notification.permission === UNDECIDED ? await Notification.requestPermission() : Notification.permission;
+    check(a);
+    return permission === GRANTED ? ensure(true) : DENIED;
+  }
+  function enableHere() {
+    const a = identity();
+    return enabling ||= enable().then(async (state) => {
+      check(a);
+      window.ocPushState = state;
+      if (state === DENIED) return notice("Allow notifications in this site's browser settings, then tap the bell.");
+      if (state !== SAVED && state !== KEPT_DEVICE) return notice("Notifications not enabled. Reload and try again.");
+      await loadMutes();
+      drawBell();
+    }).catch(() => notice("Could not enable notifications. Reload and try again."))
+      .finally(() => { enabling = null; });
   }
 
   const pill = "position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;gap:4px;" +
@@ -487,11 +642,11 @@
   let mutes = null, hasDevices = false;
   // This chat's folder and the user's folders, read when the bell is placed.
   let chatFolder = { chat: "", folder: null }, folders = {};
-  const until = (list, id) => {
-    const u = mutes?.[list]?.[id];
+  const muteDeadline = u => {
     if (typeof u !== "number") return null;
     return u === 0 || u * 1000 > Date.now() ? u : null;
   };
+  const until = (list, id) => muteDeadline(mutes?.[list]?.[id]);
   // The muted folder holding this chat's folder (itself or one above it).
   function mutedFolder(id) {
     for (const seen = new Set(); id && !seen.has(id); id = folders[id]?.parent_id) {
@@ -505,13 +660,19 @@
   // share the one read on its way instead of each asking the server.
   let loadingMutes = null, problemShown = "";
   function loadMutes() {
-    return loadingMutes ||= loadState().then((v) => {
+    if (loadingMutes) return loadingMutes;
+    const a = identity();
+    const pending = loadState().then((v) => {
+      check(a);
       mutes = { [CHATS]: parse(v[CHATS], "{}"), [FOLDERS]: parse(v[FOLDERS], "{}") };
       hasDevices = parse(v.subscriptions, "[]").length > 0;
+      // A folder mute covers the folders inside it: the tree, read here and not when an alert comes (nativeChatMuted).
+      if (Object.values(mutes[FOLDERS]).some((u) => muteDeadline(u) !== null)) loadFolders().catch(() => {});
       // The function could not send this user's notifications (openclaw_web_push.py
       // push_problem, e.g. no usable VAPID subject): say why, once per page.
       if (v.push_problem && hasDevices && v.push_problem !== problemShown) notice(problemShown = v.push_problem, { stay: true });
-    }).finally(() => { loadingMutes = null; });
+    }).finally(() => { if (loadingMutes === pending) loadingMutes = null; });
+    return loadingMutes = pending;
   }
 
   async function loadFolders() {
@@ -560,8 +721,50 @@
   // The folder this page knows a chat to be in: the open chat's, or what the chat's ⋯ found; null when it knows of none.
   const folderKnown = (id) => (chatFolder.chat === id ? chatFolder.folder : lightFolders.get(id) ?? null);
 
+  // Which folder a chat is in, as the stock sidebar's own requests say: a folder's chat list (only the chats directly in it)
+  // and a chat's move (the answer is the chat, with its folder_id). Kept in lightFolders, so an open-tab alert is checked
+  // against a muted folder with no request of ours (ELI-647).
+  const MOVE_METHOD = "POST";   // POST below is declared later in this script
+  const FOLDER_LIST = /^\/api\/v1\/chats\/folder\/([^/]+)\/list$/, CHAT_MOVE = /^\/api\/v1\/chats\/([^/]+)\/folder$/;
+  const sidebarFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const out = sidebarFetch.call(this, input, init);
+    if (!PUSH) return out;
+    const req = input instanceof Request ? input : null;
+    const url = new URL(req ? req.url : String(input), location.href);
+    const method = (init?.method || req?.method || GET).toUpperCase();
+    if (url.origin !== location.origin) return out;
+    const listed = method === GET && (url.pathname.match(FOLDER_LIST) || [])[1];
+    const moved = method === MOVE_METHOD && CHAT_MOVE.test(url.pathname);
+    if (!listed && !moved) return out;
+    const folder = listed && decodeURIComponent(listed);
+    out.then((res) => res.ok && res.clone().json()).then((body) => {
+      if (listed && Array.isArray(body)) for (const c of body) { if (c?.id) lightFolders.set(c.id, folder); }
+      else if (moved && body?.id) {
+        lightFolders.set(body.id, body.folder_id || null);
+        if (chatFolder.chat === body.id) chatFolder = { chat: body.id, folder: body.folder_id || null };
+      }
+    }).catch(() => {});
+    return out;
+  };
+
+  // Is an open-tab alert for `chat` muted? Asked by the stock layout (oc-sw.js GUARDED_ALERT) with the event chat and its own
+  // signed-in user; never inferred from the open tab, the notification text or the title. Decided from what this page holds,
+  // with no request: a request on the alert path can hang and hold the alert back (ELI-647). The chat's own mute, then the
+  // folder it is known to be in and the folders above it (mutedFolder: up the tree, each folder once). Not held (mutes not
+  // read yet, the chat's folder not known): not muted, the stock alert shows. Mutes are read again when the tab comes back.
+  function nativeChatMuted(chat, user) {
+    const a = identity();
+    if (!chat || !user || user !== a.user || a.token || mutes === null) return false;
+    if (until(CHATS, chat) !== null) return true;
+    const folder = folderKnown(chat);
+    return !!folder && mutedFolder(folder) !== null;
+  }
+  if (PUSH) window.ocNativeChatMuted = nativeChatMuted;
+
   // seconds: 0 always, null unmute.
   async function setMute(list, id, seconds) {
+    const a = identity();
     const next = await updateState((now) => {
       const m = parse(now[list], "{}");
       const nowS = Math.floor(Date.now() / 1000);
@@ -569,7 +772,8 @@
       if (seconds === null) delete m[id];
       else m[id] = seconds ? nowS + seconds : 0;
       return { [list]: JSON.stringify(m) };
-    });
+    }, a);
+    check(a);
     mutes = { ...mutes, [list]: parse(next[list], "{}") };
     drawBell();
     window.ocPushMuted = { list, id, seconds };   // for tests and tools
@@ -597,10 +801,12 @@
     return { muted: null, label: "Notifications on" };
   }
 
+  const needsReconnect = () => cookieUser && store.get(LOGOUT_KEY) && store.get("ocPushUser") !== cookieUser;
   function drawBell() {
     const b = document.getElementById("oc-push-bell");
     if (!b) return;
-    const { muted, label } = bellState(b.dataset.chat);
+    const { muted, label } = hasDevices && !needsReconnect() ? bellState(b.dataset.chat) :
+      { muted: true, label: "Enable notifications on this device" };
     b.setAttribute("aria-label", label + ": change");
     b.title = label;
     b.dataset.muted = muted === null ? "" : String(muted);
@@ -755,7 +961,7 @@
     const spot = bellSpot();
     const id = spot?.chat || chatIdNow();
     const old = document.getElementById("oc-push-bell");
-    if (!id || !spot || !hasDevices || mutes === null) { old?.remove(); return; }
+    if (!id || !spot || mutes === null) { old?.remove(); return; }
     const placed = spot.before ? old?.nextElementSibling === spot.before : spot.box.firstElementChild === old;
     if (old && old.dataset.chat === id && old.parentElement === spot.box && placed) return;
     old?.remove();
@@ -774,6 +980,7 @@
     b.onclick = (e) => {
       e.stopPropagation();
       if (closedBy && b.contains(closedBy)) { closedBy = null; return; }   // that press closed it
+      if (!hasDevices || needsReconnect()) return enableHere();
       const open = () => muteMenu(b.getBoundingClientRect(), { chat: id, folder: chatFolder.chat === id ? chatFolder.folder : null });
       if (chatFolder.chat === id) open();
       else loadFolder(id).catch(() => {}).then(open);   // not read yet (the bell was pressed first)
@@ -927,7 +1134,7 @@
 
   async function chatPage() {
     seenHere().catch(() => {});
-    if (!store.get("token") || !PUSH) return;
+    if (!signedIn() || !PUSH) return;
     if (mutes === null) await loadMutes().catch(() => {});
     placeBell();
     pendingReply();
@@ -938,17 +1145,21 @@
 
   // One run at a time; each run is for the token it started with.
   let running = null, ranFor;
-  const run = () => running ||= (ranFor = store.get("token"), ensure())
+  const run = () => {
+    const started = generation;
+    return running ||= (ranFor = store.get("token"), ensure())
     .catch((e) => "error:" + e.message).then((state) => {
       running = null;
+      if (started !== generation) return "no-token";
       // The token changed while this run was on its way: the result is stale.
       const t = store.get("token");
       if (t && t !== ranFor) return run();
       window.ocPushState = state;
-      if (state === "no-permission") offer();
+      if (state === NO_PERMISSION) offer();
       chatPage();
       return state;
     });
+  };
 
   // Open WebUI signs in, signs up and signs out without a page load: it stores
   // the token, then navigates on the client (SvelteKit calls history.pushState
@@ -970,7 +1181,7 @@
     readOnly();
     outboxNow();
     const t = store.get("token");
-    if (t && t !== ranFor) run();
+    if ((t && t !== ranFor) || (!t && !cookieUser && chatIdNow())) run();
     else chatPage();
   };
   for (const k of ["pushState", "replaceState"]) {
@@ -991,7 +1202,7 @@
     const id = chatIdNow();
     seenHere().catch(() => {});
     // Mutes may have changed on another device.
-    if (PUSH && store.get("token") && id) Promise.all([loadMutes(), loadFolder(id)]).then(drawBell).catch(() => {});
+    if (PUSH && signedIn() && id) Promise.all([loadMutes(), loadFolder(id)]).then(drawBell).catch(() => {});
   });
 
   // --- A chat left on screen while the app was away (ELI-619) ------------------
@@ -1367,7 +1578,11 @@
   const draftFetch = window.fetch;
   window.fetch = function (input, init) {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-    if (url.origin === location.origin && url.pathname === SIGNOUT) draftKeys().forEach(dropKey);
+    if (url.origin === location.origin && url.pathname === SIGNOUT) {
+      invalidate();
+      draftKeys().forEach(dropKey);
+      return revokePush().catch(() => {}).then(() => draftFetch.call(this, input, init));
+    }
     if (url.origin === location.origin && url.pathname === COMPLETIONS && init?.body) {
       let chat = "";
       try { chat = JSON.parse(init.body).chat_id || ""; } catch (_) {}   // not JSON: not a send

@@ -114,10 +114,37 @@ async function ownIcon() {
   }
 }
 
+// Separate from the offline caches. Only a successful explicit enrolment can
+// clear logout markers it observed before starting, never a concurrent logout.
+const PUSH_BLOCK = "oc-push-signed-out";
+let revoking = 0;
+async function suppressed(epoch = signOuts) {
+  try {
+    const keys = await (await caches.open(PUSH_BLOCK)).keys();
+    return revoking || epoch !== signOuts || keys.length;
+  } catch { return true; }
+}
+async function closeShown() {
+  const all = await self.registration.getNotifications();
+  await Promise.allSettled(all.map((n) => closeOwn(n).catch(() => n.close())));
+}
+async function revokePush() {
+  revoking++;
+  try {
+    await Promise.allSettled([
+      caches.open(PUSH_BLOCK).then((c) => c.put("/logout/" + Date.now() + "-" + Math.random(), new Response(""))),
+      closeShown(),
+      (async () => (await self.registration.pushManager?.getSubscription())?.unsubscribe())(),
+    ]);
+  } finally { revoking--; }
+}
+
 self.addEventListener("push", (e) => {
   let p = {};
   try { p = e.data ? e.data.json() : {}; } catch (_) {}
   e.waitUntil((async () => {
+    const epoch = signOuts;
+    if (await suppressed(epoch)) return;
     const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     // Open WebUI is in front of the user on this device, whatever chat is open:
     // nothing to tell, as in a messaging app (the page has its own cues).
@@ -132,11 +159,13 @@ self.addEventListener("push", (e) => {
       // The one showing is replaced by this one: this code's close, not a swipe.
       if (prev) await own.put(ownCloseKey(prev), new Response(""));
       const s = stacked(prev?.data?.stack, p, p.channel_id ? CHANNEL_BODY : DEFAULT_BODY);
+      const icon = p.icon || await ownIcon();
+      if (await suppressed(epoch)) return;
       await self.registration.showNotification(s.title, {
         body: s.body,
         tag,   // one per chat or channel: a newer one replaces it (oc-push.js closes it when it is opened)
         renotify: true,   // each new reply sounds once
-        icon: p.icon || await ownIcon(),
+        icon,
         badge: p.badge || undefined,   // Android's small icon: only its alpha is drawn
         data: { url: p.url || "/", chat_id: p.chat_id || "", fn: p.fn || "", stack: { count: s.count, lines: s.lines },
                 // The user's swipe_read valve (an older function sends none: on).
@@ -147,6 +176,7 @@ self.addEventListener("push", (e) => {
         actions: p.chat_id ? (p.actions || []).filter((a) => BUTTONS[a]).map((a) => BUTTONS[a]) : [],
       });
     }
+    if (await suppressed(epoch)) { await closeShown(); return; }
     // Each decision, once acted on, to the open pages (`oc-push` messages), for tests and tools.
     for (const c of wins) c.postMessage({ type: "oc-push", shown, payload: p });
   })());
@@ -345,7 +375,7 @@ async function act(action, data, reply) {
 
 self.addEventListener("notificationclick", (e) => {
   e.waitUntil(closeOwn(e.notification).catch(() => e.notification.close()));
-  e.waitUntil(act(e.action, e.notification.data || {}, e.reply).then(async (result) => {
+  e.waitUntil(suppressed().then((blocked) => blocked ? "off" : act(e.action, e.notification.data || {}, e.reply)).then(async (result) => {
     for (const c of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) {
       c.postMessage({ type: "oc-push-action", action: e.action, result });
     }
@@ -360,6 +390,7 @@ self.addEventListener("notificationclick", (e) => {
 // (each marks that very notification; a newer one shown after a swipe does not
 // make the swipe a replacement).
 async function swiped(n) {
+  if (await suppressed()) return "off";
   const data = n.data || {};
   if (!data.chat_id || data.swipe_read === false) return "off";
   const own = await caches.open(OWN_CLOSES);
@@ -399,13 +430,15 @@ self.addEventListener("message", (e) => {
     e.source.postMessage({ type: "oc-push-action", action: m.action, result })));
 });
 
-// The push service replaced the subscription: subscribe again with the same
-// key. The page saves the new one on its next load (it has the user's token).
+// Never create a subscription from a background event. In particular,
+// unsubscribe itself may fire this event after the last window has closed.
 self.addEventListener("pushsubscriptionchange", (e) => {
-  const options = e.oldSubscription?.options;
-  if (options?.applicationServerKey) {
-    e.waitUntil(self.registration.pushManager.subscribe(options));
-  }
+  e.waitUntil((async () => {
+    if (await suppressed()) {
+      const replacement = e.newSubscription || await self.registration.pushManager?.getSubscription();
+      await replacement?.unsubscribe();
+    }
+  })());
 });
 
 
@@ -549,7 +582,15 @@ async function savedFirst(e, req, cacheName, key, onFresh, keep = keepable) {
     return res;
   }, () => null);
   e.waitUntil(net);
-  return (await cache.match(key)) || (await net) || Response.error();
+  const saved = await cache.match(key);
+  // On a Worker upgrade the old loader lacks the layout predicate. Prefer a
+  // fresh loader once, without evicting the last usable copy while offline.
+  if (saved && new URL(req.url).pathname === LOADER_PATH &&
+      !(await saved.clone().text()).includes("ocNativeChatMuted")) {
+    const updated = await Promise.race([net, after(LIE_FI_MS).then(() => null)]);
+    if (updated && keep(updated)) return updated;
+  }
+  return saved || (await net) || Response.error();
 }
 
 const bootVersion = new Map();   // page (client id) -> its load's /api/version answer (a promise)
@@ -704,6 +745,42 @@ async function pruneShell(page, cache) {
 // Open WebUI's page loads its hashed files; a login page (Cloudflare Access) or
 // an error page does not, and is never kept as the app.
 const isAppPage = async (res) => (await res.text()).includes(IMMUTABLE);
+
+// OWUI 0.14.3 emits the final chat alert directly from its layout, before
+// any Event function can mute it. Only transform the response to this page;
+// the immutable HTTP and Cache Storage entries always stay upstream bytes.
+const LOADER_PATH = "/static/loader.js";
+const CHAT_LAYOUT = "/_app/immutable/nodes/0.DSkDkiHd.js";
+const CHAT_LAYOUT_HASH = "0ad1a4336b5983d7a00a625730c5d33a87558deb1c64dfe3ff311c6bf2eec450";
+const CHAT_LAYOUT_VERSION = "0.14.3";
+const ALERT_BRANCH = "R&&!I&&((V()?.notificationSound";
+const GUARDED_ALERT = "R&&!I&&!(await window.ocNativeChatMuted?.(t.chat_id,E()?.id))&&((V()?.notificationSound";
+async function chatLayout(req, original) {
+  const fallback = reason => {
+    console.error("[oc-push] native chat mute guard NOT applied:", reason);
+    return original;
+  };
+  if (!original.ok || original.redirected || req.integrity ||
+      ["content-digest", "digest", "signature", "repr-digest"].some(k => original.headers.has(k))) {
+    return fallback("nonstandard response or integrity constraint");
+  }
+  try {
+    const version = await fetch(VERSION_PATH, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(LIE_FI_MS) });
+    if (!version.ok || (await version.json()).version !== CHAT_LAYOUT_VERSION) return fallback("version mismatch");
+    const bytes = await original.clone().arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const hash = Array.from(digest, b => b.toString(HEX).padStart(BYTE_DIGITS, "0")).join("");
+    if (hash !== CHAT_LAYOUT_HASH) return fallback("hash mismatch");
+    const js = new TextDecoder().decode(bytes);
+    if (!js.includes(ALERT_BRANCH) || js.indexOf(ALERT_BRANCH) !== js.lastIndexOf(ALERT_BRANCH)) {
+      return fallback("expected exactly one alert site");
+    }
+    const headers = new Headers(original.headers);
+    for (const h of ["content-length", "content-encoding", "etag", "last-modified", "accept-ranges"]) headers.delete(h);
+    headers.set("cache-control", "no-store");
+    return new Response(js.replace(ALERT_BRANCH, GUARDED_ALERT), { headers });
+  } catch { return fallback("version or asset unavailable"); }
+}
 
 async function cacheFirst(e, req) {
   const cache = await caches.open(SHELL);
@@ -952,26 +1029,27 @@ async function signedOut() {
   chatFetches.clear();
   chatFresh.clear();
   tasksMoot.clear();
-  await dropCaches((n) => n.startsWith(API_PREFIX));
+  await Promise.all([revokePush(), dropCaches((n) => n.startsWith(API_PREFIX))]);
 }
 
 self.addEventListener("fetch", (e) => {
   const req = e.request;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  const path = url.pathname;
+  if (path === SIGNOUT_PATH) { e.waitUntil(signedOut()); return; }
   if (!OFFLINE) {
     // Turned off: a cache the previous worker still wrote after this one's
     // activate (its requests on their way) goes on the next page load.
     if (req.mode === NAVIGATE) e.waitUntil(dropCaches(() => true));
     return;
   }
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-  const path = url.pathname;
-  if (path === SIGNOUT_PATH) e.waitUntil(signedOut());
   if (req.method !== GET) return;
   if (req.mode === NAVIGATE) {
     e.respondWith(navigate(e, req));
   } else if (path.startsWith(IMMUTABLE)) {
-    e.respondWith(cacheFirst(e, req));
+    const response = cacheFirst(e, req);
+    e.respondWith(path === CHAT_LAYOUT && !url.search ? response.then(r => chatLayout(req, r)) : response);
   } else if (SAVED_FIRST.some((p) => path.startsWith(p))) {
     e.respondWith(savedFirst(e, req, SHELL, req));
   } else if (FRESH_FIRST.some((p) => path.startsWith(p))) {
