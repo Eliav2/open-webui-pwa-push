@@ -666,6 +666,8 @@
       check(a);
       mutes = { [CHATS]: parse(v[CHATS], "{}"), [FOLDERS]: parse(v[FOLDERS], "{}") };
       hasDevices = parse(v.subscriptions, "[]").length > 0;
+      // A folder mute covers the folders inside it: the tree, read here and not when an alert comes (nativeChatMuted).
+      if (Object.values(mutes[FOLDERS]).some((u) => muteDeadline(u) !== null)) loadFolders().catch(() => {});
       // The function could not send this user's notifications (openclaw_web_push.py
       // push_problem, e.g. no usable VAPID subject): say why, once per page.
       if (v.push_problem && hasDevices && v.push_problem !== problemShown) notice(problemShown = v.push_problem, { stay: true });
@@ -719,48 +721,43 @@
   // The folder this page knows a chat to be in: the open chat's, or what the chat's ⋯ found; null when it knows of none.
   const folderKnown = (id) => (chatFolder.chat === id ? chatFolder.folder : lightFolders.get(id) ?? null);
 
-  // The stock layout supplies the event chat and its own signed-in user.
-  // Never infer the sender from the open tab, notification text or title.
-  // Read mutes afresh (including edits on another device) without changing
-  // this page's bell state. Limit folder reads to muted subtrees.
-  async function nativeChatMuted(chat, user) {
-    const a = identity();
-    if (!chat || !user || user !== a.user || a.token) return false;
-    try {
-      const state = await loadState(OWN_FRESH, a);
-      check(a);
-      const active = value => muteDeadline(value) !== null;
-      if (active(parse(state[CHATS], "{}")[chat])) return true;
-      const muted = parse(state[FOLDERS], "{}");
-      if (!Object.values(muted).some(active)) return false;
-      const tree = new Map((await call("/api/v1/folders/", undefined, OWN_FRESH)).map(f => [f.id, f.parent_id]));
-      const covered = id => {
-        const seen = new Set();
-        while (id && !seen.has(id)) {
-          if (active(muted[id])) return true;
-          seen.add(id);
-          id = tree.get(id);
-        }
-        return false;
-      };
-      for (const id of tree.keys()) {
-        if (!covered(id)) continue;
-        for (let page = 1; ; page++) {
-          check(a);
-          const list = await call("/api/v1/chats/folder/" + encodeURIComponent(id) + "/list?page=" + page, undefined, OWN_FRESH);
-          if (list.some(c => c.id === chat)) {
-            await validate(a);
-            return true;
-          }
-          if (list.length < FOLDER_LIST_PAGE) break;
-        }
+  // Which folder a chat is in, as the stock sidebar's own requests say: a folder's chat list (only the chats directly in it)
+  // and a chat's move (the answer is the chat, with its folder_id). Kept in lightFolders, so an open-tab alert is checked
+  // against a muted folder with no request of ours (ELI-647).
+  const FOLDER_LIST = /^\/api\/v1\/chats\/folder\/([^/]+)\/list$/, CHAT_MOVE = /^\/api\/v1\/chats\/([^/]+)\/folder$/;
+  const sidebarFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const out = sidebarFetch.call(this, input, init);
+    if (!PUSH) return out;
+    const req = input instanceof Request ? input : null;
+    const url = new URL(req ? req.url : String(input), location.href);
+    const method = (init?.method || req?.method || "GET").toUpperCase();
+    if (url.origin !== location.origin) return out;
+    const listed = method === "GET" && (url.pathname.match(FOLDER_LIST) || [])[1];
+    const moved = method === "POST" && CHAT_MOVE.test(url.pathname);
+    if (!listed && !moved) return out;
+    const folder = listed && decodeURIComponent(listed);
+    out.then((res) => res.ok && res.clone().json()).then((body) => {
+      if (listed && Array.isArray(body)) for (const c of body) { if (c?.id) lightFolders.set(c.id, folder); }
+      else if (moved && body?.id) {
+        lightFolders.set(body.id, body.folder_id || null);
+        if (chatFolder.chat === body.id) chatFolder = { chat: body.id, folder: body.folder_id || null };
       }
-      await validate(a);
-      return false;
-    } catch {
-      // Never show an old account's delayed alert after an identity change.
-      return !current(a);
-    }
+    }).catch(() => {});
+    return out;
+  };
+
+  // Is an open-tab alert for `chat` muted? Asked by the stock layout (oc-sw.js GUARDED_ALERT) with the event chat and its own
+  // signed-in user; never inferred from the open tab, the notification text or the title. Decided from what this page holds,
+  // with no request: a request on the alert path can hang and hold the alert back (ELI-647). The chat's own mute, then the
+  // folder it is known to be in and the folders above it (mutedFolder: up the tree, each folder once). Not held (mutes not
+  // read yet, the chat's folder not known): not muted, the stock alert shows. Mutes are read again when the tab comes back.
+  function nativeChatMuted(chat, user) {
+    const a = identity();
+    if (!chat || !user || user !== a.user || a.token || mutes === null) return false;
+    if (until(CHATS, chat) !== null) return true;
+    const folder = folderKnown(chat);
+    return !!folder && mutedFolder(folder) !== null;
   }
   if (PUSH) window.ocNativeChatMuted = nativeChatMuted;
 
