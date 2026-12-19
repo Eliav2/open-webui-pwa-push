@@ -434,6 +434,8 @@ def trace(page):
 
 TRACE_TEXT = 300   # characters kept of a message
 TRACED_READS = re.compile(r"^/api/(v1/chats/[\w-]+|tasks/chat/[\w-]+)$")   # a chat's own reads
+OK_ACCESS = re.compile(r'" [23]\d\d\s*$')   # a uvicorn access line that answered 2xx / 3xx
+OWUI_LOG_LINES = 400
 TRACE_HEADERS = "x-oc-kept,x-oc-open"   # oc-sw.js KEPT_HEADER, OPEN_READ
 
 
@@ -444,10 +446,16 @@ def page_trace(request):
     PENDING.clear()
     SW_PENDING.clear()
     TRACED[:] = [p for p in TRACED if not p.is_closed()]
+    started = time.time()
     yield
     rep = getattr(request.node, "rep_call", None)
     if rep is None or not rep.failed:
         return
+    # Open WebUI's own side of the test (a 5xx's traceback): CI's "Stack logs" step only keeps the last 300 lines of
+    # the whole run, which are another test's by then (main run 50458316422: a valves/user 500 left no server trace).
+    print("--- Open WebUI log of this test (access lines of 2xx/3xx left out)")
+    lines = [l for l in owui_log(started).splitlines() if not OK_ACCESS.search(l)]
+    print("\n".join(lines[-OWUI_LOG_LINES:]) or "(nothing)")
     print("--- page trace (last events)")
     print("\n".join(TRACE))
     print("--- requests still without an answer")
