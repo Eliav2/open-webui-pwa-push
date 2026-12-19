@@ -52,8 +52,9 @@ function pageGuard({hang=false, mutes={mutes:{direct:0,expired:1},folder_mutes:{
   let owner="A", counting=false;
   const never = () => new Promise(() => {});
   const lists = new Map();   // folder -> the chats the stock sidebar gets for it
+  const chatHome = new Map();   // chat -> its folder, as a read of the chat says
   const context = {
-    CHATS:"mutes", FOLDERS:"folder_mutes", FOLDER_LIST_PAGE:10, FOLDER_LIST_PAGES:5, OWN_FRESH:"fresh", PUSH:true, GET:"GET",
+    CHATS:"mutes", FOLDERS:"folder_mutes", FOLDER_LIST_PAGE:10, FOLDER_LIST_PAGES:5, OWN_FRESH:"fresh", OWN_KEPT:"1", PUSH:true, GET:"GET",
     URL, Request, Response, Headers, Date, Promise, Map, Set, Object, Array, JSON,
     location:{href:ORIGIN+"/", origin:ORIGIN},
     identity:()=>({user:owner}),current:a=>a.user===owner,
@@ -66,6 +67,8 @@ function pageGuard({hang=false, mutes={mutes:{direct:0,expired:1},folder_mutes:{
       if (counting) requests.push(path);
       if (hang) return never();
       if (path==="/api/v1/folders/") return Object.values(context.__get().folders);
+      const read = path.match(/^\/api\/v1\/chats\/([^/?]+)$/);
+      if (read) return {id:read[1], folder_id:chatHome.get(read[1]) ?? null};
       const m = path.match(/^\/api\/v1\/chats\/folder\/([^/]+)\/list\?page=(\d+)/);
       const all = lists.get(decodeURIComponent(m[1])) || [];
       return all.slice((m[2]-1)*10, m[2]*10).map(id=>({id}));
@@ -77,13 +80,15 @@ function pageGuard({hang=false, mutes={mutes:{direct:0,expired:1},folder_mutes:{
     if (hang) return never();
     const m = url.pathname.match(/^\/api\/v1\/chats\/folder\/([^/]+)\/list$/);
     if (m) { const p = +url.searchParams.get("page") || 1; return Response.json((lists.get(m[1])||[]).slice((p-1)*10,p*10).map(id=>({id}))); }
+    const fp = url.pathname.match(/^\/api\/v1\/folders\/([^/]+)\/shared\/chats$/);
+    if (fp) return Response.json({chats:(lists.get(fp[1])||[]).map(id=>({id})), folder_permission:"write"});
     const mv = url.pathname.match(/^\/api\/v1\/chats\/([^/]+)\/folder$/);
     if (mv) return Response.json({id:mv[1], folder_id:JSON.parse(init.body).folder_id});
     return new Response("{}");
   } };
   vm.runInNewContext(
     "let mutes = null, folders = {}, chatFolder = {chat:'',folder:null};" +
-    pick("const muteDeadline","// Open WebUI navigates") +
+    pick("const muteDeadline","// Open WebUI navigates") + pick("async function loadFolder(","// Is `chat` in `folder` now?") +
     pick("  const lightFolders","if (PUSH) window.ocNativeChatMuted") +
     ";this.__set=(m,f,c)=>{mutes=m;folders=f;chatFolder=c;};this.__get=()=>({mutes,folders});", context);
   context.__set(mutes, folders, open);
@@ -92,6 +97,13 @@ function pageGuard({hang=false, mutes={mutes:{direct:0,expired:1},folder_mutes:{
     lists.set(folder, chats);
     for (let p = 1; (p-1)*10 < chats.length; p++) await (await context.window.fetch("/api/v1/chats/folder/"+folder+"/list?page="+p)).json();
   };
+  // Open WebUI 0.14.3's folder page (a folder's name clicked): its chats, in {chats: [...]}.
+  const folderPage = async (folder, chats) => {
+    lists.set(folder, chats);
+    await (await context.window.fetch("/api/v1/folders/"+folder+"/shared/chats?page=1&sort_by=updated_at&sort_dir=desc&workspace=true")).json();
+  };
+  // The page opening a chat (chatPage -> loadFolder), then another one.
+  const visit = async (chat, folder) => { chatHome.set(chat, folder); await context.loadFolder(chat); };
   const move = async (chat, folder) =>
     (await context.window.fetch("/api/v1/chats/"+chat+"/folder", {method:"POST", body:JSON.stringify({folder_id:folder})})).json();
   const muted = async (chat, user) => {
@@ -102,7 +114,7 @@ function pageGuard({hang=false, mutes={mutes:{direct:0,expired:1},folder_mutes:{
     finally { counting = false; }
   };
   const settle = () => new Promise(r => setImmediate(r));
-  return {requests,muted,sidebar,move,settle,switchUser:()=>{owner="B";},forget:()=>context.__set(null, folders, open)};
+  return {requests,muted,sidebar,folderPage,visit,move,settle,switchUser:()=>{owner="B";},forget:()=>context.__set(null, folders, open)};
 }
 const tree = {child:{id:"child",parent_id:"ancestor"},ancestor:{id:"ancestor",parent_id:null},other:{id:"other",parent_id:null}};
 
@@ -147,5 +159,21 @@ test("a different user's preferences never apply",async()=>{
   assert.equal(await g.muted("direct","B"),false);
   g.switchUser();
   assert.equal(await g.muted("direct","A"),false);
+  assert.deepEqual(g.requests,[]);
+});
+
+test("the 0.14.3 folder page's chat list says which folder its chats are in",async()=>{
+  const g=pageGuard({folders:tree});
+  await g.folderPage("child", ["paged"]);
+  await g.settle();
+  assert.equal(await g.muted("paged","A"),true);
+  assert.deepEqual(g.requests,[]);
+});
+test("a chat opened and then left keeps its folder",async()=>{
+  const g=pageGuard({folders:tree});
+  await g.visit("visited", "child");
+  await g.visit("elsewhere", null);
+  assert.equal(await g.muted("visited","A"),true);
+  assert.equal(await g.muted("elsewhere","A"),false);
   assert.deepEqual(g.requests,[]);
 });
