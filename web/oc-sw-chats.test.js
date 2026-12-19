@@ -906,3 +906,36 @@ test("bearer offline: a sign-out removes the kept chats, also for a worker start
   next.authn.offline = true;
   await noPrivate(await until(privateRead(next, TOKEN_A, { client: "reloaded-page" }), () => next.net.fail(chatUrl(CHAT))));
 });
+
+// ELI-651 (manager, 12-19): cookie sessions stay fail-closed offline. The worker cannot read the session cookie, so with
+// the network down a reload (a new client) or a worker the browser stopped and started again gets no kept chat: a refusal
+// the page tells apart (x-oc-not-saved: verify) and says in plain words, and never another identity's kept chat.
+const NOT_SAVED = "x-oc-not-saved", NEEDS_CONNECTION = "verify";
+async function failClosed(res) {
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get(NOT_SAVED), NEEDS_CONNECTION, "marked: the chat needs a connection to open");
+  await noPrivate(res);
+}
+test("cookie offline: a reload (a new client) is refused, marked as needing a connection, never the kept chat", async () => {
+  const w = worker();
+  await seedPrivate(w);
+  w.authn.offline = true;
+  await failClosed(await until(privateRead(w, null, { client: "reloaded-page" }), () => w.net.fail(chatUrl(CHAT))));
+});
+test("cookie offline: after the browser stopped the worker, the same tab is refused the same way", async () => {
+  const w = worker();
+  await seedPrivate(w);
+  const next = worker({ storage: w.caches });
+  next.authn.offline = true;
+  await failClosed(await until(privateRead(next), () => next.net.fail(chatUrl(CHAT))));
+});
+test("cookie offline: another identity on this browser (a switch the worker did not see) never gets the first one's chat", async () => {
+  const w = worker();
+  await seedPrivate(w);
+  w.authn.user = "B";   // the cookie is now B's
+  const next = worker({ storage: w.caches });
+  next.authn.offline = true;
+  await failClosed(await until(privateRead(next, null, { client: "b-page" }), () => next.net.fail(chatUrl(CHAT))));
+  w.authn.offline = true;
+  await failClosed(await until(privateRead(w, null, { client: "b-page" }), () => w.net.fail(chatUrl(CHAT))));
+});
