@@ -15,10 +15,17 @@ cmd=$1; run=$2
 OWUI_IMAGE=${OWUI_IMAGE:-ghcr.io/open-webui/open-webui:v0.13.5}
 name=${E2E_NAME:-owui-webpush-e2e}
 owui_port=${E2E_OWUI_PORT:-18780}; worker_port=${E2E_WORKER_PORT:-18787}; inspector_port=${E2E_INSPECTOR_PORT:-18797}
+# The Worker's unit: a NEW name for every start ($name-wrangler-<ns>). Reusing one name raced WSL's systemd, which
+# can keep a stopped transient unit loaded for a moment ("Unit ... was already loaded", ELI-610); a fresh name cannot
+# clash, so nothing has to wait for the old one to unload. `systemctl stop` returns once the old process has exited
+# (its port is free); the glob also reaches units of runs older than this change.
+stop_workers() {
+  systemctl --user stop "$name-wrangler*" 2>/dev/null || true
+  systemctl --user reset-failed "$name-wrangler*" 2>/dev/null || true
+}
 if [ "$cmd" = down ]; then
   docker rm -f "$name" >/dev/null 2>&1 || true
-  systemctl --user stop "$name-wrangler" 2>/dev/null || true
-  systemctl --user reset-failed "$name-wrangler" 2>/dev/null || true
+  stop_workers
   exit 0
 fi
 # Wait for the first line matching $1 that a follower command ($2...) prints;
@@ -38,7 +45,7 @@ first_match() {
 # The Worker under wrangler dev, from the config in $run/worker; ready when it says so.
 start_worker() {
   : > "$run/wrangler.log"
-  systemd-run --user --unit "$name-wrangler" --working-directory "$run/worker" --setenv=PATH="$PATH" \
+  systemd-run --user --unit "$name-wrangler-$(date +%s%N)" --working-directory "$run/worker" --setenv=PATH="$PATH" \
     -p StandardOutput="append:$run/wrangler.log" -p StandardError="append:$run/wrangler.log" \
     bunx wrangler@4.45.0 dev --port "$worker_port" --inspector-port "$inspector_port" --ip 127.0.0.1 --local-upstream "127.0.0.1:$owui_port" >/dev/null
   first_match "Ready on" tail -n +1 -F "$run/wrangler.log"
@@ -46,8 +53,7 @@ start_worker() {
 if [ "$cmd" = offline ] || [ "$cmd" = chats ]; then
   var=OFFLINE; [ "$cmd" = chats ] && var=CHAT_CACHE
   sed -i "s/\"$var\": \"[01]\"/\"$var\": \"$3\"/" "$run/worker/wrangler.jsonc"
-  systemctl --user stop "$name-wrangler" 2>/dev/null || true
-  systemctl --user reset-failed "$name-wrangler" 2>/dev/null || true
+  stop_workers
   start_worker
   exit 0
 fi
