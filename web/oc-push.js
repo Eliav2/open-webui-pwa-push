@@ -684,6 +684,7 @@
     const folder = (await call("/api/v1/chats/" + id, undefined, fresh ? OWN_FRESH : OWN_KEPT))?.folder_id || null;
     if (folder) await loadFolders();
     chatFolder = { chat: id, folder };
+    lightFolders.set(id, folder);   // kept after the page goes to another chat: its alerts still know the folder (ELI-647)
   }
 
   // Is `chat` in `folder` now? Asked of the folder's chat list (10 a page, the latest first), not of the chat: a long chat
@@ -721,11 +722,12 @@
   // The folder this page knows a chat to be in: the open chat's, or what the chat's ⋯ found; null when it knows of none.
   const folderKnown = (id) => (chatFolder.chat === id ? chatFolder.folder : lightFolders.get(id) ?? null);
 
-  // Which folder a chat is in, as the stock sidebar's own requests say: a folder's chat list (only the chats directly in it)
-  // and a chat's move (the answer is the chat, with its folder_id). Kept in lightFolders, so an open-tab alert is checked
+  // Which folder a chat is in, as the stock UI's own requests say: a folder's chat list in the sidebar, the folder's page
+  // (Open WebUI 0.14.3, a folder's name clicked: {chats: [...]}; both hold only the chats directly in the folder) and a
+  // chat's move (the answer is the chat, with its folder_id). Kept in lightFolders, so an open-tab alert is checked
   // against a muted folder with no request of ours (ELI-647).
   const MOVE_METHOD = "POST";   // POST below is declared later in this script
-  const FOLDER_LIST = /^\/api\/v1\/chats\/folder\/([^/]+)\/list$/, CHAT_MOVE = /^\/api\/v1\/chats\/([^/]+)\/folder$/;
+  const FOLDER_LIST = /^\/api\/v1\/chats\/folder\/([^/]+)\/list$/, FOLDER_PAGE_CHATS = /^\/api\/v1\/folders\/([^/]+)\/shared\/chats$/, CHAT_MOVE = /^\/api\/v1\/chats\/([^/]+)\/folder$/;
   const sidebarFetch = window.fetch;
   window.fetch = function (input, init) {
     const out = sidebarFetch.call(this, input, init);
@@ -734,12 +736,13 @@
     const url = new URL(req ? req.url : String(input), location.href);
     const method = (init?.method || req?.method || GET).toUpperCase();
     if (url.origin !== location.origin) return out;
-    const listed = method === GET && (url.pathname.match(FOLDER_LIST) || [])[1];
+    const listed = method === GET && (url.pathname.match(FOLDER_LIST) || url.pathname.match(FOLDER_PAGE_CHATS) || [])[1];
     const moved = method === MOVE_METHOD && CHAT_MOVE.test(url.pathname);
     if (!listed && !moved) return out;
     const folder = listed && decodeURIComponent(listed);
     out.then((res) => res.ok && res.clone().json()).then((body) => {
-      if (listed && Array.isArray(body)) for (const c of body) { if (c?.id) lightFolders.set(c.id, folder); }
+      const chats = Array.isArray(body) ? body : body?.chats;
+      if (listed && Array.isArray(chats)) for (const c of chats) { if (c?.id) lightFolders.set(c.id, folder); }
       else if (moved && body?.id) {
         lightFolders.set(body.id, body.folder_id || null);
         if (chatFolder.chat === body.id) chatFolder = { chat: body.id, folder: body.folder_id || null };
