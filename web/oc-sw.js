@@ -991,6 +991,11 @@ async function verifiedChatSession(e) {
     return activeChatSession = { id: undefined, auth, name: tokenChats(auth), clients: new Set(), reads: new Map() };
   }
   if (!id) {
+    // Denied: this token's kept chats go too, even in a worker with no session for it (stopped and started again).
+    if (auth) {
+      droppedChats.add(tokenChats(auth));
+      await caches.delete(tokenChats(auth));
+    }
     await invalidateChats();
     return null;
   }
