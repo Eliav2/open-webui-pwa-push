@@ -657,3 +657,49 @@ test("Open WebUI's own settings read (no OWN mark): the kept copy at once, refre
   const read = w.read(SETTINGS);
   assert.deepEqual(await mutesOf(read), {});   // answered before the network is asked to answer
 });
+
+// ELI-651: a chat open is network-first while the network answers. The kept copy is for a network that fails (no
+// answer, or the server down: 5xx), never a first paint that a reload then replaces, and never after a timer: a long
+// chat on a phone takes longer than any fixed wait, and it then showed without its last messages.
+const pastTheOldWait = () => new Promise((r) => setTimeout(r, 50));   // longer than LIE_FI_MS on the fast clock
+for (const [mode, auth] of [["token", TOKEN_A], ["cookie (no Authorization header, Open WebUI 0.14.3)", null]]) {
+  test(`ELI-651 ${mode}: an open of a chat that changed since it was kept gets the network's copy, not the kept one`, async () => {
+    const w = worker({ fastClock: true });
+    await opened(w, CHAT, chat(CHAT, "old"), { auth });
+    const open = w.read(chatUrl(CHAT), { open: true, auth });
+    await open.decided;
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+    const res = await open;
+    assert.equal(res.headers.get(KEPT), null);
+    assert.equal(await text(res), "new");
+  });
+  test(`ELI-651 ${mode}: a slow download (a long chat on a phone) is waited for, never answered from the kept copy`, async () => {
+    const w = worker({ fastClock: true });
+    await opened(w, CHAT, chat(CHAT, "old"), { auth });
+    const open = w.read(chatUrl(CHAT), { open: true, auth });
+    await open.decided;
+    await pastTheOldWait();
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+    assert.equal(await text(open), "new");
+    await pastTheOldWait();
+    const refresh = w.read(chatUrl(CHAT), { auth });   // Open WebUI's second read (refreshChat), slow too
+    await refresh.decided;
+    await pastTheOldWait();
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "newer"));
+    assert.equal(await text(refresh), "newer");
+  });
+  test(`ELI-651 ${mode}: offline open still works: no network, the kept copy`, async () => {
+    const w = worker({ fastClock: true });
+    await opened(w, CHAT, chat(CHAT, "old"), { auth });
+    const res = await until(w.read(chatUrl(CHAT), { open: true, auth }), () => w.net.fail(chatUrl(CHAT)));
+    assert.equal(res.status, OK);
+    assert.equal(await text(res), "old");
+  });
+  test(`ELI-651 ${mode}: the server down (502) on an open: the kept copy`, async () => {
+    const w = worker({ fastClock: true });
+    await opened(w, CHAT, chat(CHAT, "old"), { auth });
+    const res = await until(w.read(chatUrl(CHAT), { open: true, auth }),
+      () => w.net.answer(chatUrl(CHAT), "bad gateway", BAD_GATEWAY));
+    assert.equal(await text(res), "old");
+  });
+}
