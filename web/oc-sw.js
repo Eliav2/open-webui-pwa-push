@@ -6,6 +6,7 @@ self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil((async () => {
   if (!OFFLINE) await dropCaches(() => true);   // turned off: nothing of it stays on the device
   await caches.delete(OWN_ICON);   // Open WebUI's icon is read again
+  if (OFFLINE) await purgeOldPrivate();
   await self.clients.claim();
 })()));
 
@@ -540,8 +541,7 @@ async function freshFirst(e, req, cacheName, key, ms, onFresh, isIt) {
     return res;
   }, () => null);
   e.waitUntil(net);
-  // ms null: the network's answer however long it takes; the kept copy only when it fails or the server is down.
-  const first = ms === null ? await net : await Promise.race([net, after(ms)]);
+  const first = await Promise.race([net, after(ms)]);
   if (first !== undefined && !down(first)) return first;
   const saved = await cache.match(key);
   if (saved) return saved;
@@ -795,14 +795,17 @@ async function cacheFirst(e, req) {
 // One user's reads in one cache, named by a hash of their token: a sign-out or
 // another user on this device starts a new one, and the others are deleted.
 let apiCache = "";
+async function authKey(auth) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(auth));
+  return API_PREFIX + [...new Uint8Array(digest)].map((b) => b.toString(HEX).padStart(BYTE_DIGITS, "0")).join("").slice(0, HASH_HEX);
+}
 async function apiCacheFor(auth) {
   const session = signOuts;
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(auth));
-  const name = API_PREFIX + [...new Uint8Array(digest)].map((b) => b.toString(HEX).padStart(BYTE_DIGITS, "0")).join("").slice(0, HASH_HEX);
+  const name = await authKey(auth);
   // Signed out meanwhile: no user's cache is current.
   if (session === signOuts && name !== apiCache) {
     apiCache = name;
-    await dropCaches((n) => n.startsWith(API_PREFIX) && n !== name);
+    await dropCaches((n) => n.startsWith(API_PREFIX) && !n.startsWith(CHAT_PREFIX) && n !== name);
   }
   return name;
 }
@@ -843,7 +846,6 @@ const SIGNOUT_PATH = "/api/v1/auths/signout";
 // Headers of the network's answer that do not hold for the kept body (decoded, its own length).
 const NOT_KEPT_HEADERS = ["content-encoding", "content-length"];
 
-const chatFetches = new Map();   // cache + url -> {res: the network's answer (a promise)}
 // Sign-outs so far: a read that began before one keeps nothing (its user is gone).
 let signOuts = 0;
 
@@ -858,14 +860,16 @@ function withIndex(cache, change) {
   return indexing;
 }
 
-async function keepChat(cache, url, res) {
+async function keepChat(cache, url, res, valid) {
   const body = await res.blob();
   if (body.size > CHAT_MAX_BYTES) return forgetChat(cache, url);
   const headers = new Headers(res.headers);
   for (const h of NOT_KEPT_HEADERS) headers.delete(h);
   headers.set(KEPT_HEADER, ON);
   if (answered(JSON.parse(await body.text()))) headers.set(ANSWERED_HEADER, ON);
+  if (!valid()) return;
   await cache.put(url, new Response(body, { status: res.status, statusText: res.statusText, headers }));
+  if (!valid()) return cache.delete(url);
   await withIndex(cache, async (index) => {
     index[url] = [body.size, Date.now()];
     // Chats an older worker kept (offline open) are outside the index: they go, and
@@ -909,35 +913,156 @@ function answered(chat) {
 // "none" left loadChat waiting). After that, the network's (a reconnect's).
 const TASKS_READ = /^\/api\/tasks\/chat\/([0-9a-f-]+)$/;
 const NO_TASKS = '{"task_ids":[]}';
-const tasksMoot = new Set();   // cache name + chat id: opened from a kept copy that ends answered
+const tasksMoot = new Set();   // current generation, by chat id: opened from a kept copy that ends answered
 
-// The network's copy of a chat, one request however many reads wait for it. A cache
-// that cannot take it (storage full) changes nothing for the reads: they get the
-// network's answer, and the kept copy is not taken for it.
-function fetchChat(e, req, cache, key, session) {
-  let f = chatFetches.get(key);
-  if (!f) {
-    f = {};
-    f.res = shared(req).then(async (res) => {
-      if (session !== signOuts) return res;
-      // The network answered for the chat: from now on its tasks are the network's too.
-      if (!down(res)) tasksMoot.delete(key.split("\n")[0] + "\n" + new URL(req.url).pathname.split("/").pop());
-      try {
-        if (keepable(res)) await keepChat(cache, req.url, res.clone());
-        // Deleted, or no longer this user's: not opened from the kept copy again.
-        else if (!down(res) && !res.redirected) await forgetChat(cache, req.url);
-      } catch (_) {}
-      return res;
-    }, () => null).finally(() => chatFetches.delete(key));
-    chatFetches.set(key, f);
-  }
-  e.waitUntil(f.res);
-  return f;
+// A worker restart forgets the binding. A cache name is never proof of identity.
+// Only a client verified in this generation can use the offline fallback.
+const CHAT_PREFIX = API_PREFIX + "session-";
+const OMIT = "omit", WHO = "/api/v1/auths/", ABORT = "AbortError", ID_TYPE = "string";
+const ACCOUNT_CHANGE = /^\/api\/v1\/auths\/(?:signin|signup|signout)\/?$/;
+let chatEpoch = 0, activeChatSession = null;
+const live = (session, req) => session === activeChatSession && !req.signal?.aborted;
+function invalidateChats() {
+  chatEpoch++;
+  const previous = activeChatSession;
+  activeChatSession = null;
+  tasksMoot.clear();
+  return previous ? caches.delete(previous.name) : Promise.resolve();
 }
 
-// Open WebUI's read of a chat (its open, its refresh once it joined the chat's room,
-// a reload) is the network's; the page script's own (OWN_READ, the chat's folder) may
-// take the kept copy, or the network's with OWN_FRESH (the folder before a mute).
+async function purgeOldPrivate() {
+  const shell = await caches.open(SHELL);
+  for (const key of await shell.keys()) {
+    const path = new URL(key.url).pathname;
+    if (path.startsWith("/api/") && !publicRead(path)) await shell.delete(key);
+  }
+  await dropCaches(name => name.startsWith(API_PREFIX));
+}
+const CONFIG_PATH = "/api/config";
+const publicRead = path => path === VERSION_PATH || path === CONFIG_PATH;
+
+async function principal(req) {
+  const auth = req.headers.get("authorization");
+  if (!auth && req.credentials === OMIT) return null;
+  let response;
+  try {
+    response = await fetch(WHO, { credentials: req.credentials, cache: NO_STORE, redirect: MANUAL,
+      headers: auth ? {authorization:auth} : {}, signal: req.signal });
+  } catch (err) {
+    if (err.name === ABORT || req.signal?.aborted) throw err;
+    return undefined;
+  }
+  if (down(response)) return undefined;
+  if (!keepable(response)) return null;
+  const user = await response.json().catch(() => null);
+  return typeof user?.id === ID_TYPE && user.id ? user.id : null;
+}
+
+async function verifiedChatSession(e) {
+  const req = e.request, epoch = chatEpoch;
+  const bearer = req.headers.get("authorization");
+  const auth = bearer ? await authKey(bearer) : null;
+  const id = await principal(req);
+  if (epoch !== chatEpoch || req.signal?.aborted) return null;
+  const previous = activeChatSession;
+  if (id === undefined && previous && previous.auth !== auth) {
+    await invalidateChats();
+    return null;
+  }
+  if (id === undefined) {
+    return previous && previous.auth === auth && previous.clients.has(e.clientId) ? previous : null;
+  }
+  if (!id) {
+    await invalidateChats();
+    return null;
+  }
+  if (previous && (previous.id !== id || previous.auth !== auth)) e.waitUntil(invalidateChats());
+  const session = activeChatSession ||= {
+    id, auth, name: CHAT_PREFIX + crypto.randomUUID(), clients: new Set(), reads: new Map(),
+  };
+  if (!previous) {
+    // A restarted worker cannot authenticate a previous generation by its
+    // cache name. Reclaim those orphaned buckets on first verification.
+    e.waitUntil(dropCaches(n => n.startsWith(CHAT_PREFIX) && n !== activeChatSession?.name));
+  }
+  if (e.clientId) session.clients.add(e.clientId);
+  return session;
+}
+
+// No global URL-based sharing for private data. Work already in flight belongs
+// to its old session object, even if the same account immediately signs back in.
+async function privateRead(e) {
+  const req = e.request;
+  const session = await verifiedChatSession(e);
+  if (!session || !live(session, req)) return notSaved();
+  const cache = await caches.open(session.name);
+  if (!live(session, req)) {
+    if (session !== activeChatSession) await caches.delete(session.name);
+    return notSaved();
+  }
+  const own = req.headers.get(OWN_READ);
+  const saved = await cache.match(req.url);
+  if (!live(session, req)) return notSaved();
+  if (CHATS_KEPT && own && own !== OWN_FRESH && saved) return saved;
+  let pending = session.reads.get(req.url);
+  if (!pending) {
+    pending = fetchPrivate(req, session, cache).finally(() => session.reads.delete(req.url));
+    session.reads.set(req.url, pending);
+    e.waitUntil(pending.catch(() => {}));
+  }
+  const res = await pending;
+  if (!live(session, req)) return notSaved();
+  if (!down(res)) {
+    if (!res.ok || res.redirected) {
+      e.waitUntil(invalidateChats());
+    }
+    return res.clone();
+  }
+  if (!saved) return notSaved(res);
+  if (CHATS_KEPT && !own && req.headers.has(OPEN_READ) && saved.headers.has(ANSWERED_HEADER)) {
+    tasksMoot.add(new URL(req.url).pathname.split("/").pop());
+  }
+  return saved;
+}
+
+async function fetchPrivate(req, session, cache) {
+  const attempt = async () => {
+    try { return await fetch(req, {cache:NO_STORE}); }
+    catch (err) {
+      if (err.name === ABORT || !live(session, req)) throw err;
+      return null;
+    }
+  };
+  const first = await attempt();
+  if (!live(session, req)) return null;
+  const res = first || await attempt();
+  if (!live(session, req)) return null;
+  if (res && !down(res) && !keepable(res)) return res;
+  // Re-check the actual cookie after a slow read, including failures. Never
+  // attach an answer to a different user or to a later login.
+  const id = await principal(req);
+  if (!live(session, req)) return null;
+  if (id !== undefined && id !== session.id) {
+    await invalidateChats();
+    return null;
+  }
+  if (!down(res)) {
+    tasksMoot.delete(new URL(req.url).pathname.split("/").pop());
+    if (id === session.id) {
+      try {
+        if (CHATS_KEPT) await keepChat(cache, req.url, res.clone(), () => live(session, req));
+        else {
+          await cache.put(req.url, res.clone());
+          if (!live(session, req)) await cache.delete(req.url);
+          else await trim(cache, API_MAX);
+        }
+      }
+      catch { /* a storage failure must not replace a successful response */ }
+    }
+  }
+  return res;
+}
+
 // A chat read with no network (or the server down) and no copy kept here: an error Open
 // WebUI handles as before (it goes home), marked so that the page script knows why.
 const NOT_SAVED_HEADER = "x-oc-not-saved";   // oc-push.js
@@ -946,34 +1071,12 @@ const notSaved = (res) => new Response(JSON.stringify({ detail: "This chat is no
   status: res?.status || HTTP_UNAVAILABLE, headers: { "content-type": "application/json", [NOT_SAVED_HEADER]: ON },
 });
 
-async function chatRead(e, req, name, session) {
-  if (session !== signOuts) return again(req);
-  const cache = await caches.open(name);
-  const key = name + "\n" + req.url;
-  const saved = (await cache.match(req.url)) ?? null;
-  const own = req.headers.get(OWN_READ);
-  if (own && own !== OWN_FRESH && saved) return saved;
-  // The network's copy, however long it takes. When it does not come (no network, the
-  // server down), the copy kept: Open WebUI empties the chat and goes home on a failed read.
-  const res = await fetchChat(e, req, cache, key, session).res.then((r) => r?.clone());
-  if (!down(res)) return res;
-  if (!saved) return notSaved(res);
-  // An open from the kept copy that ends with a finished reply: its running tasks are none (TASKS_READ).
-  if (!own && req.headers.has(OPEN_READ) && saved.headers.has(ANSWERED_HEADER)) {
-    tasksMoot.add(name + "\n" + new URL(req.url).pathname.split("/").pop());
-  }
-  e.waitUntil(withIndex(cache, (index) => { if (index[req.url]) index[req.url][1] = Date.now(); }));
-  return saved;
-}
-
 // A sign-out: nothing of that user's stays on the device, and a read on its way
 // (its user's cache name being worked out) keeps nothing either.
 async function signedOut() {
   signOuts++;
   apiCache = "";
-  chatFetches.clear();
-  tasksMoot.clear();
-  await Promise.all([revokePush(), dropCaches((n) => n.startsWith(API_PREFIX))]);
+  await Promise.all([invalidateChats(), revokePush(), dropCaches((n) => n.startsWith(API_PREFIX))]);
 }
 
 self.addEventListener("fetch", (e) => {
@@ -982,6 +1085,7 @@ self.addEventListener("fetch", (e) => {
   if (url.origin !== self.location.origin) return;
   const path = url.pathname;
   if (path === SIGNOUT_PATH) { e.waitUntil(signedOut()); return; }
+  if (ACCOUNT_CHANGE.test(path)) e.waitUntil(invalidateChats());
   if (!OFFLINE) {
     // Turned off: a cache the previous worker still wrote after this one's
     // activate (its requests on their way) goes on the next page load.
@@ -989,6 +1093,30 @@ self.addEventListener("fetch", (e) => {
     return;
   }
   if (req.method !== GET) return;
+  // A page can discover a cookie switch or a denial between chat opens.
+  // Never use the public shell or a previous user response for this check.
+  if (path === WHO && !req.headers.has("authorization")) {
+    const epoch = chatEpoch;
+    e.respondWith(fetch(req, {cache:NO_STORE}).then(async res => {
+      if (down(res)) return res;
+      const user = keepable(res) && await res.clone().json().catch(() => null);
+      if (epoch !== chatEpoch) return Response.error();
+      if (!user?.id || (activeChatSession && activeChatSession.id !== user.id)) await invalidateChats();
+      return res;
+    }));
+    return;
+  }
+  const bearer = req.headers.get("authorization");
+  if (bearer && activeChatSession && !CHAT_READ.test(path)) {
+    const current = activeChatSession;
+    e.waitUntil(authKey(bearer).then(name => {
+      if (current === activeChatSession && current.auth !== name) return invalidateChats();
+    }));
+  }
+  if (CHAT_READ.test(path)) {
+    if (!url.search) e.respondWith(privateRead(e).catch(() => notSaved()));
+    return;
+  }
   if (req.mode === NAVIGATE) {
     e.respondWith(navigate(e, req));
   } else if (path.startsWith(IMMUTABLE)) {
@@ -1021,24 +1149,16 @@ self.addEventListener("fetch", (e) => {
       ? again(req) : freshFirst(e, req, name, req.url, LIE_FI_MS, async (_res, cache) => trim(cache, API_MAX)))));
   } else if (CHATS_KEPT && TASKS_READ.test(path) && req.headers.get("authorization")) {
     const id = path.match(TASKS_READ)[1];
-    e.respondWith(apiCacheFor(req.headers.get("authorization")).then((name) => (tasksMoot.has(name + "\n" + id)
-      ? new Response(NO_TASKS, { headers: JSON_TYPE }) : again(req))));
+    e.respondWith(verifiedChatSession(e).then(session => session && live(session, req) && tasksMoot.has(id)
+      ? new Response(NO_TASKS, { headers: JSON_TYPE }) : again(req)));
   } else {
     const fresh = FRESH_READS.some((r) => r.test(path));
     if (!fresh && !SHELL_READS.some((r) => r.test(path))) return;
     const auth = req.headers.get("authorization");
-    if (CHATS_KEPT && auth && CHAT_READ.test(path) && !url.search) {
-      const session = signOuts;
-      e.respondWith(apiCacheFor(auth).then((name) => chatRead(e, req, name, session)));
-      return;
-    }
-    // A chat with no copy here and no network: marked as such (chatRead's notSaved).
-    const chat = CHAT_READ.test(path) && !url.search;
-    const read = (name, onFresh) => (fresh
-      ? freshFirst(e, req, name, req.url, chat ? null : LIE_FI_MS, onFresh)
-      : savedFirst(e, req, name, req.url, onFresh)).then((res) => (chat && res.type === ERROR ? notSaved() : res));
-    // Public reads (/api/config, /api/version) go with the app; a user's in their own
-    // cache, unless they signed out meanwhile.
+    if (!auth && !publicRead(path)) return;
+    const read = (name, onFresh) => fresh
+      ? freshFirst(e, req, name, req.url, LIE_FI_MS, onFresh)
+      : savedFirst(e, req, name, req.url, onFresh);
     const session = signOuts;
     e.respondWith(auth ? apiCacheFor(auth).then((name) => (session === signOuts
       ? read(name, async (_res, cache) => trim(cache, API_MAX)) : again(req)))

@@ -718,3 +718,60 @@ test("cookie privacy: activate purges legacy private shell entries without losin
   assert.ok(await shell.match("/"));
   for(const key of [chatUrl(CHAT),"/api/v1/auths/","/api/v1/users/user/settings"]) assert.equal(await shell.match(key),undefined);
 });
+
+test("cookie privacy: account changes during a download without a logout",async()=>{
+  const w=worker();
+  await seedPrivate(w);
+  const held=privateRead(w);
+  await asked(w,chatUrl(CHAT),2);
+  w.authn.user="B";
+  w.net.answer(chatUrl(CHAT),chat(CHAT,"private A late"));
+  await noPrivate(await held);
+  await noPrivate(await until(privateRead(w),()=>fail502(w)));
+});
+
+test("cookie privacy: sign-in invalidates even before the next successful verification",async()=>{
+  const w=worker();
+  await seedPrivate(w);
+  w.read(ORIGIN+"/api/v1/auths/signin",{auth:null,method:"POST"});
+  w.authn.offline=true;
+  await noPrivate(await until(privateRead(w),()=>fail502(w)));
+});
+
+test("cookie privacy: a denied session check invalidates the prior offline binding",async()=>{
+  const w=worker();
+  await seedPrivate(w);
+  w.authn.user=null;
+  const auth=w.read(ORIGIN+"/api/v1/auths/",{auth:null});
+  if(auth) await auth;
+  w.authn.offline=true;
+  await noPrivate(await until(privateRead(w),()=>fail502(w)));
+});
+
+test("cookie privacy: abort signal after the fetch started suppresses a late fallback",async()=>{
+  const w=worker(),controller=new AbortController();
+  await seedPrivate(w);
+  const held=privateRead(w,null,{signal:controller.signal});
+  await asked(w,chatUrl(CHAT),2);
+  controller.abort();
+  fail502(w);
+  await noPrivate(await held);
+});
+
+test("cookie privacy: simultaneous direct switch cannot join or store the old response", async () => {
+  const w = worker();
+  await seedPrivate(w);
+  const a = privateRead(w);
+  await asked(w, chatUrl(CHAT), 2);
+  w.authn.user = "B";
+  const b = privateRead(w);
+  await asked(w, chatUrl(CHAT), 3);
+  const old = w.net.asked[1];
+  old.done = true;
+  old.resolve(new SiteResponse(chat(CHAT, "private A")));
+  await noPrivate(await a);
+  w.net.answer(chatUrl(CHAT), chat(CHAT, "only B"));
+  assert.equal(await text(b), "only B");
+  await w.settled();
+  assert.equal(await text(await until(privateRead(w), () => fail502(w))), "only B");
+});

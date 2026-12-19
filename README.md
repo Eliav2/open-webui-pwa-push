@@ -258,7 +258,7 @@ With `OFFLINE` on, the message box stays open with no network. A message you sen
 
 The service worker waits for the server on every chat open, even on slow connections. It uses a kept copy only when the fetch fails or the server returns a 5xx error, never because a timer expired. A 401, 403 or 404 is not an offline answer. An online open no longer paints old messages first or reloads to show the new ones.
 
-With `OFFLINE` on, `CHAT_CACHE` enables the larger per-token chat cache. The same network-first rule applies to cookie sessions and when `CHAT_CACHE` is off. A saved chat can answer a failed read in a signed-in app. This does not replace authentication: a cold offline reload on Open WebUI 0.14.3 can land on the sign-in page before it reads the chat.
+With `OFFLINE` on, `CHAT_CACHE` enables the larger private chat cache. The same network-first rule applies to cookie sessions and when `CHAT_CACHE` is off. A saved chat can answer a failed read in a signed-in app. This does not replace authentication: a cold offline reload on Open WebUI 0.14.3 can land on the sign-in page before it reads the chat.
 
 ### iPhone and iPad
 
@@ -332,7 +332,8 @@ Only `GET` requests to your own Open WebUI; everything else goes straight to the
 | Profile pictures | The kept copy at once, refreshed in the background. |
 
 - **Only clean answers are kept:** a `200` from your own site, never a redirect, and a page only if it is Open WebUI's, so a login page or an error page never becomes the app.
-- **Per user:** API answers, pictures and kept chats are kept per signed-in user (a cache named after a hash of the user's token). Signing in as someone else deletes the other user's; Open WebUI's sign-out deletes every user's.
+- **Private chats:** the worker checks the account through Open WebUI’s uncached session endpoint. Cookie and bearer reads share neither chat data nor pending requests across accounts or login generations. With the network down only a browser client already verified in the current worker session can use a saved chat. A new client or restarted worker must verify online first. Signing in, signing out, switching accounts or losing access invalidates the old chat cache. An aborted fetch never falls back to a saved chat.
+- **Upgrade:** activation removes private API entries from the old shared shell cache and discards old API caches. Public shell files stay. Open chats online once to repopulate their offline copies.
 - **Sizes:** at most 400 app files and 300 API answers per user. A chat bigger than 32 MB is not kept; all the kept chats of a user stay under 128 MB, the one opened longest ago going first.
 - **Turning it off** (`OFFLINE` not `"1"`): the next service worker a device loads deletes everything it kept.
 

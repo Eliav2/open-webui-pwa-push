@@ -2257,13 +2257,14 @@ def test_another_user_on_the_same_browser_never_sees_the_first_users_chats(owui,
         warm(page, a_chat)
         page.get_by_text(a_title).first.wait_for(timeout=WAIT_MS)
         a_caches = page.evaluate("() => caches.keys().then((ks) => ks.filter((k) => k.startsWith('oc-api-')))")
-        assert len(a_caches) == 1, a_caches
+        assert any(k.startswith("oc-api-session-") for k in a_caches), a_caches
+        assert any(not k.startswith("oc-api-session-") for k in a_caches), a_caches
         # B signs in on this browser (Open WebUI keeps the token in localStorage).
         page.evaluate("(t) => localStorage.setItem('token', t)", b_token)
         page.goto(BASE + "/")
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        settled(page, """(a) => caches.keys().then((ks) => !ks.includes(a)
-            && ks.some((k) => k.startsWith('oc-api-')))""", a_caches[0])
+        settled(page, """(a) => caches.keys().then((ks) => a.every(k => !ks.includes(k))
+            && ks.some((k) => k.startsWith('oc-api-')))""", a_caches)
         # B asks for A's chat by its address, as Open WebUI would: the server's answer, never A's kept copy.
         got = page.evaluate("""([c, t]) => fetch('/api/v1/chats/' + c, {headers: {authorization: 'Bearer ' + t}})
             .then(async (r) => ({status: r.status, kept: r.headers.get('x-oc-kept'), body: await r.text()}))""",
