@@ -982,6 +982,7 @@ async function verifiedChatSession(e) {
     return null;
   }
   if (id === undefined) {
+    unverified.add(e);
     if (previous) return previous.auth === auth && (auth || previous.clients.has(e.clientId)) ? previous : null;
     // No session in this worker (stopped and started again): with a token, that token's own kept chats.
     if (!auth || droppedChats.has(tokenChats(auth)) || !(await caches.has(tokenChats(auth)))) return null;
@@ -1008,12 +1009,16 @@ async function verifiedChatSession(e) {
   return session;
 }
 
+// Reads refused because the account could not be checked (no network): the page says the chat needs a connection.
+const unverified = new WeakSet();
+
 // No global URL-based sharing for private data. Work already in flight belongs
 // to its old session object, even if the same account immediately signs back in.
 async function privateRead(e) {
   const req = e.request;
   const session = await verifiedChatSession(e);
-  if (!session || !live(session, req)) return notSaved();
+  if (!session) return notSaved(undefined, unverified.has(e) ? NEEDS_CONNECTION : ON);
+  if (!live(session, req)) return notSaved();
   const cache = await caches.open(session.name);
   if (!live(session, req)) {
     if (session !== activeChatSession) await caches.delete(session.name);
@@ -1083,11 +1088,15 @@ async function fetchPrivate(req, session, cache) {
 }
 
 // A chat read with no network (or the server down) and no copy kept here: an error Open
-// WebUI handles as before (it goes home), marked so that the page script knows why.
+// WebUI handles as before (it goes home), marked so that the page script knows why:
+// ON, nothing kept here; NEEDS_CONNECTION, the account could not be checked (a session
+// cookie with the network down), so no kept copy is given.
 const NOT_SAVED_HEADER = "x-oc-not-saved";   // oc-push.js
+const NEEDS_CONNECTION = "verify";
 const HTTP_UNAVAILABLE = 503;
-const notSaved = (res) => new Response(JSON.stringify({ detail: "This chat is not saved on this device" }), {
-  status: res?.status || HTTP_UNAVAILABLE, headers: { "content-type": "application/json", [NOT_SAVED_HEADER]: ON },
+const notSaved = (res, why = ON) => new Response(JSON.stringify({ detail: why === NEEDS_CONNECTION
+  ? "This chat needs a connection to open" : "This chat is not saved on this device" }), {
+  status: res?.status || HTTP_UNAVAILABLE, headers: { "content-type": "application/json", [NOT_SAVED_HEADER]: why },
 });
 
 // A sign-out: nothing of that user's stays on the device, and a read on its way

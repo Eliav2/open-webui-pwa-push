@@ -377,6 +377,9 @@
   const HOME = "/";
   let notSaved = "";   // the chat whose read was just answered so, its "not found" not yet seen
   let parked = "";
+  // Why (the header's value): the worker could not check the account (a session cookie offline), or nothing is kept here.
+  const NEEDS_CONNECTION = "verify";   // oc-sw.js
+  let notSavedWhy = "", parkedWhy = "";
   const keptChats = new Set();   // chats whose kept copy Open WebUI has, not yet the network's
   // The mark ends when Open WebUI reads the network's copy. Open WebUI 0.13.5 does not always ask again (a fast
   // switch between two chats cuts its refresh), which left the chat "Updating…" with the box locked for good
@@ -451,7 +454,9 @@
   }
   function showPills() {
     const notHere = !!parked && parked === chatIdNow();
-    statusPill(NOT_SAVED_PILL, notHere, "This chat isn't saved on this device. It opens when you're back online.");
+    statusPill(NOT_SAVED_PILL, notHere, parkedWhy === NEEDS_CONNECTION
+      ? "This chat needs a connection to open. It opens when you're back online."
+      : "This chat isn't saved on this device. It opens when you're back online.");
     statusPill(OFFLINE_PILL, offline && !notHere, outboxDb === null ? OFFLINE_NO_OUTBOX : OFFLINE_TEXT);
     statusPill(UPDATING_PILL, !offline && updating(), "Updating…");
   }
@@ -550,7 +555,10 @@
           res[m] = function () { return read.call(this).finally(done); };
         }
       }
-      if (res.headers.has(NOT_SAVED_HEADER) && id === chatIdNow() && !navigator.onLine) notSaved = id;
+      if (res.headers.has(NOT_SAVED_HEADER) && id === chatIdNow() && !navigator.onLine) {
+        notSaved = id;
+        notSavedWhy = res.headers.get(NOT_SAVED_HEADER);
+      }
       if (res.headers.has(KEPT_HEADER)) {
         keptMark(id);
         if (!open) refreshedKept.add(id);
@@ -1136,6 +1144,7 @@
     notSaved = "";
     if (id && location.pathname === HOME) {
       replaceState.call(history, history.state, "", "/c/" + id);
+      if (id !== parked) parkedWhy = notSavedWhy;
       parked = id;
     } else if (parked !== chatIdNow()) parked = "";
   }
