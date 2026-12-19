@@ -53,7 +53,7 @@ function pageGuard({hang=false, mutes={mutes:{direct:0,expired:1},folder_mutes:{
   const never = () => new Promise(() => {});
   const lists = new Map();   // folder -> the chats the stock sidebar gets for it
   const context = {
-    CHATS:"mutes", FOLDERS:"folder_mutes", FOLDER_LIST_PAGE:10, FOLDER_LIST_PAGES:5, OWN_FRESH:"fresh", PUSH:true,
+    CHATS:"mutes", FOLDERS:"folder_mutes", FOLDER_LIST_PAGE:10, FOLDER_LIST_PAGES:5, OWN_FRESH:"fresh", PUSH:true, GET:"GET",
     URL, Request, Response, Headers, Date, Promise, Map, Set, Object, Array, JSON,
     location:{href:ORIGIN+"/", origin:ORIGIN},
     identity:()=>({user:owner}),current:a=>a.user===owner,

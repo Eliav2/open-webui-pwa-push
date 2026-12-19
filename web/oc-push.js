@@ -724,6 +724,7 @@
   // Which folder a chat is in, as the stock sidebar's own requests say: a folder's chat list (only the chats directly in it)
   // and a chat's move (the answer is the chat, with its folder_id). Kept in lightFolders, so an open-tab alert is checked
   // against a muted folder with no request of ours (ELI-647).
+  const MOVE_METHOD = "POST";   // POST below is declared later in this script
   const FOLDER_LIST = /^\/api\/v1\/chats\/folder\/([^/]+)\/list$/, CHAT_MOVE = /^\/api\/v1\/chats\/([^/]+)\/folder$/;
   const sidebarFetch = window.fetch;
   window.fetch = function (input, init) {
@@ -731,10 +732,10 @@
     if (!PUSH) return out;
     const req = input instanceof Request ? input : null;
     const url = new URL(req ? req.url : String(input), location.href);
-    const method = (init?.method || req?.method || "GET").toUpperCase();
+    const method = (init?.method || req?.method || GET).toUpperCase();
     if (url.origin !== location.origin) return out;
-    const listed = method === "GET" && (url.pathname.match(FOLDER_LIST) || [])[1];
-    const moved = method === "POST" && CHAT_MOVE.test(url.pathname);
+    const listed = method === GET && (url.pathname.match(FOLDER_LIST) || [])[1];
+    const moved = method === MOVE_METHOD && CHAT_MOVE.test(url.pathname);
     if (!listed && !moved) return out;
     const folder = listed && decodeURIComponent(listed);
     out.then((res) => res.ok && res.clone().json()).then((body) => {
