@@ -939,3 +939,20 @@ test("cookie offline: another identity on this browser (a switch the worker did 
   w.authn.offline = true;
   await failClosed(await until(privateRead(w, null, { client: "b-page" }), () => w.net.fail(chatUrl(CHAT))));
 });
+
+// W8 @a0a49fc: a denial seen by a worker the browser stopped and started again (no session in it) must still delete the
+// token's kept chats, so the same token never opens them offline, in that worker or in one started after it.
+test("bearer offline: a denial (401) seen by a restarted worker deletes the token's kept chats", async () => {
+  const w = worker();
+  await seedPrivate(w, TOKEN_A);
+  const next = worker({ storage: w.caches });   // the browser restarted the worker
+  next.authn.user = null;                       // the token is now rejected (401)
+  await until(privateRead(next, TOKEN_A), () => next.net.answer(chatUrl(CHAT), "denied", 401));
+  await next.settled();
+  assert.ok(![...w.caches.stores.keys()].some((n) => n.startsWith("oc-api-session-t")), "the token's kept chats are gone");
+  next.authn.offline = true;
+  await noPrivate(await until(privateRead(next, TOKEN_A, { client: "reloaded-page" }), () => next.net.fail(chatUrl(CHAT))));
+  const third = worker({ storage: w.caches });  // started after the denial
+  third.authn.offline = true;
+  await noPrivate(await until(privateRead(third, TOKEN_A, { client: "reloaded-page" }), () => third.net.fail(chatUrl(CHAT))));
+});
