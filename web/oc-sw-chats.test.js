@@ -181,33 +181,18 @@ async function opened(w, id, body, opts) {
   return r;
 }
 
-test("a chat opened before: the kept copy at once, marked; the next read waits for the network's", async () => {
-  const w = worker();
-  await opened(w, CHAT, chat(CHAT, "old"));
-  const first = await w.read(chatUrl(CHAT), { open: true });   // loadChat: no network yet
-  assert.equal(first.headers.get(KEPT), "1");
-  assert.equal(await text(first), "old");
-  const refresh = w.read(chatUrl(CHAT));                     // refreshChat, on the socket's join
-  await refresh.decided;
-  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
-  const fresh = await refresh;
-  assert.equal(fresh.headers.get(KEPT), null);
-  assert.equal(await text(fresh), "new");
-  assert.equal(w.net.count(chatUrl(CHAT)), 2, "one download behind the kept copy");
-  await w.settled();
-  const again = await w.read(chatUrl(CHAT), { open: true });
-  assert.equal(await text(again), "new", "the network's copy is kept for the next open");
-});
-
-test("the page script's own read (for the chat's folder) is not the page's: Open WebUI's read still gets the kept copy", async () => {
+test("the page script's own read (for the chat's folder) may take the kept copy; Open WebUI's read is still the network's", async () => {
   const w = worker();
   await opened(w, CHAT, chat(CHAT, "old"));
   const own = await w.read(chatUrl(CHAT), { own: true });
   assert.equal(await text(own), "old");
   assert.equal(w.net.count(chatUrl(CHAT)), 1, "no download for it");
-  const load = await w.read(chatUrl(CHAT), { open: true });
-  assert.equal(load.headers.get(KEPT), "1");
-  assert.equal(await text(load), "old");
+  const load = w.read(chatUrl(CHAT), { open: true });
+  await load.decided;
+  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+  const res = await load;
+  assert.equal(res.headers.get(KEPT), null);
+  assert.equal(await text(res), "new");
 });
 
 test("a read that is not an open (Open WebUI reloading the chat) never gets the kept copy: the network's", async () => {
@@ -235,34 +220,22 @@ test("an open while the page script's own read is fetching the chat: that fetch,
   assert.equal(w.net.count(chatUrl(CHAT)), 1);
 });
 
-test("the network's copy came before the page's next read: that read gets it, no second download", async () => {
+test("no network for the open and the refresh: the kept copy, never an error (Open WebUI would leave the chat)", async () => {
   const w = worker();
   await opened(w, CHAT, chat(CHAT, "old"));
-  await w.read(chatUrl(CHAT), { open: true });
-  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
-  await w.settled();
-  const refresh = await w.read(chatUrl(CHAT));
-  assert.equal(refresh.headers.get(KEPT), null);
-  assert.equal(await text(refresh), "new");
-  assert.equal(w.net.count(chatUrl(CHAT)), 2);
+  for (const open of [true, false]) {
+    // Every attempt fails (the worker asks a failed read once more at once).
+    const res = await until(w.read(chatUrl(CHAT), { open }), () => w.net.fail(chatUrl(CHAT)));
+    assert.equal(res.status, OK);
+    assert.equal(res.headers.get(KEPT), "1");
+    assert.equal(await text(res), "old");
+  }
 });
 
-test("no network for the refresh: the kept copy again, never an error (Open WebUI would leave the chat)", async () => {
+test("the server down (502): the kept copy; back up, the page's next read gets the network's", async () => {
   const w = worker();
   await opened(w, CHAT, chat(CHAT, "old"));
-  await w.read(chatUrl(CHAT), { open: true });
-  // Every attempt fails (the worker asks a failed read once more at once).
-  const res = await until(w.read(chatUrl(CHAT)), () => w.net.fail(chatUrl(CHAT)));
-  assert.equal(res.status, OK);
-  assert.equal(res.headers.get(KEPT), "1");
-  assert.equal(await text(res), "old");
-});
-
-test("the server down for the refresh (502): the kept copy; back up, the page's next read gets the network's", async () => {
-  const w = worker();
-  await opened(w, CHAT, chat(CHAT, "old"));
-  await w.read(chatUrl(CHAT), { open: true });
-  const refresh = until(w.read(chatUrl(CHAT)), () => w.net.answer(chatUrl(CHAT), "bad gateway", BAD_GATEWAY));
+  const refresh = until(w.read(chatUrl(CHAT), { open: true }), () => w.net.answer(chatUrl(CHAT), "bad gateway", BAD_GATEWAY));
   assert.equal(await text(refresh), "old");
   await w.settled();
   // A reconnect: Open WebUI refreshes again.
@@ -273,16 +246,13 @@ test("the server down for the refresh (502): the kept copy; back up, the page's 
 test("a chat deleted or no longer the user's (404): the answer as it is, and the kept copy goes", async () => {
   const w = worker();
   await opened(w, CHAT, chat(CHAT, "old"));
-  await w.read(chatUrl(CHAT), { open: true });
-  const refresh = w.read(chatUrl(CHAT));
-  await refresh.decided;
+  const open = w.read(chatUrl(CHAT), { open: true });
+  await open.decided;
   w.net.answer(chatUrl(CHAT), JSON.stringify({ detail: "not found" }), NOT_FOUND);
-  assert.equal((await refresh).status, NOT_FOUND);
+  assert.equal((await open).status, NOT_FOUND);
   await w.settled();
-  const next = w.read(chatUrl(CHAT), { open: true });
-  await next.decided;
-  w.net.answer(chatUrl(CHAT), JSON.stringify({ detail: "not found" }), NOT_FOUND);
-  assert.equal((await next).status, NOT_FOUND, "not opened from a kept copy");
+  const offline = await until(w.read(chatUrl(CHAT), { open: true }), () => w.net.fail(chatUrl(CHAT)));
+  assert.equal(offline.headers.get("x-oc-not-saved"), "1", "not opened from a kept copy");
 });
 
 test("a chat bigger than the per-chat limit is not kept", async () => {
@@ -305,10 +275,7 @@ test("over the total limit, the chat opened longest ago goes first", async () =>
   const kept = ids.filter((id) => store.has(chatUrl(id)));
   assert.deepEqual(kept, ids.slice(1));
   // Opening one again makes it the most recent: the next one in goes past it.
-  const again = await w.read(chatUrl(ids[1]), { open: true });
-  assert.equal(again.headers.get(KEPT), "1");
-  w.net.answer(chatUrl(ids[1]), chat(ids[1], "c" + ids[1], 30 * MIB));
-  await w.settled();
+  await opened(w, ids[1], chat(ids[1], "c" + ids[1], 30 * MIB), { open: true });
   const extra = "f0000000-0000-4000-8000-000000000000";
   await opened(w, extra, chat(extra, "extra", 30 * MIB));
   assert.ok(store.has(chatUrl(ids[1])), "opened again: kept");
@@ -352,18 +319,14 @@ test("the switch off (CHAT_CACHE unset): a chat opened before waits for the netw
 test("storage full: the read still gets the network's answer, and the old copy is not taken for it", async () => {
   const w = worker();
   await opened(w, CHAT, chat(CHAT, "old"));
-  await w.read(chatUrl(CHAT), { open: true });
   w.caches.full.on = true;
-  const refresh = w.read(chatUrl(CHAT));
+  const refresh = w.read(chatUrl(CHAT), { open: true });
   await refresh.decided;
   w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
   assert.equal(await text(refresh), "new");
   await w.settled();
-  const reload = w.read(chatUrl(CHAT));
-  await reload.decided;
-  assert.equal(w.net.count(chatUrl(CHAT)), 3, "asked the network: the kept copy is not the new one");
-  w.net.answer(chatUrl(CHAT), chat(CHAT, "newer"));
-  assert.equal(await text(reload), "newer");
+  const offline = await until(w.read(chatUrl(CHAT), { open: true }), () => w.net.fail(chatUrl(CHAT)));
+  assert.equal(await text(offline), "old", "the copy kept before is what there is: the new one was never taken for it");
 });
 
 test("a sign-out while a read is on its way: nothing of it is kept", async () => {
@@ -415,56 +378,17 @@ test("the page script's fresh folder read, then Open WebUI's next read: the netw
   assert.equal(await text(await refresh), "with the reply since");
 });
 
-test("an open of a kept chat while its network copy is on its way: the kept copy at once, not a wait", async () => {
+test("an open of a kept chat while its network copy is on its way: that download, not a second one, and never the kept copy", async () => {
   const w = worker();
   await opened(w, CHAT, chat(CHAT, "old"));
-  await w.read(chatUrl(CHAT), { open: true });   // its network copy now on its way (slow)
-  const again = await w.read(chatUrl(CHAT), { open: true });   // the chat left and opened again
-  assert.equal(again.headers.get(KEPT), "1");
-  assert.equal(await text(again), "old");
-});
-
-test("the network's copy kept: the pages are told which chat (oc-push.js reloads into it if its socket is down)", async () => {
-  const w = worker();
-  await opened(w, CHAT, chat(CHAT, "old"));
-  await w.read(chatUrl(CHAT), { open: true });
+  const first = w.read(chatUrl(CHAT), { open: true });
+  await first.decided;
+  const again = w.read(chatUrl(CHAT), { open: true });   // the chat left and opened again
+  await again.decided;
   w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
-  await w.settled();
-  assert.deepEqual(w.told.filter((m) => m.type === "oc-chat-fresh").map((m) => m.path).slice(-1), ["/api/v1/chats/" + CHAT]);
-});
-
-test("ELI-584: the pages are told the network copy's name, and a kept copy carries its own: a page compares the two", async () => {
-  const w = worker();
-  await opened(w, CHAT, chat(CHAT, "old"));
-  const first = await w.read(chatUrl(CHAT), { open: true });
-  const served = first.headers.get("x-oc-copy");
-  assert.ok(served, "the kept copy has a name");
-  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
-  await w.settled();
-  const told = w.told.filter((m) => m.type === "oc-chat-fresh").at(-1);
-  assert.ok(told.copy && told.copy !== served, "a different copy: a different name");
-  // The next open is answered the copy kept now (the network's of before), and the network says the same again.
-  const again = await w.read(chatUrl(CHAT), { open: true });
-  assert.equal(again.headers.get("x-oc-copy"), told.copy);
-  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
-  await w.settled();
-  assert.equal(w.told.filter((m) => m.type === "oc-chat-fresh").at(-1).copy, told.copy);
-});
-
-test("ELI-584: the name is the compare with the copy that open was answered, not with the cache at arrival (a second read in between)", async () => {
-  const w = worker();
-  await opened(w, CHAT, chat(CHAT, "old"));
-  const open = await w.read(chatUrl(CHAT), { open: true });   // answered "old"
-  const served = open.headers.get("x-oc-copy");
-  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
-  await w.settled();
-  // The page script's own fresh read (a mute): the network's copy again; the cache already has it.
-  const other = w.read(chatUrl(CHAT), { own: "fresh" });
-  await other.decided;
-  w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
-  await w.settled();
-  const names = w.told.filter((m) => m.type === "oc-chat-fresh").map((m) => m.copy).slice(-2);   // not the warm-up's
-  assert.ok(names.length === 2 && names.every((n) => n && n !== served), "every message names a copy other than the one the open was answered");
+  assert.equal(await text(first), "new");
+  assert.equal(await text(again), "new");
+  assert.equal(w.net.count(chatUrl(CHAT)), 2, "one download for both");
 });
 
 
@@ -472,15 +396,17 @@ test("ELI-584: the name is the compare with the copy that open was answered, not
 const ending = (id, text, last) => JSON.stringify({ id, chat: { history: { text, currentId: "m2", messages: {
   m1: { id: "m1", role: "user", content: "q" }, m2: { id: "m2", role: last.role, done: last.done, content: text } } } } });
 const tasksUrl = (id) => ORIGIN + "/api/tasks/chat/" + id;
+// An open with no network: the kept copy.
+const offlineOpen = (w) => until(w.read(chatUrl(CHAT), { open: true }), () => w.net.fail(chatUrl(CHAT)));
 
-test("a kept chat that ends with a finished reply: its running tasks are none at once (Open WebUI draws it without the network)", async () => {
+test("a kept chat opened with no network that ends with a finished reply: its running tasks are none at once (Open WebUI draws it without the network)", async () => {
   const w = worker();
   await opened(w, CHAT, ending(CHAT, "old", { role: "assistant", done: true }));
-  await w.read(chatUrl(CHAT), { open: true });
+  await offlineOpen(w);
   const tasks = await w.read(tasksUrl(CHAT));
   assert.deepEqual(JSON.parse(await tasks.text()), { task_ids: [] });
   assert.equal(w.net.count(tasksUrl(CHAT)), 0, "not asked");
-  w.net.answer(chatUrl(CHAT), ending(CHAT, "new", { role: "assistant", done: true }));
+  await until(w.read(chatUrl(CHAT)), () => w.net.answer(chatUrl(CHAT), ending(CHAT, "new", { role: "assistant", done: true })));
   await w.settled();
   const again = w.read(tasksUrl(CHAT));   // once the network's copy came: the network's
   await again.decided;
@@ -495,7 +421,7 @@ test("two reads of the tasks before the chat's network copy came (the socket's o
   // slow network, the chat never drawn (e2e: reload with the network slow, 7/20 runs).
   const w = worker();
   await opened(w, CHAT, ending(CHAT, "old", { role: "assistant", done: true }));
-  await w.read(chatUrl(CHAT), { open: true });
+  await offlineOpen(w);
   for (const who of ["the socket's", "loadChat's"]) {
     const tasks = w.read(tasksUrl(CHAT));
     // Answered, or sent to the network (where it would wait: the network is slow). An
@@ -505,7 +431,7 @@ test("two reads of the tasks before the chat's network copy came (the socket's o
     assert.deepEqual(JSON.parse(await (await tasks).text()), { task_ids: [] }, who);
   }
   // The network answered for the chat: a later read (a reconnect's) is the network's.
-  w.net.answer(chatUrl(CHAT), ending(CHAT, "new", { role: "assistant", done: true }));
+  await until(w.read(chatUrl(CHAT)), () => w.net.answer(chatUrl(CHAT), ending(CHAT, "new", { role: "assistant", done: true })));
   await w.settled();
   const later = w.read(tasksUrl(CHAT));
   await later.decided;
@@ -517,7 +443,7 @@ test("two reads of the tasks before the chat's network copy came (the socket's o
 test("a kept chat whose last reply was still running: its tasks are the network's (they decide what Open WebUI shows)", async () => {
   const w = worker();
   await opened(w, CHAT, ending(CHAT, "old", { role: "assistant", done: false }));
-  await w.read(chatUrl(CHAT), { open: true });
+  await offlineOpen(w);
   const tasks = w.read(tasksUrl(CHAT));
   await tasks.decided;
   assert.equal(w.net.count(tasksUrl(CHAT)), 1);
@@ -657,3 +583,49 @@ test("Open WebUI's own settings read (no OWN mark): the kept copy at once, refre
   const read = w.read(SETTINGS);
   assert.deepEqual(await mutesOf(read), {});   // answered before the network is asked to answer
 });
+
+// ELI-651: a chat open is network-first while the network answers. The kept copy is for a network that fails (no
+// answer, or the server down: 5xx), never a first paint that a reload then replaces, and never after a timer: a long
+// chat on a phone takes longer than any fixed wait, and it then showed without its last messages.
+const pastTheOldWait = () => new Promise((r) => setTimeout(r, 50));   // longer than LIE_FI_MS on the fast clock
+for (const [mode, auth] of [["token", TOKEN_A], ["cookie (no Authorization header, Open WebUI 0.14.3)", null]]) {
+  test(`ELI-651 ${mode}: an open of a chat that changed since it was kept gets the network's copy, not the kept one`, async () => {
+    const w = worker({ fastClock: true });
+    await opened(w, CHAT, chat(CHAT, "old"), { auth });
+    const open = w.read(chatUrl(CHAT), { open: true, auth });
+    await open.decided;
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+    const res = await open;
+    assert.equal(res.headers.get(KEPT), null);
+    assert.equal(await text(res), "new");
+  });
+  test(`ELI-651 ${mode}: a slow download (a long chat on a phone) is waited for, never answered from the kept copy`, async () => {
+    const w = worker({ fastClock: true });
+    await opened(w, CHAT, chat(CHAT, "old"), { auth });
+    const open = w.read(chatUrl(CHAT), { open: true, auth });
+    await open.decided;
+    await pastTheOldWait();
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "new"));
+    assert.equal(await text(open), "new");
+    await pastTheOldWait();
+    const refresh = w.read(chatUrl(CHAT), { auth });   // Open WebUI's second read (refreshChat), slow too
+    await refresh.decided;
+    await pastTheOldWait();
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "newer"));
+    assert.equal(await text(refresh), "newer");
+  });
+  test(`ELI-651 ${mode}: offline open still works: no network, the kept copy`, async () => {
+    const w = worker({ fastClock: true });
+    await opened(w, CHAT, chat(CHAT, "old"), { auth });
+    const res = await until(w.read(chatUrl(CHAT), { open: true, auth }), () => w.net.fail(chatUrl(CHAT)));
+    assert.equal(res.status, OK);
+    assert.equal(await text(res), "old");
+  });
+  test(`ELI-651 ${mode}: the server down (502) on an open: the kept copy`, async () => {
+    const w = worker({ fastClock: true });
+    await opened(w, CHAT, chat(CHAT, "old"), { auth });
+    const res = await until(w.read(chatUrl(CHAT), { open: true, auth }),
+      () => w.net.answer(chatUrl(CHAT), "bad gateway", BAD_GATEWAY));
+    assert.equal(await text(res), "old");
+  });
+}
