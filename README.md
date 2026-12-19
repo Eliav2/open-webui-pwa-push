@@ -7,9 +7,9 @@ Three things [Open WebUI](https://github.com/open-webui/open-webui) does not do 
 
 - **Push notifications.** A notification when a reply finishes, also when Open WebUI is closed. Reply, mute or mark as read from the notification itself; on Android, swiping it away marks the chat read.
 - **Offline open** (`OFFLINE`). Open WebUI opens with a slow network or none, showing the chats you read last, read-only.
-- **Instant chat open** (`CHAT_CACHE`). A chat you opened before shows at once from the copy kept on the device, and the newest messages replace it as soon as they arrive.
+- **Network-first chat open.** A slow connection never substitutes an older conversation. An offline copy can still answer a failed read.
 
-It works with **any Open WebUI**, whatever models you use. Nothing in Open WebUI is patched or rebuilt: a proxy in front of it (a Cloudflare Worker or nginx) serves two small scripts, and push adds one Open WebUI function. Offline open and instant chat open need only the proxy. If you use [OpenClaw](https://github.com/openclaw/openclaw) models through the [OpenClaw Pipe](https://github.com/Eliav2/openclaw-openwebui-integration), see [OpenClaw models](#openclaw-models).
+It works with **any Open WebUI**, whatever models you use. Nothing in Open WebUI is patched or rebuilt: a proxy in front of it (a Cloudflare Worker or nginx) serves two small scripts, and push adds one Open WebUI function. Offline open and network-first chat open need only the proxy. If you use [OpenClaw](https://github.com/openclaw/openclaw) models through the [OpenClaw Pipe](https://github.com/Eliav2/openclaw-openwebui-integration), see [OpenClaw models](#openclaw-models).
 
 <p align="center">
   <img src="./docs/img/android-notification.png" alt="An Android notification from Open WebUI: the chat's title 'Trip ideas', the start of the reply, and Reply and Mark as read buttons" width="420">
@@ -20,7 +20,7 @@ It works with **any Open WebUI**, whatever models you use. Nothing in Open WebUI
 
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
-- [Install](#install): [the minimal install](#minimal-install-offline-and-instant-open) or [with push notifications](#full-install-with-push-notifications)
+- [Install](#install): [the minimal install](#minimal-install-offline-and-network-first-open) or [with push notifications](#full-install-with-push-notifications)
 - [Features](#features), one section each, with a picture
 - [Settings](#settings)
 - [How it behaves](#how-it-behaves), [known limits](#known-limits), [turning it off](#turning-it-off)
@@ -36,7 +36,7 @@ It works with **any Open WebUI**, whatever models you use. Nothing in Open WebUI
 
 Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock install), but it rebuilds `/static` on every start, so both scripts come from the proxy, not from Open WebUI's files. The [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) and [nginx](#serve-the-scripts-with-nginx) examples serve those two scripts. Cookie sessions also need the Worker route below.
 
-**Push is optional.** Without the VAPID key and the function id the proxy serves the same scripts with push off (SW-only mode): offline open and instant chat open work, and nothing about notifications shows. Checked on a live install with the function on, turned off, and deleted: the service worker registered, a chat opened before came from the kept copy, and with every request to the server blocked the chat still opened, read-only.
+**Push is optional.** Without the VAPID key and the function id the proxy serves the same scripts with push off (SW-only mode): offline open and network-first chat open work, and nothing about notifications shows. Checked on a live install with the function on, turned off, and deleted: the service worker registered, a chat opened before came from the kept copy, and with every request to the server blocked the chat still opened, read-only.
 
 ## Requirements
 
@@ -44,7 +44,7 @@ Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock
   The Event function also accepts the event names Open WebUI 0.14.0 gave them, `chat.response_completed` and `channel.message_posted`, so it keeps notifying across that upgrade; the notification's `kind` stays `chat.finished` / `channel.message`.
 - **HTTPS.** Browsers allow service workers only on HTTPS (or `localhost`).
 - **A proxy at the root of the Open WebUI hostname** where you can serve two paths, `/oc-sw.js` and `/static/loader.js`: the [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) in this repo, or [nginx](#serve-the-scripts-with-nginx). Open WebUI served under a sub-path (`example.com/openwebui/`) is not supported.
-- **Browsers:** Chrome, Edge and Firefox on desktop and Android. On **iPhone and iPad, iOS/iPadOS 16.4 or later, with Open WebUI added to the Home Screen** and opened from there. In a Safari tab the page script does nothing at all: no service worker, so no notifications, no offline open and no instant chat open.
+- **Browsers:** Chrome, Edge and Firefox on desktop and Android. On **iPhone and iPad, iOS/iPadOS 16.4 or later, with Open WebUI added to the Home Screen** and opened from there. In a Safari tab the page script does nothing at all: no service worker, so no notifications, no offline open and no network-first chat open.
 - **For push notifications only:**
   - a VAPID key pair (made once, [step 1](#1-make-a-vapid-key-pair));
   - the event function installed in Open WebUI ([step 2](#2-install-the-function));
@@ -53,7 +53,7 @@ Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock
 
 ## Install
 
-### Minimal install: offline and instant open
+### Minimal install: offline and network-first open
 
 No key, no function. Serve the two scripts with offline open on:
 
@@ -107,7 +107,7 @@ Its settings (`vars`):
 | Var | Value |
 |---|---|
 | `OFFLINE` | `"1"`: [offline open](#offline-open) on. Anything else: off. |
-| `CHAT_CACHE` | `"1"` (with `OFFLINE` on): [instant chat open](#instant-chat-open) on. |
+| `CHAT_CACHE` | `"1"` (with `OFFLINE` on): [network-first chat open](#network-first-chat-open) on. |
 | `VAPID_PUBLIC_KEY` | The public key from step 1. Leave it out for the minimal install. |
 | `FUNCTION_ID` | `openclaw_web_push`, the function's id. Leave it out for the minimal install. |
 
@@ -131,7 +131,7 @@ npx wrangler dev --port 8788 --local-upstream localhost:3000
 
 Locally every path reaches the Worker, which passes all but its two to Open WebUI. `localhost` is a secure context, so the service worker and push work there; another host needs https. [`e2e/stack.sh`](./e2e/stack.sh) does the same with a throwaway Open WebUI.
 
-Or with Cloudflare's button, which copies this repo into your GitHub account and deploys the Worker from it (the repo's [`wrangler.jsonc`](./wrangler.jsonc): offline open and instant chat open on, push off):
+Or with Cloudflare's button, which copies this repo into your GitHub account and deploys the Worker from it (the repo's [`wrangler.jsonc`](./wrangler.jsonc): offline open and network-first chat open on, push off):
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Eliav2/open-webui-pwa-push)
 
@@ -240,7 +240,7 @@ In a chat that is in a folder, the bell's menu has a second part for the folder:
 
 ### Offline open
 
-With `OFFLINE` on, the service worker keeps Open WebUI itself and the chats you read last on the device, so the app opens on a slow network, or with none. With no network a pill says "Offline: messages are sent when you're back online", and a message you send then [waits on the device](#sending-offline). The pill needs the device itself to be offline (the browser's `navigator.onLine`). With the device online and your server unreachable (the server, proxy or tunnel down), a kept chat opens the same way but with the "Updating…" pill of [instant chat open](#instant-chat-open), and its box stays locked until the server answers. A network that answers nothing at all is given up on after 4.2 s, then the kept copy is used. [Details](#offline-open-request-by-request).
+With `OFFLINE` on, the service worker keeps Open WebUI itself and the chats you read last on the device, so the app opens on a slow network, or with none. With no network a pill says "Offline: messages are sent when you're back online", and a message you send then [waits on the device](#sending-offline). The pill needs the device itself to be offline (the browser's `navigator.onLine`). With the device online and your server unreachable (the server, proxy or tunnel down), a kept chat opens the same way but with the "Updating…" pill of [network-first chat open](#network-first-chat-open), and its box stays locked until the server answers. A network that answers nothing at all is given up on after 4.2 s, then the kept copy is used. [Details](#offline-open-request-by-request).
 
 <p align="center"><img src="./docs/img/offline.png" alt="A chat on a phone with no network: Offline: saved chats, read-only, the message box greyed out" width="220"></p>
 
@@ -254,11 +254,11 @@ With `OFFLINE` on, the message box stays open with no network. A message you sen
 - Not kept offline: a new chat (it has no address yet), a chat not saved on this device, and a message with files. Each says so, and your text stays in the box.
 - A browser that can't keep anything (private mode, no storage) sends as Open WebUI does, and the offline pill says the send will fail.
 
-### Instant chat open
+### Network-first chat open
 
-With `CHAT_CACHE` on (it needs `OFFLINE` on), a chat you opened before on that device opens from the copy kept of it, at once: Open WebUI otherwise downloads the whole chat on every open and shows none of it before the last byte. The network's copy is fetched behind it and replaces it by itself when it arrives (Open WebUI reads the chat again once it has joined the chat's live updates). Until then a pill says "Updating…" and the message box is locked: a message sent on an old copy could branch off an old point of the chat. The pill also ends by itself: when you leave the chat, and 8 s after the kept copy was shown, or after the read on its way has been read in full (a slow network is waited for, the body included), if Open WebUI never read the network's copy (Open WebUI 0.13.5 can skip that read after a quick switch between two chats). The page then loads the chat from the network, at most once per open of the chat: not again when the server is down and the kept copy is all there is. The kept copy is never left as the final state, though: every kept copy carries a name (`x-oc-copy`, a hash) and when the network's copy arrives the service worker tells the pages its name. The page compares it with the name of the copy it was answered. If they are the same, the pill ends at once. If they differ (or the copy has no name), that is remembered for the open, so a later message naming the same copy as the one on screen (another tab's read) does not cancel it; and if Open WebUI's own read of it has not come within 1.5 s (`FRESH_GRACE_MS` in `oc-push.js`), the page loads the chat from the network then, not at the 8 s stop (ELI-584: with Open WebUI 0.13.5 a message that arrived while you were away stayed unseen for those 8 s, and after a quick switch for a whole open). `CHAT_CACHE=0` is the kill switch: chat reads then ask the network first and use a kept copy only after 4.2 s of network silence.
+The service worker waits for the server on every chat open, even on slow connections. It uses a kept copy only when the fetch fails or the server returns a 5xx error, never because a timer expired. A 401, 403 or 404 is not an offline answer. An online open no longer paints old messages first or reloads to show the new ones.
 
-<p align="center"><img src="./docs/img/updating.png" alt="A chat opened from the kept copy on a slow network: an Updating… pill, the message box greyed out" width="220"></p>
+With `OFFLINE` on, `CHAT_CACHE` enables the larger per-token chat cache. The same network-first rule applies to cookie sessions and when `CHAT_CACHE` is off. A saved chat can answer a failed read in a signed-in app. This does not replace authentication: a cold offline reload on Open WebUI 0.14.3 can land on the sign-in page before it reads the chat.
 
 ### iPhone and iPad
 
@@ -266,13 +266,13 @@ Add Open WebUI to the Home Screen (Safari's Share > Add to Home Screen) and open
 
 - every push shows a notification, also with Open WebUI in front (WebKit's rule);
 - no buttons in the notification (no Reply, no Mute): a tap opens the chat; mute with the bell;
-- the preview, muted chats and folders, offline open and instant chat open work as on Android.
+- the preview, muted chats and folders, offline open and network-first chat open work as on Android.
 
-In a Safari tab nothing of this runs (the page script stops at once there): no notifications, no offline open, no instant chat open.
+In a Safari tab nothing of this runs (the page script stops at once there): no notifications, no offline open, no network-first chat open.
 
 ### Back to a chat after being away
 
-Open WebUI reads the chat on screen again only in two cases: when it opens the chat, and when its socket reconnects while the chat's last reply is unfinished and none of the chat's tasks runs (Open WebUI 0.13.5). Coming back to the app does not trigger a read. A phone put away while another device moved the chat on therefore kept the old messages, often with a finished reply's spinner still turning, until a manual reload. The page script now checks the chat itself when the page comes back to the front after 3 s or more away, when it is restored from the back/forward cache, and on every socket reconnect. It reads the chat from the network and reloads the page into it only when the server is ahead of the screen: the server has messages after the last one on screen, or another device moved the chat to another branch since this tab last read it (a regenerated or edited message; a branch you picked here with < / > is not that, since Open WebUI does not save that choice, and is never reloaded away), or the server's reply has finished while the screen still shows it running. When the screen is ahead (a message sent on this device whose save has not reached the server yet), nothing is reloaded, so that message is never dropped; the next return or reconnect checks again. A reply still running on the server is left to the socket. This reload happens at most once every 30 s, so a reload that does not help cannot loop. It works with push, offline open and instant chat open on or off (ELI-619).
+Open WebUI reads the chat on screen again only in two cases: when it opens the chat, and when its socket reconnects while the chat's last reply is unfinished and none of the chat's tasks runs (Open WebUI 0.13.5). Coming back to the app does not trigger a read. A phone put away while another device moved the chat on therefore kept the old messages, often with a finished reply's spinner still turning, until a manual reload. The page script now checks the chat itself when the page comes back to the front after 3 s or more away, when it is restored from the back/forward cache, and on every socket reconnect. It reads the chat from the network and reloads the page into it only when the server is ahead of the screen: the server has messages after the last one on screen, or another device moved the chat to another branch since this tab last read it (a regenerated or edited message; a branch you picked here with < / > is not that, since Open WebUI does not save that choice, and is never reloaded away), or the server's reply has finished while the screen still shows it running. When the screen is ahead (a message sent on this device whose save has not reached the server yet), nothing is reloaded, so that message is never dropped; the next return or reconnect checks again. A reply still running on the server is left to the socket. This reload happens at most once every 30 s, so a reload that does not help cannot loop. It works with push, offline open and network-first chat open on or off (ELI-619).
 
 ### After a network change
 
@@ -327,7 +327,8 @@ Only `GET` requests to your own Open WebUI; everything else goes straight to the
 | A page (any route: Open WebUI is one page) | The kept page at once, when it was kept with its Open WebUI version; `/api/version` is asked alongside it. Another version: everything kept is deleted and the page reloads once onto the server's own app. A redirect instead of a version (an expired Cloudflare Access session): the kept page is deleted and the reload shows the login. |
 | Open WebUI's hashed files (`/_app/immutable/`) | Kept on first use, then read from the device: their names change with their content. |
 | `/static/`, `/assets/`, your settings, models, config, banners, tags, functions, skills, tools | The kept copy at once, refreshed in the background for the next open. |
-| The chat list, pinned chats, folders, each chat you open, `/api/version` | The network; the kept copy only when it fails (a chat opened before: the kept copy at once with `CHAT_CACHE` on). |
+| The chat list, pinned chats, folders, `/api/version` | Network preferred; a slow request can fall back to cache. |
+| Each chat you open | Wait for the network; a kept copy only on fetch failure or 5xx. |
 | Profile pictures | The kept copy at once, refreshed in the background. |
 
 - **Only clean answers are kept:** a `200` from your own site, never a redirect, and a page only if it is Open WebUI's, so a login page or an error page never becomes the app.
@@ -347,7 +348,7 @@ Only `GET` requests to your own Open WebUI; everything else goes straight to the
 
 Each part is separate:
 
-- Turn the function off: no notifications are sent. Offline open and instant chat open go on.
+- Turn the function off: no notifications are sent. Offline open and network-first chat open go on.
 - `PREVIEW_CHARS` back to `0`: notifications say "New reply" again.
 - `OFFLINE` or `CHAT_CACHE` off: see [offline open](#offline-open-request-by-request).
 - Remove the Worker's routes or the nginx locations: pages load the stock `loader.js`. Service workers already registered stay idle until Open WebUI's next update removes them.
