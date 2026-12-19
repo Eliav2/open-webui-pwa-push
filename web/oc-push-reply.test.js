@@ -1,7 +1,7 @@
 // node --test web/oc-push-reply.test.js: a reply that could not be sent (the service worker opened
 // the chat with ?oc-reply=unsent, its text in the drafts cache), on a chat the worker answered from
-// its kept copy. The fresh copy comes before Open WebUI has drawn the message box: the page reloads
-// for it, and the reload must take the reply along, or it is never put in the box.
+// its kept copy (no network then). The kept copy's hard stop comes before Open WebUI has drawn the message box: the page
+// reloads for the network's copy, and the reload must take the reply along, or it is never put in the box.
 import test from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
@@ -9,10 +9,11 @@ import vm from "node:vm";
 
 const SRC = fs.readFileSync(process.env.OC_PUSH || new URL("oc-push.js", import.meta.url), "utf8");
 const CHAT = "12345678";
-const KEPT_HEADER = "x-oc-kept", CHAT_FRESH = "oc-chat-fresh";   // oc-sw.js
+const KEPT_HEADER = "x-oc-kept";   // oc-sw.js
+const KEPT_STOP_MS = 8000;   // oc-push.js: the kept copy's hard stop
 
 function page() {
-  const local = new Map([["token", "user-token"]]), session = new Map(), swListeners = {}, nav = [];
+  const local = new Map([["token", "user-token"]]), session = new Map(), swListeners = {}, nav = [], stops = [];
   const location = {
     pathname: "/c/" + CHAT, search: "?oc-reply=unsent", hash: "", origin: "https://chat.example",
     get href() { return this.origin + this.pathname + this.search + this.hash; },
@@ -59,14 +60,19 @@ function page() {
     MutationObserver: class { observe() {} disconnect() {} },
     WebSocket: class {}, addEventListener() {},
     // The box's own wait (15 s) must not keep the test process alive.
-    setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); return t; }, clearTimeout,
+    setTimeout: (f, ms) => {
+      if (ms === KEPT_STOP_MS) { const stop = { f, cleared: false }; stops.push(stop); return stop; }
+      const t = setTimeout(f, ms); t.unref(); return t;
+    },
+    clearTimeout: (t) => { if (t && "cleared" in t) t.cleared = true; else clearTimeout(t); },
     URL, URLSearchParams, Headers, Request: class {}, Response, crypto, queueMicrotask, console,
   };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", "test-vapid-public-key").replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
-  const fresh = () => (swListeners.message || []).forEach((fn) => fn({ data: { type: CHAT_FRESH, path: "/api/v1/chats/" + CHAT } }));
-  return { sandbox, location, nav, fresh };
+  // The kept copy's hard stop is reached (the network is back): the page reloads for the network's copy.
+  const stop = () => stops.filter((t) => !t.cleared).forEach((t) => { t.cleared = true; t.f(); });
+  return { sandbox, location, nav, stop };
 }
 
 const until = async (check) => {
@@ -74,11 +80,11 @@ const until = async (check) => {
   assert.ok(check(), "never happened");
 };
 
-test("the fresh copy before the message box is drawn: the reload keeps ?oc-reply", async () => {
+test("the reload for the network's copy before the message box is drawn keeps ?oc-reply", async () => {
   const p = page();
   await p.sandbox.ocPushReady;
   await until(() => p.location.search === "");   // the page script took the reply off the URL
-  await p.sandbox.fetch("/api/v1/chats/" + CHAT);   // Open WebUI's read: the kept copy
-  p.fresh();   // the service worker: the network's copy is in
+  await p.sandbox.fetch("/api/v1/chats/" + CHAT);   // Open WebUI's read: the kept copy (no network then)
+  p.stop();
   assert.deepEqual(p.nav, [["replace", "/c/" + CHAT + "?oc-reply=unsent"]]);
 });

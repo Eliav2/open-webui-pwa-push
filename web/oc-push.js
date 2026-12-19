@@ -384,11 +384,6 @@
   // by a reload, once, unless a read of the chat is still on its way (a slow network is waited for).
   const KEPT_STOP_MS = 8000;
   const keptStops = new Map();   // chat -> the timer of its hard stop
-  // The name of the copy this open was answered (COPY_HEADER), and the chats whose network copy was seen to differ from it:
-  // that stays until the page has loaded the network's (ELI-584: a later copy the same as the one on screen, from another
-  // tab's read, does not cancel it).
-  const COPY_HEADER = "x-oc-copy";   // oc-sw.js
-  const keptCopy = new Map(), freshDiffers = new Set();
   function keptMark(id) {
     keptChats.add(id);
     clearTimeout(keptStops.get(id));
@@ -396,8 +391,6 @@
   }
   function keptClear(id) {
     keptChats.delete(id);
-    keptCopy.delete(id);
-    freshDiffers.delete(id);
     refreshedKept.delete(id);
     clearTimeout(keptStops.get(id));
     keptStops.delete(id);
@@ -405,7 +398,7 @@
   Object.defineProperty(window, "ocPushKept", {   // for tests and tools, like ocPushState
     get: () => ({ kept: [...keptChats], reading: Object.fromEntries(reading), stops: [...keptStops.keys()], refreshed: [...refreshedKept] }),
   });
-  // The reload into a chat's network copy, for both reasons (the hard stop, the worker's CHAT_FRESH): that load's
+  // The reload into a chat's network copy (the hard stop, the resync): that load's
   // first read is not an open (FRESH_RELOAD), and a reply waiting from a notification goes along (?oc-reply).
   let reloadStarted = false;   // a reload on its way: a second one before the page unloads would find the mark taken (ELI-584)
   function reloadFresh(id) {
@@ -560,9 +553,7 @@
       if (res.headers.has(NOT_SAVED_HEADER) && id === chatIdNow() && !navigator.onLine) notSaved = id;
       if (res.headers.has(KEPT_HEADER)) {
         keptMark(id);
-        keptCopy.set(id, res.headers.get(COPY_HEADER) || "");
-        if (open) freshDiffers.delete(id);
-        else refreshedKept.add(id);
+        if (!open) refreshedKept.add(id);
         readOnly();
       } else if (keptChats.has(id)) {
         refreshedKept.delete(id);
@@ -586,13 +577,8 @@
 
   // Open WebUI's socket (socket.io, a WebSocket at /ws/socket.io): Open WebUI
   // refreshes the chat on screen when it joins the chat's room, and again on every
-  // reconnect. With no socket open it does not: when the worker has kept the
-  // network's copy of the chat on screen (oc-sw.js tells the pages), and no read of
-  // it is on its way, the page reloads into it, once (that load's first read is not
-  // an open: the worker answers it with that copy).
+  // reconnect; its coming up again starts the resync (socketUp).
   const SOCKET_PATH = "/ws/socket.io";
-  const CHAT_FRESH = "oc-chat-fresh";   // oc-sw.js
-  let sockets = 0;
   const PageSocket = window.WebSocket;
   if (PageSocket) {
     window.WebSocket = class extends PageSocket {
@@ -601,36 +587,11 @@
         if (!String(url).includes(SOCKET_PATH)) return;
         // Up once the server speaks (socket.io's open packet), not on the bare connect.
         let up = false;
-        this.addEventListener("message", () => { if (!up) { sockets++; socketUp(); } up = true; });
-        this.addEventListener("close", () => { if (up) sockets--; up = false; });
+        this.addEventListener("message", () => { if (!up) socketUp(); up = true; });
+        this.addEventListener("close", () => { up = false; });
       }
     };
   }
-  navigator.serviceWorker.addEventListener("message", (e) => {
-    const m = e.data || {};
-    if (m.type !== CHAT_FRESH) return;
-    const id = (String(m.path).match(CHAT_READ) || [])[1];
-    if (!id || id !== chatIdNow() || !keptChats.has(id)) return;
-    // A copy with no name (a kept one an older worker made) is taken as different.
-    if (!m.copy || m.copy !== keptCopy.get(id)) freshDiffers.add(id);
-    if (reading.get(id) > 0) return;
-    // The copy on screen is the network's: nothing to load, the mark ends (it was 8 s of "Updating…").
-    if (!freshDiffers.has(id)) { keptClear(id); readOnly(); return; }
-    // Open WebUI's refresh (its second read) comes with its socket, and 0.13.5 can skip it (a quick
-    // switch): it gets FRESH_GRACE_MS, and the chat is never left on the kept copy for the 8 s of the stop (ELI-584).
-    if (sockets > 0 && !refreshedKept.has(id)) return void setTimeout(() => freshStop(id), FRESH_GRACE_MS);
-    reloadFresh(id);
-  });
-  const FRESH_GRACE_MS = 1500;
-  function freshStop(id) {
-    // Still this chat, still the kept copy (Open WebUI's refresh would have ended the mark), no read on its way.
-    if (id !== chatIdNow() || !keptChats.has(id) || reading.get(id) > 0 || refreshedKept.has(id)) return;
-    if (navigator.onLine && reloadedFor !== id && reloadFresh(id)) {
-      keptClear(id);
-      setTimeout(readOnly, UNLOAD_GRACE_MS);
-    }
-  }
-
   // --- In a chat: the mute bell, and a reply that came back from a notification.
 
   const VISIBLE = "visible";
@@ -1022,7 +983,7 @@
     if (!id || !mode) return;
     q.delete(REPLY_PARAM);
     history.replaceState(history.state, "", location.pathname + (q.size ? "?" + q : "") + location.hash);
-    // From here until the reply is in the box, a reload for the chat's fresh copy (CHAT_FRESH)
+    // From here until the reply is in the box, a reload for the chat's fresh copy (reloadFresh)
     // takes it along: it can come before Open WebUI has drawn the box. The run that set it clears it.
     const mine = !replyWaiting.has(id);
     if (mine) replyWaiting.set(id, mode);

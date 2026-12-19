@@ -540,7 +540,8 @@ async function freshFirst(e, req, cacheName, key, ms, onFresh, isIt) {
     return res;
   }, () => null);
   e.waitUntil(net);
-  const first = await Promise.race([net, after(ms)]);
+  // ms null: the network's answer however long it takes; the kept copy only when it fails or the server is down.
+  const first = ms === null ? await net : await Promise.race([net, after(ms)]);
   if (first !== undefined && !down(first)) return first;
   const saved = await cache.match(key);
   if (saved) return saved;
@@ -806,26 +807,21 @@ async function apiCacheFor(auth) {
   return name;
 }
 
-// --- Kept chats: a chat opened before shows at once ------------------------
-// Open WebUI reads the whole chat (every message, as JSON: megabytes for a long
-// chat) on every open, and draws nothing of it before the last byte. A chat this
-// user opened before is answered from the copy kept of it, at once, marked
-// (KEPT_HEADER), and the network's copy is fetched behind it. Open WebUI reads an
-// opened chat twice: to draw it (loadChat) and again once it has joined the chat's
-// room on the socket (refreshChat, also after a reconnect), merging what that read
-// gets into the chat on screen. A page that was given the kept copy waits for the
-// network's on its next read of that chat, so that second read swaps the fresh
-// copy in: Open WebUI's own refresh, no timer. If the network's copy came before
-// that read, the read gets it from the cache, not a second download. The page
-// script (oc-push.js) shows "Updating…" and locks the message box while a chat on
-// screen is the kept copy: a message sent on it could branch off an old point.
+// --- Kept chats: a chat opened before opens with no network ----------------
+// Every read of a chat is the network's while the network answers, however long a
+// long chat takes to come (ELI-651: a kept copy at once, then a reload into the
+// network's, or the kept copy after a fixed wait, showed a chat without its last
+// messages). The copy kept of it (marked KEPT_HEADER) answers only a read the
+// network fails (no answer) or the server answers with a 5xx: an open with no
+// network. The page script (oc-push.js) shows "Updating…" and locks the message
+// box while a chat on screen is that copy: a message sent on it could branch off
+// an old point.
 // The proxy replaces __OC_CHAT_CACHE__ with its CHAT_CACHE setting ("1" = on);
 // it works with offline open on (the kept chats are in the user's offline cache).
 const CHAT_CACHE_SETTING = "__OC_CHAT_CACHE__";
 const CHATS_KEPT = OFFLINE && CHAT_CACHE_SETTING === ON;
 const CHAT_READ = /^\/api\/v1\/chats\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const KEPT_HEADER = "x-oc-kept";      // on a chat answered from the kept copy (oc-push.js)
-const COPY_HEADER = "x-oc-copy";   // on a kept copy: its name; a page compares it with the network copy's (CHAT_FRESH)
 const ANSWERED_HEADER = "x-oc-answered";   // on a kept copy whose last message is a finished reply
 // From the page script (oc-push.js): OPEN_READ on Open WebUI's first read of a chat
 // after the page went to it; OWN_READ on the script's own reads (a chat's folder).
@@ -847,12 +843,7 @@ const SIGNOUT_PATH = "/api/v1/auths/signout";
 // Headers of the network's answer that do not hold for the kept body (decoded, its own length).
 const NOT_KEPT_HEADERS = ["content-encoding", "content-length"];
 
-const chatFetches = new Map();   // cache + url -> {res: the network's answer (a promise), joined}
-// cache + url: the kept copy is the network's, fetched behind an open no read has waited for.
-const chatFresh = new Set();
-// To the pages: a chat's network copy is kept (oc-push.js: a page whose Open WebUI
-// will not refresh the chat, its socket down, reloads into it).
-const CHAT_FRESH = "oc-chat-fresh";
+const chatFetches = new Map();   // cache + url -> {res: the network's answer (a promise)}
 // Sign-outs so far: a read that began before one keeps nothing (its user is gone).
 let signOuts = 0;
 
@@ -873,8 +864,6 @@ async function keepChat(cache, url, res) {
   const headers = new Headers(res.headers);
   for (const h of NOT_KEPT_HEADERS) headers.delete(h);
   headers.set(KEPT_HEADER, ON);
-  const copy = await copyId(body);
-  headers.set(COPY_HEADER, copy);
   if (answered(JSON.parse(await body.text()))) headers.set(ANSWERED_HEADER, ON);
   await cache.put(url, new Response(body, { status: res.status, statusText: res.statusText, headers }));
   await withIndex(cache, async (index) => {
@@ -893,13 +882,6 @@ async function keepChat(cache, url, res) {
       total -= bytes;
     }
   });
-  return copy;
-}
-
-// A chat copy's name: the copy a page was answered and the one the network answered later are the same or not (ELI-584).
-async function copyId(blob) {
-  const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
-  return [...new Uint8Array(digest)].map((b) => b.toString(HEX).padStart(BYTE_DIGITS, "0")).join("").slice(0, HASH_HEX);
 }
 
 async function forgetChat(cache, url) {
@@ -929,41 +911,21 @@ const TASKS_READ = /^\/api\/tasks\/chat\/([0-9a-f-]+)$/;
 const NO_TASKS = '{"task_ids":[]}';
 const tasksMoot = new Set();   // cache name + chat id: opened from a kept copy that ends answered
 
-// The kept copy, told apart from the network's by nothing: it is the network's.
-function asFresh(res) {
-  const headers = new Headers(res.headers);
-  headers.delete(KEPT_HEADER);
-  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
-}
-
-async function toPages(message) {
-  for (const c of await self.clients.matchAll({ type: "window" })) c.postMessage(message);
-}
-
 // The network's copy of a chat, one request however many reads wait for it. A cache
 // that cannot take it (storage full) changes nothing for the reads: they get the
 // network's answer, and the kept copy is not taken for it.
 function fetchChat(e, req, cache, key, session) {
   let f = chatFetches.get(key);
   if (!f) {
-    // forOpen: it is the copy behind an open's kept answer; joined: a read waited for it.
-    f = { joined: false, forOpen: false };
-    const mine = f;
+    f = {};
     f.res = shared(req).then(async (res) => {
       if (session !== signOuts) return res;
       // The network answered for the chat: from now on its tasks are the network's too.
       if (!down(res)) tasksMoot.delete(key.split("\n")[0] + "\n" + new URL(req.url).pathname.split("/").pop());
       try {
-        if (keepable(res)) {
-          // Its name goes to the pages, each compares it with the copy it was answered (COPY_HEADER) and loads the
-          // network's only when it differs (ELI-584: Open WebUI 0.13.5 can skip its second read).
-          const copy = await keepChat(cache, req.url, res.clone());
-          // Only behind an open: an own read's fetch is not what the page's next read
-          // may take without asking (a reply since would be missed).
-          if (mine.forOpen && !mine.joined) chatFresh.add(key);
-          await toPages({ type: CHAT_FRESH, path: new URL(req.url).pathname, copy });
+        if (keepable(res)) await keepChat(cache, req.url, res.clone());
         // Deleted, or no longer this user's: not opened from the kept copy again.
-        } else if (!down(res) && !res.redirected) await forgetChat(cache, req.url);
+        else if (!down(res) && !res.redirected) await forgetChat(cache, req.url);
       } catch (_) {}
       return res;
     }, () => null).finally(() => chatFetches.delete(key));
@@ -973,14 +935,9 @@ function fetchChat(e, req, cache, key, session) {
   return f;
 }
 
-// Open WebUI's read of a chat comes as one of three (oc-push.js tells them apart):
-// - an open (OPEN_READ: its first read after the page went to the chat): the kept
-//   copy at once, the network's fetched behind it;
-// - any other read (its refresh once it joined the chat's room, a reload of the
-//   chat): the network's copy, the one being fetched if it is on its way, or the one
-//   fetched behind the open if it came first (no second download);
-// - the page script's own (OWN_READ): the kept copy if there is one, or the network's
-//   with OWN_FRESH (the chat's folder before a mute); it changes nothing.
+// Open WebUI's read of a chat (its open, its refresh once it joined the chat's room,
+// a reload) is the network's; the page script's own (OWN_READ, the chat's folder) may
+// take the kept copy, or the network's with OWN_FRESH (the folder before a mute).
 // A chat read with no network (or the server down) and no copy kept here: an error Open
 // WebUI handles as before (it goes home), marked so that the page script knows why.
 const NOT_SAVED_HEADER = "x-oc-not-saved";   // oc-push.js
@@ -994,31 +951,19 @@ async function chatRead(e, req, name, session) {
   const cache = await caches.open(name);
   const key = name + "\n" + req.url;
   const saved = (await cache.match(req.url)) ?? null;
-  // A copy an older worker kept (offline open) has no mark: not opened from.
-  const kept = saved?.headers.has(KEPT_HEADER) ? saved : null;
   const own = req.headers.get(OWN_READ);
-  // The network's copy. When it does not come (no network, the server down), the
-  // copy kept: Open WebUI empties the chat and goes home on a failed read. A copy
-  // an older worker kept is used, as offline open did, when the network says
-  // nothing for LIE_FI_MS; a kept chat is on screen already (marked) while it waits.
-  const waited = async (f) => {
-    if (!own) f.joined = true;
-    const late = saved && !kept ? after(LIE_FI_MS).then(() => saved) : never;
-    const res = await Promise.race([f.res.then((r) => r?.clone()), late]);
-    return down(res) ? saved || notSaved(res) : res;
-  };
-  if (own) return own !== OWN_FRESH && saved ? saved : waited(fetchChat(e, req, cache, key, session));
-  if (req.headers.has(OPEN_READ)) {
-    chatFresh.delete(key);
-    // Not kept: the network's (the copy on its way, if the page script's own read asked first).
-    if (!kept) return waited(fetchChat(e, req, cache, key, session));
-    fetchChat(e, req, cache, key, session).forOpen = true;
-    if (kept.headers.has(ANSWERED_HEADER)) tasksMoot.add(name + "\n" + new URL(req.url).pathname.split("/").pop());
-    e.waitUntil(withIndex(cache, (index) => { if (index[req.url]) index[req.url][1] = Date.now(); }));
-    return kept;
+  if (own && own !== OWN_FRESH && saved) return saved;
+  // The network's copy, however long it takes. When it does not come (no network, the
+  // server down), the copy kept: Open WebUI empties the chat and goes home on a failed read.
+  const res = await fetchChat(e, req, cache, key, session).res.then((r) => r?.clone());
+  if (!down(res)) return res;
+  if (!saved) return notSaved(res);
+  // An open from the kept copy that ends with a finished reply: its running tasks are none (TASKS_READ).
+  if (!own && req.headers.has(OPEN_READ) && saved.headers.has(ANSWERED_HEADER)) {
+    tasksMoot.add(name + "\n" + new URL(req.url).pathname.split("/").pop());
   }
-  if (!chatFetches.has(key) && kept && chatFresh.delete(key)) return asFresh(kept);
-  return waited(fetchChat(e, req, cache, key, session));
+  e.waitUntil(withIndex(cache, (index) => { if (index[req.url]) index[req.url][1] = Date.now(); }));
+  return saved;
 }
 
 // A sign-out: nothing of that user's stays on the device, and a read on its way
@@ -1027,7 +972,6 @@ async function signedOut() {
   signOuts++;
   apiCache = "";
   chatFetches.clear();
-  chatFresh.clear();
   tasksMoot.clear();
   await Promise.all([revokePush(), dropCaches((n) => n.startsWith(API_PREFIX))]);
 }
@@ -1091,7 +1035,7 @@ self.addEventListener("fetch", (e) => {
     // A chat with no copy here and no network: marked as such (chatRead's notSaved).
     const chat = CHAT_READ.test(path) && !url.search;
     const read = (name, onFresh) => (fresh
-      ? freshFirst(e, req, name, req.url, LIE_FI_MS, onFresh)
+      ? freshFirst(e, req, name, req.url, chat ? null : LIE_FI_MS, onFresh)
       : savedFirst(e, req, name, req.url, onFresh)).then((res) => (chat && res.type === ERROR ? notSaved() : res));
     // Public reads (/api/config, /api/version) go with the app; a user's in their own
     // cache, unless they signed out meanwhile.
