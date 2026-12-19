@@ -2257,13 +2257,14 @@ def test_another_user_on_the_same_browser_never_sees_the_first_users_chats(owui,
         warm(page, a_chat)
         page.get_by_text(a_title).first.wait_for(timeout=WAIT_MS)
         a_caches = page.evaluate("() => caches.keys().then((ks) => ks.filter((k) => k.startsWith('oc-api-')))")
-        assert len(a_caches) == 1, a_caches
+        assert any(k.startswith("oc-api-session-") for k in a_caches), a_caches
+        assert any(not k.startswith("oc-api-session-") for k in a_caches), a_caches
         # B signs in on this browser (Open WebUI keeps the token in localStorage).
         page.evaluate("(t) => localStorage.setItem('token', t)", b_token)
         page.goto(BASE + "/")
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        settled(page, """(a) => caches.keys().then((ks) => !ks.includes(a)
-            && ks.some((k) => k.startsWith('oc-api-')))""", a_caches[0])
+        settled(page, """(a) => caches.keys().then((ks) => a.every(k => !ks.includes(k))
+            && ks.some((k) => k.startsWith('oc-api-')))""", a_caches)
         # B asks for A's chat by its address, as Open WebUI would: the server's answer, never A's kept copy.
         got = page.evaluate("""([c, t]) => fetch('/api/v1/chats/' + c, {headers: {authorization: 'Bearer ' + t}})
             .then(async (r) => ({status: r.status, kept: r.headers.get('x-oc-kept'), body: await r.text()}))""",
@@ -2358,13 +2359,21 @@ def warm_kept(page, chat):
         return false; })""")
 
 
-def kept_then_fresh(page, gate, old, new):
-    """The chat shows `old` (the kept copy) while the network has nothing, marked and read-only;
-    once the network's copy comes, `new`, unmarked and writable."""
-    page.get_by_text(old).first.wait_for(timeout=WAIT_MS)
-    page.locator(UPDATING_PILL).wait_for(timeout=WAIT_MS)
-    page.wait_for_function(COMPOSER_LOCKED, timeout=WAIT_MS)
-    assert page.get_by_text(new).count() == 0
+# ELI-651: whether the page ever drew the chat without the reply that came in while it was away (`old` on screen, `new`
+# not), or ever showed "Updating…": a chat open is the network's copy, never a kept one first.
+STALE_WATCH = """([old, newer]) => { window.__ocStale = false; window.__ocUpdating = false;
+  new MutationObserver(() => {
+    const text = document.body?.innerText || '';
+    if (text.includes(old) && !text.includes(newer)) window.__ocStale = true;
+    if (document.getElementById('oc-updating')) window.__ocUpdating = true;
+  }).observe(document.documentElement, {childList: true, subtree: true, characterData: true}); }"""
+
+
+def network_copy_only(page, gate, chat, old, new):
+    """The open is waiting for the network (its read held at the gate), or was answered from the kept copy (the old
+    worker): either way decided. Then the network answers: `new` on screen, and the chat was never drawn stale."""
+    page.wait_for_function("""(c) => { const k = window.ocPushKept; return !!k && (k.kept.includes(c) || k.reading[c] > 0); }""",
+                           arg=chat, timeout=WAIT_MS)
     note("gate", "released")
     gate.set()
     try:
@@ -2373,15 +2382,17 @@ def kept_then_fresh(page, gate, old, new):
         print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(),
               "| old shown:", page.get_by_text(old).count())
         raise
-    page.locator(UPDATING_PILL).wait_for(state="detached", timeout=WAIT_MS)
-    page.wait_for_function(f"() => !({COMPOSER_LOCKED})()", timeout=WAIT_MS)
+    stale, updating = page.evaluate("() => [window.__ocStale, window.__ocUpdating]")
+    assert not stale, f"the chat was drawn without {new!r} first (the kept copy)"
+    assert not updating, "'Updating…' was shown: the chat was opened from the kept copy"
+
 
 
 @needs_chats
-def test_a_chat_opened_before_shows_at_once_and_the_fresh_copy_replaces_it(owui, pw):
-    """Opened again with the network slow, a chat shows the copy kept of it at once, with
-    "Updating…" and the message box locked; Open WebUI's own refresh then puts the network's copy
-    in its place. The same from a notification's tap while another chat is open. Its own browser."""
+def test_a_chat_opened_before_opens_with_the_networks_copy_never_the_kept_one(owui, pw):
+    """ELI-651: opened again with the network slow (a long chat on a phone), a chat that got a reply while it was away
+    is drawn from the network's copy, never first from the copy kept of it (which lacks that reply) and then replaced.
+    The same from a notification's tap while another chat is open. Its own browser."""
     tag = uuid.uuid4().hex[:6]
     chat, answer = new_chat(owui, "stub", "Chat Kept " + tag)
     other, _ = new_chat(owui, "stub", "Chat Other " + tag)
@@ -2391,22 +2402,24 @@ def test_a_chat_opened_before_shows_at_once_and_the_fresh_copy_replaces_it(owui,
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         warm_kept(page, chat)
+        ctx.add_init_script(f"({STALE_WATCH})({json.dumps(['Kept reply ' + tag, 'Fresh reply ' + tag])})")
         say(owui, chat, answer, "Fresh reply " + tag)   # came in while the chat was closed
         gate, undo = slow_network(ctx, owui, chat)
         try:
             page.reload()
-            kept_then_fresh(page, gate, "Kept reply " + tag, "Fresh reply " + tag)
+            network_copy_only(page, gate, chat, "Kept reply " + tag, "Fresh reply " + tag)
         finally:
             undo()
         # Another chat open; a notification for this one, a newer reply on the server.
         page.goto(f"{BASE}/c/{other}")
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
         say(owui, chat, answer, "Newest reply " + tag)
+        page.evaluate(f"({STALE_WATCH})({json.dumps(['Fresh reply ' + tag, 'Newest reply ' + tag])})")
         gate, undo = slow_network(ctx, owui, chat)
         try:
             tap(page, "", {"chat_id": chat, "url": f"/c/{chat}"})
             page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=chat, timeout=WAIT_MS)
-            kept_then_fresh(page, gate, "Fresh reply " + tag, "Newest reply " + tag)
+            network_copy_only(page, gate, chat, "Fresh reply " + tag, "Newest reply " + tag)
         finally:
             undo()
     finally:
@@ -2807,34 +2820,11 @@ def test_the_bell_is_in_a_folders_chat_tab_for_that_tabs_chat(owui, pw):
         ctx.close()
 
 
-@needs_chats
-def test_the_kept_chat_is_replaced_even_with_no_socket(owui, pw):
-    """Open WebUI's socket never comes up (it refreshes a chat only when it joins the chat's
-    room): once the network's copy is in, the page reloads into it, unmarked and writable."""
-    tag = uuid.uuid4().hex[:6]
-    chat, answer = new_chat(owui, "stub", "Chat No Socket " + tag)
-    say(owui, chat, answer, "Kept reply " + tag)
-    ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
-    try:
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        warm_kept(page, chat)
-        say(owui, chat, answer, "Fresh reply " + tag)
-        ctx.route_web_socket("**/ws/socket.io/**", lambda ws: None)   # connects, the server never speaks
-        gate, undo = slow_network(ctx, owui, chat)
-        try:
-            page.reload()
-            kept_then_fresh(page, gate, "Kept reply " + tag, "Fresh reply " + tag)
-        finally:
-            undo()
-    finally:
-        ctx.close()
-
 
 @needs_chats
 def test_an_unsent_reply_waiting_for_a_kept_chat_stays_if_the_page_goes_elsewhere(owui, pw):
-    """A reply that could not be sent waits for the message box of its chat (locked while the
-    chat is its kept copy). The page goes to another chat meanwhile: the reply is not put in
+    """A reply that could not be sent waits for the message box of its chat (not drawn while the
+    chat's read waits for a slow network). The page goes to another chat meanwhile: the reply is not put in
     that chat's box, and it stays kept on the device."""
     tag = uuid.uuid4().hex[:6]
     chat, _ = new_chat(owui, "stub", "Chat Unsent " + tag)
@@ -2853,7 +2843,8 @@ def test_an_unsent_reply_waiting_for_a_kept_chat_stays_if_the_page_goes_elsewher
             text = "unsent " + tag
             tap(page, "reply", {"chat_id": chat, "url": f"/c/{chat}", "fn": "web_push"}, text)
             page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=chat, timeout=WAIT_MS)
-            page.locator(UPDATING_PILL).wait_for(timeout=WAIT_MS)   # the box locked: the reply waits
+            # The chat's read held at the gate: no box yet, the reply waits for it.
+            page.wait_for_function("(c) => window.ocPushKept?.reading[c] > 0", arg=chat, timeout=WAIT_MS)
             tap(page, "", {"chat_id": other, "url": f"/c/{other}"})   # elsewhere, in the app
             page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=other, timeout=WAIT_MS)
             page.wait_for_function("() => !!window.ocPushReply", timeout=WAIT_MS)
@@ -3330,40 +3321,6 @@ def test_a_draft_outlives_a_socket_reconnect(owui, pw):
     finally:
         ctx.close()
 
-
-@needs_chats
-def test_a_draft_outlives_the_reload_into_a_kept_chats_fresh_copy(owui, pw):
-    """The page script's own reload (oc-push.js CHAT_FRESH): the chat was drawn from the copy kept on
-    the device while Open WebUI's socket is down (a phone's network change), and the page reloads
-    into the network's copy once it is in. No reload by the person: the draft must be in the box after it."""
-    tag = uuid.uuid4().hex[:6]
-    chat, answer = new_chat(owui, "stub", "Chat Draft Fresh " + tag)
-    say(owui, chat, answer, "Kept reply " + tag)
-    text = "a draft before the network changed"
-    ctx = chrome(pw)
-    try:
-        page = signed_in(ctx, owui)
-        warm_kept(page, chat)
-        type_draft(page, chat, text)
-        say(owui, chat, answer, "Fresh reply " + tag)
-        ctx.route_web_socket("**/ws/socket.io/**", lambda ws: None)   # connects, the server never speaks
-        gate, undo = slow_network(ctx, owui, chat)
-        try:
-            page.reload()
-            page.get_by_text("Kept reply " + tag).first.wait_for(timeout=WAIT_MS)
-            with page.expect_event("load", timeout=WAIT_MS):   # the page script's reload into the fresh copy
-                gate.set()
-            page.get_by_text("Fresh reply " + tag).first.wait_for(timeout=WAIT_MS)
-        finally:
-            undo()
-        try:
-            page.wait_for_function(f"() => ({BOX_TEXT})().includes({json.dumps(text)})", timeout=WAIT_MS)
-        except Exception:
-            shot(page, "draft-after-fresh-reload")   # an old build: the empty box
-            raise AssertionError("draft not back: " + json.dumps(page.evaluate(DRAFT_STATE)))
-        shot(page, "draft-after-fresh-reload")
-    finally:
-        ctx.close()
 
 
 def test_a_sent_draft_is_not_put_back(owui, browser):

@@ -14,7 +14,7 @@ const NOT_SAVED_HEADER = "x-oc-not-saved";   // oc-sw.js
 const PILL = "oc-not-saved";   // oc-push.js NOT_SAVED_PILL
 const ORIGIN = "https://chat.example";
 
-function page() {
+function page(why = "1") {
   const local = new Map([["token", "user-token"]]), session = new Map(), pills = new Map();
   const location = {
     pathname: "/c/" + CHAT, search: "", hash: "", origin: ORIGIN,
@@ -35,7 +35,7 @@ function page() {
   };
   // Offline: the worker answers the chat's read with its "not saved here" error.
   const fetch = async (url) => (String(url).endsWith("/api/v1/chats/" + CHAT)
-    ? new Response("{}", { status: 503, headers: { [NOT_SAVED_HEADER]: "1" } })
+    ? new Response("{}", { status: 503, headers: { [NOT_SAVED_HEADER]: why } })
     : new Response("{}", { status: 200 }));
   const history = {
     state: null,
@@ -99,4 +99,18 @@ test("a parked chat is left by the person's own navigation", async () => {
   assert.ok(!p.pills.has(PILL));
   p.history.pushState(null, "", "/");   // a new chat: home, not put back
   assert.equal(p.location.pathname, "/");
+});
+
+// ELI-651: a cookie session offline: the worker cannot verify whose chat it kept, and refuses it (x-oc-not-saved: verify).
+test("a chat the worker could not verify offline (a cookie session): the pill says in plain words it needs a connection", async () => {
+  const p = page("verify");
+  await openNotSaved(p);
+  const text = p.pills.get(PILL).textContent;
+  assert.match(text, /needs a connection/);
+  assert.doesNotMatch(text, /503|saved on this device/);
+});
+test("a chat not kept on this device at all: the pill says so, as before", async () => {
+  const p = page();
+  await openNotSaved(p);
+  assert.match(p.pills.get(PILL).textContent, /isn't saved on this device/);
 });
