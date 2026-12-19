@@ -847,7 +847,7 @@ for (const auth of [null, TOKEN_A]) {
     assert.equal(w.net.count(chatUrl(CHAT)), 1);
   });
 
-  test(mode+" worker eviction: same still-open tab must reverify before offline use",async()=>{
+  if (!auth) test(mode+" worker eviction: same still-open tab must reverify before offline use",async()=>{
     const w=worker();
     await seedPrivate(w,auth);
     const next=worker({storage:w.caches});
@@ -861,3 +861,48 @@ for (const auth of [null, TOKEN_A]) {
     assert.equal(await text(await until(privateRead(next,auth),()=>fail502(next))),"private A");
   });
 }
+
+// ELI-651 (manager, 12-19): offline open must keep working. With a bearer token the token is the credential: the chats kept
+// for it are named by its hash, so a reload while offline (a new client) and a worker the browser stopped and started again
+// (a phone does that after about 30 s idle) still open them; another token never does, and a sign-out removes them.
+test("bearer offline: a reload while offline (a new client) opens the kept chat", async () => {
+  const w = worker();
+  await seedPrivate(w, TOKEN_A);
+  w.authn.offline = true;
+  const res = await until(privateRead(w, TOKEN_A, { client: "reloaded-page" }), () => w.net.fail(chatUrl(CHAT)));
+  assert.equal(res.status, OK);
+  assert.equal(await text(res), "private A");
+});
+test("bearer offline: after the browser stopped the worker, the same token opens the kept chat", async () => {
+  const w = worker();
+  await seedPrivate(w, TOKEN_A);
+  const next = worker({ storage: w.caches });
+  next.authn.offline = true;
+  const res = await until(privateRead(next, TOKEN_A, { client: "reloaded-page" }), () => next.net.fail(chatUrl(CHAT)));
+  assert.equal(res.status, OK);
+  assert.equal(await text(res), "private A");
+  // Back online and verified as the same user: still the same kept chats, nothing dropped.
+  next.authn.offline = false;
+  const online = privateRead(next, TOKEN_A);
+  await online.decided;
+  next.net.answer(chatUrl(CHAT), chat(CHAT, "private A newer"));
+  assert.equal(await text(online), "private A newer");
+});
+test("bearer offline: another token never opens the first token's kept chat, live or after a restart", async () => {
+  const w = worker();
+  await seedPrivate(w, TOKEN_A);
+  w.authn.offline = true;
+  await noPrivate(await until(privateRead(w, TOKEN_B, { client: "other" }), () => w.net.fail(chatUrl(CHAT))));
+  const next = worker({ storage: w.caches });
+  next.authn.offline = true;
+  await noPrivate(await until(privateRead(next, TOKEN_B, { client: "other" }), () => next.net.fail(chatUrl(CHAT))));
+});
+test("bearer offline: a sign-out removes the kept chats, also for a worker started after it", async () => {
+  const w = worker();
+  await seedPrivate(w, TOKEN_A);
+  w.read(logoutPath, { method: "POST" });
+  await w.settled();
+  const next = worker({ storage: w.caches });
+  next.authn.offline = true;
+  await noPrivate(await until(privateRead(next, TOKEN_A, { client: "reloaded-page" }), () => next.net.fail(chatUrl(CHAT))));
+});
