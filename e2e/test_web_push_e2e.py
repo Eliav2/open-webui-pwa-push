@@ -226,8 +226,27 @@ def behind(ctx, page):
             page.wait_for_function("() => !document.hasFocus()", timeout=WAIT_MS)
         finally:
             s.detach()
+        worker_sees(ctx, focused=False)
     front()
     return front
+
+
+def worker_sees(ctx, focused):
+    """Waits until the service worker's own view of the window clients (what its push handler reads, web/oc-sw.js: a client that is
+    focused and visible) says Open WebUI is in front (focused=True) or not. The page's document.hasFocus() can change before the
+    worker's clients do (ELI-611): a push in between was judged on the old view."""
+    check = ("async (want) => { const w = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });"
+             " return w.some((c) => c.focused && c.visibilityState === 'visible') === want; }")
+    end = time.time() + WAIT_MS / 1000
+    while time.time() < end:
+        for sw in ctx.service_workers:
+            try:
+                if sw.evaluate(check, focused):
+                    return
+            except PlaywrightError:
+                pass                     # a worker being replaced: ask the next one / again
+        time.sleep(STATE_POLL_S)        # a poll of a state the worker holds, as settled() does for the page
+    raise AssertionError(f"the service worker never saw Open WebUI {'in front' if focused else 'behind'}")
 
 
 STATE_POLL_S = 0.3   # a poll of a state the page holds, never a wait for time
