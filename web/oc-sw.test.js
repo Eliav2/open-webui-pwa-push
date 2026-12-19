@@ -89,7 +89,7 @@ function worker({ site = {}, stores = new Map() } = {}) {
   // A notification event as Chrome sends it; resolves once the worker is done with it.
   async function fire(type, n, extra = {}) {
     const work = [];
-    listeners[type]({ notification: n, action: "", ...extra, waitUntil: (pr) => work.push(pr) });
+    listeners[type]({ notification: n, action: "", ...extra, respondWith: (pr) => work.push(pr), waitUntil: (pr) => work.push(pr) });
     await Promise.allSettled(work);
   }
   // A swipe: Android removes the notification, then Chrome fires notificationclose.

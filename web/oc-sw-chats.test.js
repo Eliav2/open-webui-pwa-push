@@ -119,6 +119,7 @@ function worker({ chats = "1", offline = "1", fastClock = false, storage = cache
         return Promise.resolve(new SiteResponse("{}"));
       if (url.pathname !== "/api/v1/auths/") return net.fetch(input, init);
       authn.checks = (authn.checks || 0) + 1;
+      if (authn.delay) return authn.delay();
       if (authn.offline) return Promise.reject(new TypeError("offline"));
       const token = new Headers(init?.headers || input.headers).get("authorization");
       const id = token === TOKEN_B ? "B" : authn.user;
@@ -826,6 +827,24 @@ for (const auth of [null, TOKEN_A]) {
     await seedPrivate(w,auth);
     w.authn.offline=true;
     assert.equal(await text(await until(privateRead(w,auth),()=>fail502(w))),"private A");
+  });
+
+  test(mode+" late verification cannot rebind after signout settles", async () => {
+    const w = worker();
+    await seedPrivate(w, auth);
+    let release;
+    w.authn.delay = () => new Promise(resolve => { release = resolve; reached(); });
+    const late = privateRead(w, auth);
+    await turnsUntil(() => !!release);
+    const logout = transition(w, logoutPath, auth);
+    w.net.answer(logoutPath, "{}");
+    await logout;
+    w.authn.delay = null;
+    release(new SiteResponse(JSON.stringify({id:"A"})));
+    await noPrivate(await until(late, () => w.net.answer(chatUrl(CHAT), chat(CHAT,"private A"))));
+    w.authn.offline = true;
+    await noPrivate(await until(privateRead(w, auth), () => fail502(w)));
+    assert.equal(w.net.count(chatUrl(CHAT)), 1);
   });
 
   test(mode+" worker eviction: same still-open tab must reverify before offline use",async()=>{

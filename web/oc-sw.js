@@ -920,8 +920,8 @@ const tasksMoot = new Set();   // current generation, by chat id: opened from a 
 const CHAT_PREFIX = API_PREFIX + "session-";
 const OMIT = "omit", WHO = "/api/v1/auths/", ABORT = "AbortError", ID_TYPE = "string";
 const ACCOUNT_CHANGE = /^\/api\/v1\/auths\/(?:signin|signup|signout)\/?$/;
-let chatEpoch = 0, activeChatSession = null;
-const live = (session, req) => session === activeChatSession && !req.signal?.aborted;
+let chatEpoch = 0, activeChatSession = null, authTransitions = 0;
+const live = (session, req) => !authTransitions && session === activeChatSession && !req.signal?.aborted;
 function invalidateChats() {
   chatEpoch++;
   const previous = activeChatSession;
@@ -959,11 +959,12 @@ async function principal(req) {
 }
 
 async function verifiedChatSession(e) {
+  if (authTransitions) return null;
   const req = e.request, epoch = chatEpoch;
   const bearer = req.headers.get("authorization");
   const auth = bearer ? await authKey(bearer) : null;
   const id = await principal(req);
-  if (epoch !== chatEpoch || req.signal?.aborted) return null;
+  if (authTransitions || epoch !== chatEpoch || req.signal?.aborted) return null;
   const previous = activeChatSession;
   if (id === undefined && previous && previous.auth !== auth) {
     await invalidateChats();
@@ -1079,13 +1080,35 @@ async function signedOut() {
   await Promise.all([invalidateChats(), revokePush(), dropCaches((n) => n.startsWith(API_PREFIX))]);
 }
 
+// Sign-out starts before the server revokes the cookie. Block every client
+// synchronously, and observe the actual request exactly once (never retry a
+// mutation). Each settlement fences late verification, including a failed
+// sign-in concurrent with sign-out. Only the last settlement reopens reads.
+async function changeAccount(req, logout) {
+  authTransitions++;
+  const cleanup = logout ? signedOut() : invalidateChats();
+  const cleaned = Promise.allSettled([cleanup]);
+  try {
+    return await fetch(req);
+  } finally {
+    try {
+      await Promise.allSettled([cleaned, invalidateChats()]);
+    } finally {
+      authTransitions--;
+    }
+  }
+}
+
 self.addEventListener("fetch", (e) => {
   const req = e.request;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   const path = url.pathname;
-  if (path === SIGNOUT_PATH) { e.waitUntil(signedOut()); return; }
-  if (ACCOUNT_CHANGE.test(path)) e.waitUntil(invalidateChats());
+  if (ACCOUNT_CHANGE.test(path)) {
+    const logout = path === SIGNOUT_PATH || path === SIGNOUT_PATH + "/";
+    e.respondWith(changeAccount(req, logout));
+    return;
+  }
   if (!OFFLINE) {
     // Turned off: a cache the previous worker still wrote after this one's
     // activate (its requests on their way) goes on the next page load.
@@ -1093,6 +1116,10 @@ self.addEventListener("fetch", (e) => {
     return;
   }
   if (req.method !== GET) return;
+  if (authTransitions && path.startsWith("/api/") && !publicRead(path)) {
+    e.respondWith(Promise.resolve(notSaved()));
+    return;
+  }
   // A page can discover a cookie switch or a denial between chat opens.
   // Never use the public shell or a previous user response for this check.
   if (path === WHO && !req.headers.has("authorization")) {
