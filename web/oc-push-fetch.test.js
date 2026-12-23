@@ -11,12 +11,11 @@ const settle = () => new Promise(setImmediate);
 // A page whose browser fetch logs, with this script's wrapper put in as oc-push.js does (over the one it finds).
 function page() {
   const log = [];
-  const sandbox = { Set, Promise, Object, Response, AbortSignal, fetch: async (u) => { log.push("net " + u); return new Response("ok"); } };
+  const sandbox = { Set, Promise, Object, Response, String, fetch: async (u) => { log.push("net " + (u.url || u)); return new Response("ok"); } };
   sandbox.window = sandbox;
   const browsers = sandbox.fetch;
   vm.runInNewContext(GATE, sandbox);
-  const start = sandbox.fetch;
-  sandbox.fetch = function (u, init) { log.push("ours " + u); return start.call(this, u, init); };
+  sandbox.ocFetchLayer((inner) => function (u, init) { log.push("ours " + (u.url || u)); return inner.call(this, u, init); });
   log.length = 0;
   return { sandbox, log, browsers, asked: async (u) => { log.length = 0; await sandbox.fetch(u); return [...log]; } };
 }
@@ -51,6 +50,30 @@ test("built on this script's, but waits for something first: found out, no loop"
   assert.equal(p.sandbox.fetch, slow);
   assert.deepEqual(await p.asked("/x"), ["ours /x", "net /x"]);
 });
+
+// What another script's fetch may do with an address it does not expect, each built on this script's or on the browser's.
+const OTHERS = {
+  "looks at the signal first": (inner) => async (u, init) => { if (init?.signal?.aborted) throw init.signal.reason; return inner(u, init); },
+  "makes a Request of it": (inner) => async (u, init) => inner(new Request(new URL(u.url || u, "https://chat.example/"), init)),
+  "refuses other schemes": (inner) => async (u, init) => { if (/^(?!https?:)\w+:/.test(u)) throw new TypeError("scheme"); return inner(u, init); },
+  "gives other schemes to the browser's": (inner, browsers) => async (u, init) => (/^(?!https?:)\w+:/.test(u) ? browsers(u, init) : inner(u, init)),
+};
+for (const [what, make] of Object.entries(OTHERS)) {
+  for (const late of [false, true]) {
+    const waits = (f) => (late ? async (u, init) => { await settle(); return f(u, init); } : f);
+    test(`one that ${what}${late ? ", after a wait" : ""}: ours is asked, the network once, no loop`, async () => {
+      for (const base of ["ours", "browsers"]) {
+        const p = page();
+        p.sandbox.fetch = waits(make(base === "ours" ? p.sandbox.fetch.bind(p.sandbox) : p.browsers, p.browsers));
+        for (let i = 0; i < 4; i++) await settle();
+        const log = await p.asked("/x");
+        assert.ok(log.some((l) => l.startsWith("ours ")), base + ": " + log);
+        assert.equal(log.filter((l) => l.startsWith("net ")).length, 1, base + ": " + log);
+        assert.ok(log.length <= 3, base + ": " + log);   // at worst through ours twice
+      }
+    });
+  }
+}
 
 test("two put in at once, and the browser's own put back: this script's stays", async () => {
   const p = page();

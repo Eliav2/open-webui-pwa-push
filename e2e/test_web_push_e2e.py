@@ -4575,6 +4575,233 @@ def test_a_tab_left_open_sends_nothing_once_another_account_is_signed_in(owui, p
         ctx.close()
 
 
+HOLD_KEPT_READ = """(chat) => { const f = window.fetch;   // what the outbox asks before it stores a text sent offline
+    const go = new Promise((ok) => { window.ocE2eGo = ok; });
+    window.fetch = async function (input, init) {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+        if (url.pathname === '/api/v1/chats/' + chat && new Headers(init?.headers).get('x-oc-own') === '1') {
+            window.ocE2eHeld = true; await go; }
+        return f.call(this, input, init); }; }"""
+
+
+@needs_offline
+@pytest.mark.parametrize("way", ["fails_late", "sent_offline"])
+def test_a_message_is_kept_for_the_account_that_wrote_it_whoever_is_signed_in_when_it_is_stored(owui, pw, way):
+    """ELI-713: the first account sends; before the text is stored (the send still has no answer, or the chat's kept copy is
+    still being read) another account signs in on the page. The text is the first account's: stored so,
+    not shown to the other one, not sent by it."""
+    chat, _ = new_chat(owui, "stub", "Chat Whose " + uuid.uuid4().hex[:6])
+    me = api("/api/v1/auths/", token=owui)["id"]
+    b_token, _ = plain_account()
+    cred = SIGNED_IN[b_token]["cred"]
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    held = []
+    try:
+        warm(page, chat)
+        with sends_go(ctx, held.append):
+            if way == "sent_offline":
+                ctx.set_offline(True)
+                page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
+                page.evaluate(HOLD_KEPT_READ, chat)
+                send(page, "text of the first one")
+                until(page, "the kept copy was not read", lambda: page.evaluate("() => !!window.ocE2eHeld"))
+                ctx.set_offline(False)
+            else:
+                send(page, "text of the first one")
+                until(page, "nothing was sent", lambda: held)
+            before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
+            assert page.evaluate(SIGN_IN_AGAIN, {k: cred[k] for k in ("email", "password")}) == 200
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)   # the page has asked who is signed in now
+            if way == "sent_offline":
+                page.evaluate("() => window.ocE2eGo()")
+            else:
+                held[0].abort(SEND_FAILED_ON_NETWORK)
+            until(page, "the text was not stored", lambda: page.evaluate(STORED_OWNERS))
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert page.evaluate(STORED_OWNERS) == [["text of the first one", me]]
+            assert page.locator(OUTBOX_ITEM).count() == 0 and page.locator("#oc-outbox-elsewhere").count() == 0
+            assert len(held) == (0 if way == "sent_offline" else 1), [r.request.url for r in held]
+        assert user_texts(owui, chat) == ["hi"]
+    finally:
+        ctx.close()
+
+
+AT_THE_LAST_FRAME = """([text, what]) => { const f = window.requestAnimationFrame;   // the box holds the text, not clicked yet
+    window.requestAnimationFrame = (cb) => f.call(window, (t) => {
+        const box = document.getElementById('chat-input');
+        const del = [...document.querySelectorAll('#oc-outbox .oc-outbox-item button')].find((b) => b.textContent === 'Delete');
+        if (!window.ocE2eDone && del && box?.innerText.trim() === text) {
+            window.ocE2eDone = true;
+            if (what === 'delete') del.click(); else box.editor.commands.insertContentAt(box.editor.state.doc.content.size - 1, ' and mine');
+        }
+        cb(t); }); }"""
+
+
+@needs_offline
+@pytest.mark.parametrize("what", ["delete_while_read", "edit_while_read", "delete_at_the_last_frame", "typed_at_the_last_frame"])
+def test_a_waiting_message_changed_just_before_it_goes_is_sent_as_it_is_now(owui, pw, what):
+    """ELI-713: back online, the person deletes or edits the waiting message while the outbox still reads the chat, or in the
+    last frames before its click, or types in the box then. Deleted: never sent. Edited: the new text goes, once. Typed: what
+    is in the box is not the message, so nothing is sent with it, and what was typed stays."""
+    chat, _ = new_chat(owui, "stub", "Chat Changed " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    held, hold = [], [what.endswith("while_read")]
+    def read(route):
+        if hold[0] and route.request.method == "GET":
+            return held.append(route)
+        route.fallback()
+    try:
+        queued_offline(ctx, page, chat, "taken back")
+        ctx.route("**/api/v1/chats/" + chat, read)
+        if not hold[0]:
+            page.evaluate(AT_THE_LAST_FRAME, ["taken back", what.split("_")[0]])
+        with sends_go(ctx, lambda r: r.fallback()) as tries:
+            ctx.set_offline(False)
+            if hold[0]:
+                until(page, "the chat was not read", lambda: held)
+                page.locator(OUTBOX_ITEM).get_by_role("button", name="Delete" if what.startswith("delete") else "Edit").click()
+                if what.startswith("edit"):
+                    page.wait_for_function("() => document.getElementById('chat-input').innerText.trim() === 'taken back'", timeout=WAIT_MS)
+                    page.keyboard.type(" and changed")
+                    page.keyboard.press("Enter")
+                hold[0] = False
+                for r in held:
+                    r.fallback()
+            else:
+                until(page, "the box never held the text", lambda: page.evaluate("() => !!window.ocE2eDone"))
+            if what.startswith("edit"):
+                wait_user_texts_pumped(page, owui, chat, ["hi", "taken back and changed"])
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            if what.startswith("typed"):
+                assert tries == [] and user_texts(owui, chat) == ["hi"]
+                assert page.evaluate(BOX_TEXT).strip() == "and mine" and page.evaluate(STORED_TEXTS) == ["taken back"]
+                page.locator("#chat-input").click()
+                page.keyboard.press("Control+a")
+                page.keyboard.press("Delete")   # the box is free again: now it goes
+                wait_user_texts_pumped(page, owui, chat, ["hi", "taken back"])
+                page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert user_texts(owui, chat) == {"d": ["hi"], "e": ["hi", "taken back and changed"], "t": ["hi", "taken back"]}[what[0]]
+            assert len(tries) == (0 if what.startswith("delete") else 1), tries
+            assert page.evaluate(STORED_TEXTS) == [] and page.evaluate(BOX_TEXT).strip() == ""
+    finally:
+        ctx.close()
+
+
+@needs_offline
+@pytest.mark.parametrize("how", ["enter", "button", "enter_and_it_fails"])
+def test_a_restored_draft_does_not_come_back_once_it_is_sent(owui, pw, how):
+    """ELI-713: a draft put back in the box after a load, sent as it is (Enter, or the button): the box stays empty and no copy
+    is left, also when the send fails and the message waits and goes by itself."""
+    chat, _ = new_chat(owui, "stub", "Chat Draft Back " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    fail = [how == "enter_and_it_fails"]
+    def once(route):
+        if fail[0]:
+            fail[0] = False
+            return route.abort(SEND_FAILED_ON_NETWORK)
+        route.fallback()
+    try:
+        warm(page, chat)
+        type_draft(page, chat, "a draft from before")
+        page.goto("about:blank")
+        page.goto(f"{BASE}/c/{chat}")
+        page.wait_for_function("() => document.getElementById('chat-input')?.innerText.trim() === 'a draft from before'", timeout=WAIT_MS)
+        page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)
+        with sends_go(ctx, once):
+            page.locator("#chat-input").focus()
+            if how == "button":
+                page.locator("#send-message-button").click()
+            else:
+                page.keyboard.press("Enter")
+            wait_user_texts_pumped(page, owui, chat, ["hi", "a draft from before"])
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert page.evaluate(BOX_TEXT).strip() == "" and page.evaluate(DRAFT_COPIES) == []
+        assert user_texts(owui, chat) == ["hi", "a draft from before"] and page.evaluate(STORED_TEXTS) == []
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_a_draft_copy_follows_what_the_editor_does_without_an_input_event(owui, pw):
+    """ELI-713: text pasted into the box, and all of it selected and deleted, change the box with no input event: the copy
+    that outlives the tab has the pasted text, and goes with the deleted one (a load does not bring it back)."""
+    chat, _ = new_chat(owui, "stub", "Chat Draft Paste " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=BASE)
+    try:
+        warm(page, chat)
+        type_draft(page, chat, "cut and pasted")
+        page.keyboard.press("Control+a")
+        page.keyboard.press("Control+x")
+        page.wait_for_function(f"(c) => !({COPY_OF})(c)", arg=chat, timeout=WAIT_MS)
+        page.keyboard.press("Control+v")
+        page.wait_for_function(COPY_OF, arg=chat, timeout=WAIT_MS)
+        page.keyboard.press("Control+a")
+        page.keyboard.press("Delete")
+        page.wait_for_function(f"(c) => !({COPY_OF})(c)", arg=chat, timeout=WAIT_MS)
+        page.reload()
+        page.wait_for_function(BOX_TAKES_TEXT, timeout=WAIT_MS)
+        page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)
+        assert page.evaluate(BOX_TEXT).strip() == ""
+    finally:
+        ctx.close()
+
+
+KEY_GAP_MS = 70   # a person typing at a normal speed
+
+
+@needs_offline
+@pytest.mark.parametrize("when", ["fails_at_once", "fails_later", "starts_over"])
+def test_what_the_person_types_after_a_failed_send_is_never_lost(owui, pw, when):
+    """ELI-713: a send fails, at once or while the next message is being written; the person types on. Every key stays in the
+    box, the page is not loaded while there is text in it or it is being typed in (also when all of it is deleted and begun
+    again), and the failed message goes once when the box is empty."""
+    chat, _ = new_chat(owui, "stub", "Chat Writing " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    held, loads = [], []
+    def first_fails(route):
+        if held:
+            return route.fallback()
+        held.append(route)
+        if when != "fails_later":
+            route.abort(SEND_FAILED_ON_NETWORK)
+    def write(text):
+        for key in text:
+            page.keyboard.type(key)
+            page.wait_for_timeout(KEY_GAP_MS)
+    try:
+        warm(page, chat)
+        page.on("load", lambda *_: loads.append(1))
+        with sends_go(ctx, first_fails) as tries:
+            send(page, "the first one")
+            until(page, "nothing was sent", lambda: held)
+            page.locator("#chat-input").focus()
+            if when == "starts_over":
+                write("no")
+                for _ in "no":
+                    page.keyboard.press("Backspace")
+            write("the next one, ")
+            if when == "fails_later":
+                held[0].abort(SEND_FAILED_ON_NETWORK)
+            write("typed while the app works")
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert page.evaluate(BOX_TEXT).strip() == "the next one, typed while the app works"
+            assert loads == [] and len(tries) == 1 and page.evaluate(STORED_TEXTS) == ["the first one"]
+            page.keyboard.press("Control+a")
+            page.keyboard.press("Delete")
+            wait_user_texts_pumped(page, owui, chat, ["hi", "the first one"])
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert user_texts(owui, chat) == ["hi", "the first one"] and page.evaluate(STORED_TEXTS) == []
+            assert len(tries) == 2 and len(loads) == 1, (tries, loads)
+    finally:
+        ctx.close()
+
+
 @needs_offline
 def test_an_account_that_changes_between_the_check_and_the_send_sends_nothing(owui, pw):
     """ELI-713: our script has checked the account and the chat, and only then another tab signs another account in. The send
