@@ -43,9 +43,14 @@
   // (including "Bearer null") or turn the cookie into a cache identity.
   let cookieUser = "", generation = 0;
   const PUSH_BLOCK = "oc-push-signed-out", LOGOUT_KEY = "ocPushLogout";
+  // The account that turned notifications on here. While it is signed in and the browser still allows them, an address that
+  // went missing is made again without a tap (ELI-713). Emptied by a sign-out, another account, and the person's own switch,
+  // the browser's permission taken back.
+  const WANTED = "ocPushWanted";
   async function revokePush() {
     store.set(LOGOUT_KEY, crypto.randomUUID());
     store.set("ocPushUser", "");
+    store.set(WANTED, "");
     const block = caches.open(PUSH_BLOCK).then(c => c.put("/logout/" + crypto.randomUUID(), new Response("")));
     const registration = navigator.serviceWorker.getRegistration("/");
     await Promise.allSettled([block,
@@ -178,14 +183,8 @@
     const cookie = !before.token;
     if (cookie && !PUSH) return "no-token";
     if (cookie) {
-      const user = await session().catch(async error => {
-        check(before);
-        if (error.status === UNAUTHORIZED && store.get("ocPushUser")) {
-          invalidate();
-          await revokePush();
-        }
-        return null;
-      });
+      // Refused is not signed out: the login's 15 minutes may be over, and Open WebUI renews it (renewalAnswered).
+      const user = await session().catch(() => { check(before); return null; });
       if (!current(before)) return "no-token";
       if (!user?.id) { invalidate(); return "no-token"; }
       const previous = store.get("ocPushUser");
@@ -228,11 +227,22 @@
       sub = null;
     }
     check(a);
-    if (Notification.permission !== GRANTED) return "no-permission";
-    // Permission alone isn't consent to restore a device removed from the account.
-    if (cookie && !explicit) return NEEDS_ENABLE;
+    if (Notification.permission !== GRANTED) {
+      store.set(WANTED, "");
+      return NO_PERMISSION;
+    }
     const block = await caches.open(PUSH_BLOCK);
     const markers = await block.keys();
+    // Permission alone isn't consent: only an account that turned them on here gets its device back.
+    if (cookie && !explicit) {
+      if (store.get(WANTED) !== user || markers.length) {   // a mark: signed out here, maybe seen by the service worker alone
+        if (!sub || markers.length) offer();
+        return NEEDS_ENABLE;
+      }
+      const list = parse((await loadState(OWN_FRESH, a)).subscriptions, "[]");
+      check(a);
+      if (sub && list.some((x) => x.endpoint === sub.endpoint)) return KEPT_DEVICE;
+    }
     if (!explicit && markers.length) return NEEDS_ENABLE;
     const subscribe = async () => {
       await validate(a);
@@ -257,7 +267,47 @@
       check(a);
     }
     store.set("ocPushUser", user);
+    store.set(WANTED, user);
+    store.set(OFFER_KEY, "");
+    store.set(OFFER_AGAIN_KEY, "");
     return result;
+  }
+
+  // The login changes while the app is open, or after this script's check at load was refused. Two signs, and after each one
+  // this script's own check decides (ELI-713); no answer to it changes nothing.
+  // 1. Open WebUI's renewal was answered. A 200 can be "no session" too. Only a check refused after that ends this device's
+  //    notifications: a check refused alone can be the login's 15 minutes over, as can one after Open WebUI's "logout"
+  //    message or on its signed-out page, where it renews nothing. No answer, 428, 429, 5xx: nothing.
+  // 2. Someone signed in: Open WebUI tells its other tabs, and this script.
+  // Its sign-out needs neither: the service worker sees it (oc-sw.js signedOut).
+  async function lookAgain() {
+    while (running) await running;   // a check on its way would undo or outdate this one
+    invalidate();
+    return run();
+  }
+  const RENEWAL = "/api/v1/auths/sessions/refresh/browser", OK = 200;
+  async function renewalAnswered(answer) {
+    if (store.get("token") || (answer !== OK && answer !== UNAUTHORIZED)) return;
+    while (running) await running;
+    const before = identity();
+    const [id, status] = await session().then((u) => [u?.id, OK], (e) => ["", e.status]);
+    if (!current(before) || (id && id === cookieUser)) return;
+    if (id) return lookAgain();
+    if (status !== UNAUTHORIZED || !store.get("ocPushUser")) return;
+    invalidate();
+    await revokePush();
+  }
+  // From the browser's record of the answers: Open WebUI 0.14 puts its own fetch over this script's when the script arrives
+  // during the renewal. A browser whose record has no status (Safari): from this script's fetch, below.
+  const answersRecorded = "responseStatus" in (window.PerformanceResourceTiming?.prototype || {});
+  if (PUSH && answersRecorded) {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) if (e.name === location.origin + RENEWAL) renewalAnswered(e.responseStatus).catch(() => {});
+    }).observe({ type: "resource", buffered: true });
+  }
+  const SIGNED_IN = "login";
+  if (PUSH && window.BroadcastChannel) {
+    new BroadcastChannel("webui-session").onmessage = ({ data }) => { if (data === SIGNED_IN && !store.get("token")) lookAgain(); };
   }
 
   // The permission prompt needs a click (iOS requires one).
@@ -286,8 +336,23 @@
 
   // Not while offline: it would sit where the offline pill is (below); it comes back online.
   const OFFER = "oc-push-offer", NO_PERMISSION = "no-permission";   // ensure()'s state for it
+  // Also with the permission given and no address (NEEDS_ENABLE): a device that lost it, or signed in again. One that had
+  // notifications before is asked once more even if its first offer was dismissed.
+  const OFFER_KEY = "ocPushOffer", OFFER_AGAIN_KEY = "ocPushOfferAgain", DISMISSED = "dismissed";
+  const offerKey = () => (store.get("ocPushDevice") ? OFFER_AGAIN_KEY : OFFER_KEY);
+  // A device whose notifications were on before WANTED was kept: on here and on the server, it is wanted. Its address here but
+  // not on the server: lost or taken off, nobody can say, so it is offered.
+  async function thisDevice(list) {
+    const user = cookieUser;
+    if (!user || !PUSH || Notification.permission !== GRANTED || store.get(WANTED) === user) return;
+    const sub = await (await navigator.serviceWorker.getRegistration("/"))?.pushManager?.getSubscription();
+    const markers = await (await caches.open(PUSH_BLOCK)).keys();
+    if (user !== cookieUser || !sub || markers.length) return;
+    if (list.some((x) => x.endpoint === sub.endpoint)) store.set(WANTED, user);
+    else offer();
+  }
   function offer() {
-    if (!navigator.onLine || Notification.permission !== "default" || store.get("ocPushOffer") === "dismissed" || !store.get("token") ||
+    if (!navigator.onLine || Notification.permission === DENIED || store.get(offerKey()) === DISMISSED || !signedIn() ||
       document.getElementById(OFFER)) return;
     const bar = document.createElement("div");
     bar.id = OFFER;
@@ -308,7 +373,7 @@
       mutes = null;
       chatPage();
     };
-    btn("×", "Dismiss").onclick = () => { store.set("ocPushOffer", "dismissed"); bar.remove(); };
+    btn("×", "Dismiss").onclick = () => { store.set(offerKey(), DISMISSED); bar.remove(); };
     document.body.appendChild(bar);
   }
 
@@ -635,6 +700,7 @@
       check(a);
       mutes = { [CHATS]: parse(v[CHATS], "{}"), [FOLDERS]: parse(v[FOLDERS], "{}") };
       hasDevices = parse(v.subscriptions, "[]").length > 0;
+      thisDevice(parse(v.subscriptions, "[]")).catch(() => {});
       // A folder mute covers the folders inside it: the tree, read here and not when an alert comes (nativeChatMuted).
       if (Object.values(mutes[FOLDERS]).some((u) => muteDeadline(u) !== null)) loadFolders().catch(() => {});
       // The function could not send this user's notifications (openclaw_web_push.py
@@ -1564,7 +1630,9 @@
         if (chat === draftChat) { draftText = null; touched = true; }
       }
     }
-    return draftFetch.call(this, input, init);
+    const p = draftFetch.call(this, input, init);
+    if (PUSH && !answersRecorded && url.origin === location.origin && url.pathname === RENEWAL) p.then((r) => renewalAnswered(r.status)).catch(() => {});
+    return p;
   };
   // Open WebUI answers a chat that is not there with 401 (get_chat_by_id), as it does a
   // token that is no good: a copy goes only when the token is good (the user's own read

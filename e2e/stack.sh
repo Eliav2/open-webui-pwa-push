@@ -12,7 +12,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); root=$(dirname "$here")
 cmd=$1; run=$2
-OWUI_IMAGE=${OWUI_IMAGE:-ghcr.io/open-webui/open-webui:v0.13.5}
+# E2E_COOKIE_LOGIN=1: an Open WebUI that signs in with a cookie (0.14.2+), for test_notifications_cookie_e2e.py.
+cookie=${E2E_COOKIE_LOGIN:-}
+OWUI_IMAGE=${OWUI_IMAGE:-ghcr.io/open-webui/open-webui:v$([ -n "$cookie" ] && echo 0.14.3 || echo 0.13.5)}
 name=${E2E_NAME:-owui-webpush-e2e}
 owui_port=${E2E_OWUI_PORT:-18780}; worker_port=${E2E_WORKER_PORT:-18787}; inspector_port=${E2E_INSPECTOR_PORT:-18797}
 # The Worker's unit: a NEW name for every start ($name-wrangler-<ns>). Reusing one name raced WSL's systemd, which
@@ -73,8 +75,12 @@ uv run -q --with cryptography python "$here/vapid_keys.py" "$run/keys"
 # rather than into system.slice beside the services the host protects.
 parent=(); [ -d /sys/fs/cgroup/batch.slice ] && parent=(--cgroup-parent=batch.slice)
 since=$(date +%s)
+# With the cookie, WEBUI_URL is the origin Open WebUI sees, not the page's: stack_entry.js gives every same-origin request the
+# upstream's origin, and 0.14.2+ signs a cookie socket in only from WEBUI_URL's origin.
+webui_url=http://localhost:$worker_port; entry=index.js
+[ -z "$cookie" ] || { webui_url=http://127.0.0.1:$owui_port; entry=stack_entry.js; }
 docker run -d --name "$name" "${parent[@]}" -p "127.0.0.1:$owui_port:8080" \
-  -e WEBUI_SECRET_KEY=e2e-secret -e ENABLE_SIGNUP=true -e "WEBUI_URL=http://localhost:$worker_port" \
+  -e WEBUI_SECRET_KEY=e2e-secret -e ENABLE_SIGNUP=true -e "WEBUI_URL=$webui_url" \
   -e ENABLE_VERSION_UPDATE_CHECK=false \
   -v "$run/data:/app/backend/data" -v "$run/keys:/mnt/keys:ro" -v "$run/pipe:/mnt/pipe:ro" \
   "$OWUI_IMAGE" >/dev/null
@@ -82,14 +88,14 @@ docker run -d --name "$name" "${parent[@]}" -p "127.0.0.1:$owui_port:8080" \
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$name")" = healthy ] ||
   first_match healthy docker events --since "$since" --filter "container=$name" --filter "event=health_status: healthy"
 # The Worker example, its two scripts and a dev config (no routes: wrangler dev sends every path to it).
-cp "$root/examples/cloudflare-worker/src/index.js" "$run/worker/src/index.js"
+cp "$root/examples/cloudflare-worker/src/index.js" "$here/stack_entry.js" "$run/worker/src/"
 mkdir -p "$run/web"; cp "$root/web/oc-push.js" "$run/web/"
 # The stack's worker also answers what it is still busy with (e2e/sw_inflight.js, tests only).
 cat "$here/sw_inflight.js" "$root/web/oc-sw.js" > "$run/web/oc-sw.js"
 sed -i 's#\.\./\.\./\.\./web/#../web/#' "$run/worker/src/index.js"
 rm -rf "$run/worker/web"; mv "$run/web" "$run/worker/web"   # a second `up` on the same run dir would nest it
 cat > "$run/worker/wrangler.jsonc" <<JSON
-{ "name": "web-push-e2e", "main": "src/index.js", "compatibility_date": "2025-10-01",
+{ "name": "web-push-e2e", "main": "src/$entry", "compatibility_date": "2025-10-01",
   "rules": [{ "type": "Text", "globs": ["**/oc-sw.js", "**/oc-push.js"], "fallthrough": true }],
   "vars": { "VAPID_PUBLIC_KEY": "$(cat "$run/keys/public.b64")", "FUNCTION_ID": "web_push", "OFFLINE": "${E2E_OFFLINE:-1}",
             "CHAT_CACHE": "${E2E_CHAT_CACHE:-1}" } }
