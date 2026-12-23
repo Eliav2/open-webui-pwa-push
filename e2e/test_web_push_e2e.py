@@ -29,6 +29,7 @@ import urllib.request
 import uuid
 import warnings
 
+import past_this_script
 import pytest
 
 # Runs only against a stack this machine started (stack.sh up); the unit job skips it.
@@ -4208,6 +4209,32 @@ def test_messages_from_before_wait_for_the_person_and_unowned_ones_are_not_shown
         wait_user_texts(owui, chat, ["hi", "days old"])
         page.locator(OUTBOX_ITEM).first.wait_for(state="detached", timeout=WAIT_MS)
         assert page.evaluate(STORED_TEXTS) == ["nobody's"]
+    finally:
+        ctx.close()
+
+
+@needs_offline
+@pytest.mark.parametrize("auto", [False, True], ids=["by_hand", "by_itself"])
+def test_a_waiting_message_goes_once_when_open_webui_put_its_fetch_over_ours(owui, pw, auto):
+    """ELI-713: this script came while Open WebUI renewed its login, and Open WebUI's fetch went over ours. The message that
+    waits goes, once, and is no longer kept on the device."""
+    chat, _ = new_chat(owui, "stub", "Chat Over Ours " + uuid.uuid4().hex[:6])
+    me = api("/api/v1/auths/", token=owui)["id"]
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        warm(page, chat)
+        page.evaluate(WAITING_ENTRY, [me, chat, "a waiting one", auto])
+        past_this_script.leave(page)
+        past_this_script.load(ctx, page, f"{BASE}/c/{chat}")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        if not auto:
+            page.locator(OUTBOX_ITEM).get_by_role("button", name="Send").click()
+        wait_user_texts(owui, chat, ["hi", "a waiting one"])
+        page.wait_for_function(f"() => ({STORED_TEXTS})().then((l) => l.length === 0)", timeout=WAIT_MS)
+        page.reload()
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        settled_none_sent(page, owui, chat, ["hi", "a waiting one"])
     finally:
         ctx.close()
 

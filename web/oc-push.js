@@ -9,6 +9,39 @@
 // function's state (the user's Open WebUI settings), through Open WebUI's own API with the user's token.
 // In a chat it adds a bell (mute this chat for every device of the user) and
 // puts a reply that could not be sent from a notification into the message box.
+// --- This script's fetch stays in the way of the page's requests (ELI-713). Everything below wraps window.fetch. Open WebUI
+// 0.14.2+ wraps it too, around the fetch it found when it started, once its login is renewed. When this script arrived in
+// between, that is the browser's own: Open WebUI's assignment then took this script out for as long as the page stayed, and a
+// waiting message was sent twice or stayed on the device after it was sent. So window.fetch is a property here. A new function
+// is asked once for an address that never reaches the network. It comes out at the bottom of this script's: built on it,
+// all is well. It does not: this script's goes back on top, and calls the new one where it called the browser's.
+(() => {
+  const PROBE = "data:,oc-", TEXT = "string", FUNCTION = "function";
+  let under = window.fetch, probes = 0;
+  const reached = new Set();
+  function bottom(input, init) {
+    if (typeof input === TEXT && input.startsWith(PROBE)) {
+      reached.add(input);
+      return Promise.resolve(new Response(""));
+    }
+    return under.call(this, input, init);
+  }
+  let ours = bottom, now = bottom;   // the last one known to end in bottom(); what the page calls
+  async function set(next) {
+    now = next;
+    if (typeof next !== FUNCTION) return;
+    const probe = PROBE + ++probes;
+    let asked;
+    try { asked = next.call(window, probe, { signal: window.AbortSignal?.abort?.() }); } catch (_) {}
+    if (!reached.has(probe)) await Promise.resolve(asked).catch(() => {});   // one that waits for something first
+    if (reached.delete(probe)) { if (now === next) ours = next; return; }
+    if (now !== next) return;   // replaced meanwhile: the later one is asked for itself
+    under = next;
+    now = ours;
+  }
+  Object.defineProperty(window, "fetch", { configurable: true, enumerable: true, get: () => now, set: (next) => { set(next); } });
+})();
+
 (() => {
   const VAPID = "__VAPID_PUBLIC_KEY__", FN = "__FUNCTION_ID__";
   if (!("serviceWorker" in navigator)) return;
@@ -211,9 +244,9 @@
       return "no-token";
     }
     if (cookie) {
+      // Refused is not signed out: the login's 15 minutes may be over, and Open WebUI renews it (renewalAnswered).
       const user = await session().catch(async error => {
         check(before);
-        // Refused is not signed out: the login's 15 minutes may be over, and Open WebUI renews it (loginEnded, run).
         if (error.status === UNAUTHORIZED) setTextUser("");
         return null;
       });
@@ -268,14 +301,14 @@
     const markers = await block.keys();
     // Permission alone isn't consent: only an account that turned them on here gets its device back.
     if (cookie && !explicit) {
-      const wanted = store.get(WANTED) === user;
-      if (!wanted || await switchedOff()) {   // offline mode off: nothing registers by itself
+      // A mark: signed out here, maybe seen by the service worker alone. Offline mode off: nothing registers by itself.
+      if (store.get(WANTED) !== user || markers.length || await switchedOff()) {
         if (!sub || markers.length) offer();
         return NEEDS_ENABLE;
       }
       const list = parse((await loadState(OWN_FRESH, a)).subscriptions, "[]");
       check(a);
-      if (sub && !markers.length && list.some((x) => x.endpoint === sub.endpoint)) return KEPT_DEVICE;
+      if (sub && list.some((x) => x.endpoint === sub.endpoint)) return KEPT_DEVICE;
     }
     if (!explicit && markers.length) return NEEDS_ENABLE;
     const subscribe = async () => {
@@ -307,22 +340,44 @@
     return result;
   }
 
-  // Open WebUI asked to renew the login and there is none any more: signed out, here or on the server. Only this ends this
-  // device's notifications without a sign-out in the app; one refused read at load did, and a phone opened after
-  // 15 minutes lost them (ELI-713). A renewal that got no answer, or too many requests, says nothing.
-  let signedOutHere = false;   // signed out in this page: nothing is asked again until a sign-in
-  const RENEWAL = "/api/v1/auths/sessions/refresh/browser";
-  async function renewalAnswered(res) {
-    if (store.get("token")) return;
-    const ended = res.status === UNAUTHORIZED || (res.ok && (await res.clone().json().catch(() => undefined)) === null);
-    if (!ended) return;
+  // The login changes while the app is open, or after this script's check at load was refused. Two signs, and after each one
+  // this script's own check decides (ELI-713); no answer to it changes nothing.
+  // 1. Open WebUI's renewal was answered. A 200 can be "no session" too. Only a check refused after that ends this device's
+  //    notifications: a check refused alone can be the login's 15 minutes over, as can one after Open WebUI's "logout"
+  //    message or on its signed-out page, where it renews nothing. No answer, 428, 429, 5xx: nothing.
+  // 2. Someone signed in: Open WebUI tells its other tabs, and this script.
+  // Its sign-out needs neither: the service worker sees it (oc-sw.js signedOut).
+  async function lookAgain() {
+    while (running) await running;   // a check on its way would undo or outdate this one
+    invalidate();
+    return run();
+  }
+  const RENEWAL = "/api/v1/auths/sessions/refresh/browser", OK = 200;
+  async function renewalAnswered(answer) {
+    if (store.get("token") || (answer !== OK && answer !== UNAUTHORIZED)) return;
+    while (running) await running;
     const before = identity();
-    const status = await session().then(() => 0, (e) => e.status);
-    if (status !== UNAUTHORIZED || !current(before)) return;
+    const [id, status] = await session().then((u) => [u?.id, OK], (e) => ["", e.status]);
+    if (!current(before) || (id && id === cookieUser)) return;
+    if (id) return lookAgain();
+    if (status !== UNAUTHORIZED) return;
     setTextUser("");
     if (!store.get("ocPushUser")) return;
     invalidate();
     await revokePush();
+  }
+  let signedOutHere = false;   // signed out in this page: nothing is asked again until a sign-in
+  // From the browser's record of the answers: Open WebUI 0.14 puts its own fetch over this script's when the script arrives
+  // during the renewal. A browser whose record has no status (Safari): from this script's fetch, below.
+  const answersRecorded = "responseStatus" in (window.PerformanceResourceTiming?.prototype || {});
+  if (answersRecorded) {   // push off too: the texts need the account
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) if (e.name === location.origin + RENEWAL) renewalAnswered(e.responseStatus).catch(() => {});
+    }).observe({ type: "resource", buffered: true });
+  }
+  const SIGNED_IN = "login";
+  if (PUSH && window.BroadcastChannel) {
+    new BroadcastChannel("webui-session").onmessage = ({ data }) => { if (data === SIGNED_IN && !store.get("token")) lookAgain(); };
   }
 
   // The permission prompt needs a click (iOS requires one).
@@ -1666,7 +1721,9 @@
         if (chat === draftChat) { draftText = null; touched = true; }
       }
     }
-    return draftFetch.call(this, input, init);
+    const p = draftFetch.call(this, input, init);
+    if (!answersRecorded && url.origin === location.origin && url.pathname === RENEWAL) p.then((r) => renewalAnswered(r.status)).catch(() => {});
+    return p;
   };
   // Open WebUI answers a chat that is not there with 401 (get_chat_by_id), as it does a
   // token that is no good: a copy goes only when the token is good (the user's own read
@@ -1967,9 +2024,8 @@
       });
     }
     p.then((res) => {
-      if (url.pathname === RENEWAL) return void renewalAnswered(res).catch(() => {});
       if (!res.ok) return;
-      if (url.pathname.startsWith("/api/v1/") && !new Headers(init?.headers).has(OWN_READ)) {
+      if (url.pathname.startsWith("/api/v1/") && url.pathname !== RENEWAL && !new Headers(init?.headers).has(OWN_READ)) {
         answered = true;
         if (!running && !store.get("token") && !textUser && !pageUser && !signedOutHere) run();
       }
