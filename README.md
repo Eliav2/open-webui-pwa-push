@@ -100,7 +100,7 @@ Open Open WebUI and click **Enable notifications** ([below](#enable-notification
 
 ### Serve the scripts with a Cloudflare Worker
 
-[`examples/cloudflare-worker`](./examples/cloudflare-worker) is a Worker for three routes of your Open WebUI hostname: `/oc-sw.js`, which it serves itself, and `/static/loader.js`, which it fetches from Open WebUI and appends the page script to. For cookie sessions add `/oc-push-state` on that same host, behind the same access controls. The Worker checks the requested account against Open WebUI using the same incoming cookie for authentication and settings access. Without this route, cookie-based push settings are unavailable; there is no fallback to unbound writes. The static nginx example alone is not sufficient for cookie sessions. It never runs on `/api`, `/ws` or `/_app`.
+[`examples/cloudflare-worker`](./examples/cloudflare-worker) is a Worker for three routes of your Open WebUI hostname: `/oc-sw.js`, which it serves itself, and `/static/loader.js`, which it fetches from Open WebUI and appends the page script to. For cookie sessions add `/oc-push-state` on that same host, behind the same access controls. The Worker checks the requested account against Open WebUI using the same incoming cookie for authentication and settings access. A message sent offline goes through it too once the network is back: the Worker checks that the account signed in is the one that wrote it and sends it with that same cookie, or does not send it. Without this route, cookie-based push settings are unavailable and messages sent offline stay on the device; there is no fallback to unbound writes. The static nginx example alone is not sufficient for cookie sessions. It never runs on `/api`, `/ws` or `/_app`.
 
 Its settings (`vars`):
 
