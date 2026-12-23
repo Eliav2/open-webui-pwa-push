@@ -94,7 +94,7 @@ function network() {
   };
 }
 
-function worker({ chats = "1", offline = "1", fastClock = false, storage = cacheStorage() } = {}) {
+function worker({ chats = "1", offline = "1", fastClock = false, storage = cacheStorage(), active = null } = {}) {
   const listeners = {};
   const caches = storage;
   const authn = { user: "A", offline: false };
@@ -105,7 +105,8 @@ function worker({ chats = "1", offline = "1", fastClock = false, storage = cache
   const self = {
     navigator: { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", maxTouchPoints: 0 },
     location: { origin: ORIGIN },
-    registration: { getNotifications: async () => [], showNotification: async () => {} },
+    registration: { getNotifications: async () => [], showNotification: async () => {}, active },
+    skipWaiting: async () => {},
     clients: { matchAll: async () => [page], claim: async () => {}, get: async () => null },
     addEventListener: (type, fn) => { listeners[type] = fn; },
   };
@@ -151,7 +152,8 @@ function worker({ chats = "1", offline = "1", fastClock = false, storage = cache
   async function settled() {
     while (pending.size) await Promise.allSettled([...pending]);
   }
-  return { read, net, caches, settled, told, authn,
+  const extended = (type, more = {}) => listeners[type]({ ...more, waitUntil: (p) => { pending.add(p); p.finally(() => pending.delete(p)); } });
+  return { read, net, caches, settled, told, authn, install: () => extended("install"), hears: (data, source) => extended("message", { data, source }),
     activate: () => listeners.activate({waitUntil: p => pending.add(p.finally(() => pending.clear()))}) };
 }
 
@@ -1015,4 +1017,39 @@ test("ELI-713: the session's cookie is refused (it ran out): the page gets the s
   const res = await open;
   assert.equal(res.status, 401);
   await noPrivate(res);
+});
+
+test("OFFLINE turned off while the new worker only waits: the old one keeps, answers and brings back nothing, also after a restart", async () => {
+  const storage = cacheStorage();
+  const old = worker({ storage });
+  await opened(old, CHAT, chat(CHAT, "kept"));
+  await storage.open("oc-shell-v1");
+  const active = { postMessage: (m) => old.hears(m, { scriptURL: ORIGIN + "/oc-sw.js" }) };   // a worker's message has no url
+  const off = worker({ offline: "0", storage, active });
+  off.install();   // never activated
+  await off.settled();
+  await old.settled();
+  const ours = () => [...storage.stores.keys()].filter((k) => /^oc-(shell|api)-/.test(k));
+  assert.deepEqual(ours(), []);
+  assert.ok(storage.stores.has("oc-switched-off"));
+  assert.equal(old.read(chatUrl(CHAT)), null, "left to the browser");
+  const restarted = worker({ storage });
+  const first = restarted.read(chatUrl(CHAT));   // before it has read the mark
+  await asked(restarted, chatUrl(CHAT), 1);
+  restarted.net.answer(chatUrl(CHAT), chat(CHAT, "network"));
+  assert.equal(await text(first), "network");
+  await restarted.settled();
+  assert.equal(restarted.read(chatUrl(CHAT)), null);
+  assert.deepEqual(ours(), []);
+});
+
+test("OFFLINE on again: the worker that takes over keeps chats again", async () => {
+  const storage = cacheStorage();
+  await storage.open("oc-switched-off");
+  const w = worker({ storage });
+  w.activate();
+  await w.settled();
+  assert.ok(!storage.stores.has("oc-switched-off"));
+  await opened(w, CHAT, chat(CHAT, "kept"));
+  assert.ok([...storage.stores.keys()].some((k) => k.startsWith("oc-api-")));
 });

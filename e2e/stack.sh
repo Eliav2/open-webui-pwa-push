@@ -4,6 +4,7 @@
 #   e2e/stack.sh up <run_dir> <pipe_build>    # pipe_build: an openclaw_pipe.py with _publish_chat_finished
 #   e2e/stack.sh down <run_dir>
 #   e2e/stack.sh offline <run_dir> 0|1      # the Worker's OFFLINE switch, Worker restarted
+#   e2e/stack.sh stop-worker <run_dir>      # nothing answers the site any more, until `offline` starts the Worker again
 #   e2e/stack.sh chats <run_dir> 0|1        # its CHAT_CACHE switch (kept chats), the same way
 # Ports: OWUI 18780, Worker 18787, its inspector 18797 (wrangler's default 9229 may be another stack's).
 # E2E_OWUI_PORT / E2E_WORKER_PORT / E2E_INSPECTOR_PORT, with E2E_NAME for the container and unit, give a
@@ -50,6 +51,7 @@ start_worker() {
     bunx wrangler@4.45.0 dev --port "$worker_port" --inspector-port "$inspector_port" --ip 127.0.0.1 --local-upstream "127.0.0.1:$owui_port" >/dev/null
   first_match "Ready on" tail -n +1 -F "$run/wrangler.log"
 }
+if [ "$cmd" = stop-worker ]; then stop_workers; exit 0; fi
 if [ "$cmd" = offline ] || [ "$cmd" = chats ]; then
   var=OFFLINE; [ "$cmd" = chats ] && var=CHAT_CACHE
   sed -i "s/\"$var\": \"[01]\"/\"$var\": \"$3\"/" "$run/worker/wrangler.jsonc"

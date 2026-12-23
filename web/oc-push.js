@@ -1253,23 +1253,11 @@
   }
   addEventListener("popstate", () => navigated());
 
-  // A new worker that is installed takes over: it asked for that itself on install, and Chrome sometimes misses it (oc-sw.js
-  // TAKE_OVER). Asked again on each real event: installed, a load, the app to the front.
-  const TAKE_OVER = "oc-take-over", INSTALLED = "installed";
-  const takeOver = (worker) => { if (worker?.state === INSTALLED) worker.postMessage({ type: TAKE_OVER }); };
-  function watchWorker(reg) {
-    const follow = (worker) => worker?.addEventListener?.("statechange", () => takeOver(worker));
-    takeOver(reg.waiting);
-    follow(reg.installing);
-    reg.addEventListener?.("updatefound", () => follow(reg.installing));
-  }
-  navigator.serviceWorker?.getRegistration?.("/").then((r) => r && watchWorker(r)).catch(() => {});
-
   // An app left open in the background picks up a new service worker when it
   // comes back to the front (install, skipWaiting, claim), without a reload.
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== VISIBLE) return;
-    navigator.serviceWorker.getRegistration("/").then((r) => { takeOver(r?.waiting); return r && r.update(); }).catch(() => {});
+    navigator.serviceWorker.getRegistration("/").then((r) => r && r.update()).catch(() => {});
     const id = chatIdNow();
     seenHere().catch(() => {});
     // Mutes may have changed on another device.

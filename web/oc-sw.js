@@ -2,16 +2,27 @@
 // Serve it at /oc-sw.js. With offline open on (the proxy sets OFFLINE, see
 // below) it also keeps the app and the chats read last, so Open WebUI opens
 // on a slow network or none; with it off it never caches or intercepts a request.
-self.addEventListener("install", () => self.skipWaiting());
-// Chrome sometimes misses that one and leaves the new worker waiting with nothing holding the old one (ELI-382): the page
-// asks again once it is installed (oc-push.js). Turning OFFLINE off reaches a device by this.
-const TAKE_OVER = "oc-take-over";
+// Chrome can leave a new worker waiting, however often it skips waiting, while the old one answers the pages until the app is
+// closed (ELI-382, ELI-713). So turning OFFLINE off does not count on taking over: the new worker turns it off as it
+// installs, and tells the old one, which steps aside (steppedAside). It could not be fetched: nothing changes.
+self.addEventListener("install", (e) => {
+  self.skipWaiting();
+  if (!OFFLINE) e.waitUntil(turnOff().catch(() => {}));   // failed: again when it activates
+});
+const STEP_ASIDE = "oc-step-aside";
 const SWITCHED_OFF = "oc-switched-off";   // a cache by that name: OFFLINE was on here and was turned off
-self.addEventListener("activate", (e) => e.waitUntil((async () => {
+async function turnOff() {
   // Turned off, not just never on: marked for the page, which then starts nothing by itself (oc-push.js).
-  if (OFFLINE) await caches.delete(SWITCHED_OFF);
-  else if (await caches.has(SHELL)) await caches.open(SWITCHED_OFF);
-  if (!OFFLINE) await dropCaches(() => true);   // turned off: nothing of it stays on the device
+  if (await caches.has(SHELL)) await caches.open(SWITCHED_OFF);
+  self.registration.active?.postMessage({ type: STEP_ASIDE });
+  await dropCaches(() => true);   // nothing of it stays on the device
+}
+self.addEventListener("activate", (e) => e.waitUntil((async () => {
+  if (OFFLINE) {
+    await offMarkRead;   // read before the mark goes, or it would come in after
+    await caches.delete(SWITCHED_OFF);
+    steppedAside = false;
+  } else await turnOff();
   await caches.delete(OWN_ICON);   // Open WebUI's icon is read again
   if (OFFLINE) await purgeOldPrivate();
   await self.clients.claim();
@@ -419,14 +430,17 @@ self.addEventListener("notificationclose", (e) => {
 // could call the same API itself, so this grants nothing new).
 self.addEventListener("message", (e) => {
   const m = e.data || {};
-  if (!e.source || new URL(e.source.url).origin !== self.location.origin) return;
+  if (!e.source || new URL(e.source.url ?? e.source.scriptURL).origin !== self.location.origin) return;   // a page, or a newer worker
   if (m.type === OPEN_CHAT_ACK) {
     // Only an id this worker handed out has a resolver.
     const answered = opening.get(m.id);
     if (typeof answered === CALLABLE) answered();
     return;
   }
-  if (m.type === TAKE_OVER) return void e.waitUntil(self.skipWaiting());
+  if (m.type === STEP_ASIDE) {
+    steppedAside = true;
+    return void e.waitUntil(dropCaches(() => true));
+  }
   if (m.type === VERSION_CHECK) {
     // The page asks once it runs: told to reload if the kept app it got is not
     // this server's version (the answer can come before the page can hear it).
@@ -456,6 +470,10 @@ self.addEventListener("pushsubscriptionchange", (e) => {
 // as a plain file it stays off.
 const OFFLINE_SETTING = "__OC_OFFLINE__", ON = "1";
 const OFFLINE = OFFLINE_SETTING === ON;
+// OFFLINE was turned off by a newer worker that has not taken over: this one, built with it on, answers nothing any more.
+// Chrome stops an idle worker, so it is read from the mark at each start; undefined until read.
+let steppedAside = OFFLINE ? undefined : false;
+const offMarkRead = OFFLINE ? caches.has(SWITCHED_OFF).catch(() => false).then((off) => { steppedAside ??= off; }) : null;
 const SHELL = "oc-shell-v1";          // the app: its page, its hashed files, /static
 const API_PREFIX = "oc-api-";         // + a hash of the user's token: one user's reads
 // The device's own offline page, for a launch with no network and no kept app to open (none
@@ -1172,6 +1190,17 @@ async function changeAccount(req, logout) {
 
 self.addEventListener("fetch", (e) => {
   const req = e.request;
+  if (steppedAside !== undefined || req.method !== GET || new URL(req.url).origin !== self.location.origin) return serve(e);
+  // Just started, the mark not read yet: answered as serve() says once it is, or by the network.
+  e.respondWith(offMarkRead.then(() => {
+    let answer;
+    serve({ request: req, clientId: e.clientId, resultingClientId: e.resultingClientId, preloadResponse: e.preloadResponse,
+      waitUntil: (p) => e.waitUntil(p), respondWith: (p) => { answer = p; } });
+    return answer ?? fetch(req);
+  }));
+});
+function serve(e) {
+  const req = e.request;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   const path = url.pathname;
@@ -1180,7 +1209,7 @@ self.addEventListener("fetch", (e) => {
     e.respondWith(changeAccount(req, logout));
     return;
   }
-  if (!OFFLINE) {
+  if (!OFFLINE || steppedAside) {
     // Turned off: a cache the previous worker still wrote after this one's
     // activate (its requests on their way) goes on the next page load.
     if (req.mode === NAVIGATE) e.waitUntil(dropCaches(() => true));
@@ -1255,4 +1284,4 @@ self.addEventListener("fetch", (e) => {
       ? read(name, async (_res, cache) => trim(cache, API_MAX)) : again(req)))
       : read(SHELL));
   }
-});
+}
