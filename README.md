@@ -166,7 +166,7 @@ Open WebUI's own `chat.finished` fires when the chat request ends. For OpenClaw 
 
 ### Enable notifications
 
-While the browser has not been asked yet, an **Enable notifications** pill shows at the top of the page. Click it and allow notifications in the browser's prompt. The × hides the pill for good on that device. Each device is saved in its user's own list (the function's `subscriptions` state, see [Where the state is kept](#where-the-state-is-kept)), so two people on one Open WebUI each get their own notifications. With push off (the minimal install) the pill never shows.
+While the browser has not been asked yet, an **Enable notifications** pill shows at the top of the page. Click it and allow notifications in the browser's prompt. The × hides the pill for good on that device; a device that had notifications and lost them asks once more. While you stay signed in and the browser allows them, a lost subscription is made again when the app opens; to turn notifications off on a device, take the browser's permission back or sign out. Each device is saved in its user's own list (the function's `subscriptions` state, see [Where the state is kept](#where-the-state-is-kept)), so two people on one Open WebUI each get their own notifications. With push off (the minimal install) the pill never shows.
 
 <p align="center">
   <img src="./docs/img/enable.png" alt="Open WebUI on a phone with an 'Enable notifications' pill and a × at the top of the page" width="220">
