@@ -23,6 +23,7 @@ function page(state, legacy = null, opts = {}) {
   if (opts.cookie) local.delete("token");
   if (opts.dismissed) local.set("ocPushOffer", "dismissed");
   if (opts.previous) local.set("ocPushUser", opts.previous);
+  if (opts.wanted) local.set("ocPushWanted", opts.wanted);
   const writes = [], unsubscribed = [];
   let user = "u1", reads = 0;
   async function stateRead() {
@@ -58,6 +59,7 @@ function page(state, legacy = null, opts = {}) {
     if (u.endsWith("/users/user/settings")) return stateRead();
     if (u.endsWith("/valves/user")) return new Response(JSON.stringify(legacy));
     if (u.includes("/valves/user/")) throw new Error("the user valves are not written any more: " + u);
+    if (u.endsWith("/sessions/refresh/browser")) return new Response(...opts.renewal);
     if (u.endsWith("/api/v1/auths/") && opts.authStatus) return new Response("", {status:opts.authStatus});
     if (u.endsWith("/api/v1/auths/")) return new Response(JSON.stringify({ id: user }));
     return new Response("{}");
@@ -253,13 +255,79 @@ test("a subscribe that finishes after logout is revoked and never saved", async 
   assert.equal(p.sandbox.ocPushState,"no-token");
 });
 
-test("missed logout: confirmed signed-out cookie session revokes, server failure does not", async () => {
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+
+test("one refused login check is never a sign-out: the address stays (ELI-713)", async () => {
   for (const authStatus of [401, 503]) {
     const p = page({}, null, { cookie:true, authStatus });
     await p.sandbox.ocPushReady;
-    assert.deepEqual(p.unsubscribed, authStatus === 401 ? [OLD] : []);
+    await settle();
+    assert.deepEqual(p.unsubscribed, []);
+    assert.equal(p.markers.size, 0);
     assert.equal(p.writes.length, 0);
   }
+});
+
+const RENEW = "/api/v1/auths/sessions/refresh/browser";
+for (const [name, renewal, authStatus, ended] of [
+  ["refused, and the login check too", ["", {status:401}], 401, true],
+  ["no session any more, and the login check refused", ["null"], 401, true],
+  ["refused, but the login check answers", ["", {status:401}], 0, false],
+  ["too many requests", ["", {status:429}], 401, false],
+  ["the server down", ["", {status:503}], 401, false],
+  ["renewed", ['{"expires_at":1}'], 401, false],
+  ["the browser's proof asked for", ["{}", {status:428}], 401, false],
+]) {
+  test("the renewal " + name + ": " + (ended ? "signed out, the address goes" : "the address stays"), async () => {
+    const p = page({}, null, { cookie:true, authStatus, renewal });
+    await p.sandbox.ocPushReady;
+    await p.sandbox.fetch(RENEW, {method:"POST"});
+    await settle();
+    assert.deepEqual(p.unsubscribed, ended ? [OLD] : []);
+    assert.equal(p.markers.size, ended ? 1 : 0);
+  });
+}
+
+test("a lost address is made again without a tap for the account that wanted it", async () => {
+  for (const [state, empty] of [[{subscriptions:"[]"}, true], [{subscriptions:"[]"}, false],
+    [{subscriptions:"[]", gone: JSON.stringify([fingerprint(OLD)])}, false]]) {
+    const p = page(state, null, {cookie:true, empty, wanted:"u1"});
+    assert.equal(await p.sandbox.ocPushReady, "saved");
+    assert.deepEqual(saved(p.writes), [empty || state.gone ? NEW : OLD]);
+  }
+});
+
+test("on here and on the server: nothing is written", async () => {
+  const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, {cookie:true, wanted:"u1"});
+  assert.equal(await p.sandbox.ocPushReady, "kept");
+  assert.equal(p.writes.length, 0);
+  assert.equal(p.subscribes, 0);
+});
+
+test("a device that was on before the wish was kept is wanted from its next chat on", async () => {
+  const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, {cookie:true});
+  assert.equal(await p.sandbox.ocPushReady, "needs-enable");
+  await settle();
+  assert.equal(p.sandbox.localStorage.getItem("ocPushWanted"), "u1");
+});
+
+test("not made again: never turned on, another account's wish, the browser's permission taken back", async () => {
+  for (const opts of [{}, {wanted:"u2"}, {wanted:"u1", permission:"denied"}, {wanted:"u1", permission:"default"}]) {
+    const p = page({subscriptions:"[]"}, null, {cookie:true, empty:true, ...opts});
+    await p.sandbox.ocPushReady;
+    await settle();
+    assert.equal(p.subscribes, 0);
+    assert.equal(p.writes.length, 0);
+    if (opts.permission) assert.equal(p.sandbox.localStorage.getItem("ocPushWanted"), "");   // allowed again later: asked
+  }
+});
+
+test("a sign-out ends the wish", async () => {
+  const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, {cookie:true, wanted:"u1"});
+  await p.sandbox.ocPushReady;
+  await p.sandbox.fetch("/api/v1/auths/signout", {method:"POST"});
+  assert.deepEqual(p.unsubscribed, [OLD]);
+  assert.equal(p.sandbox.localStorage.getItem("ocPushWanted"), "");
 });
 
 // Real push handler, same fake CacheStorage as the page. A late push must

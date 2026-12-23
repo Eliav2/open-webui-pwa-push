@@ -1041,6 +1041,14 @@ const denied = new WeakSet();
 
 // No global URL-based sharing for private data. Work already in flight belongs
 // to its old session object, even if the same account immediately signs back in.
+// The server refused a chat: gone, or not this account's. That says nothing about the login, so the login is asked; while it
+// is the same account's, only this chat's copy goes.
+async function refusedChat(req, session, cache) {
+  const id = await principal(req).catch(() => undefined);
+  if (session !== activeChatSession) return;
+  if (id === undefined || id === session.id) await cache.delete(req.url);
+  else await invalidateChats();
+}
 async function privateRead(e) {
   const req = e.request;
   const session = await verifiedChatSession(e);
@@ -1066,7 +1074,7 @@ async function privateRead(e) {
   if (!live(session, req)) return notSaved();
   if (!down(res)) {
     if (!res.ok || res.redirected) {
-      e.waitUntil(invalidateChats());
+      e.waitUntil(refusedChat(req, session, cache));
     }
     return res.clone();
   }

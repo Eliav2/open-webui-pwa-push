@@ -371,8 +371,8 @@ def ready(page):
 
 
 def device_on(page):
-    """This device gets notifications: subscribed here, and the server has that subscription. With the cookie sign-in a
-    load leaves the state at "needs-enable" (oc-push.js: only the person's tap may subscribe again, ELI-647)."""
+    """This device gets notifications: subscribed here, and the server has that subscription. A device
+    turned on before the page kept that wish says "needs-enable" until its first chat."""
     state_now, endpoint = ready(page), page.evaluate(ENDPOINT)
     saved = [x["endpoint"] for x in json.loads(state(token_of(page)).get("subscriptions") or "[]")]
     assert state_now in ("kept", "saved", "needs-enable") and endpoint in saved, (state_now, fingerprint(endpoint), len(saved))
@@ -560,7 +560,9 @@ def browser(owui, pw):
 
 # Open WebUI renews the login on every load and refuses one session's 31st in this minute and the one before (429: the
 # sign-in page). The shared browser loads faster than a person does: it signs in anew well before that.
-RENEWALS_WATCHED_S, RENEWALS_MAX = 120, 15
+RENEWALS_WATCHED_S, RENEWALS_MAX = 120, int(os.environ.get("E2E_RENEWALS_MAX", "15"))
+SIGN_IN_AGAIN = """(cred) => fetch('/api/v1/auths/signin', {method: 'POST', credentials: 'same-origin',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify(cred)}).then((r) => r.status)"""
 
 
 @pytest.fixture(autouse=True)
@@ -573,8 +575,11 @@ def login_not_worn_out(request):
         ctx.oc_renewals = []
         ctx.on("request", lambda r: ctx.oc_renewals.append(time.time()) if r.url.endswith("/auths/sessions/refresh/browser") else None)
     if len([t for t in ctx.oc_renewals if t > time.time() - RENEWALS_WATCHED_S]) > RENEWALS_MAX:
-        ctx.clear_cookies()
-        sign_in(ctx, request.getfixturevalue("owui"))
+        # From the page, over the login it has: without one, even for a moment, the app is signed out and push goes off.
+        cred = SIGNED_IN[request.getfixturevalue("owui")]["cred"]
+        page.goto(BASE + "/")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        assert page.evaluate(SIGN_IN_AGAIN, {k: cred[k] for k in ("email", "password")}) == 200
         ctx.oc_renewals.clear()
     yield
 
@@ -604,7 +609,6 @@ def subscribed(owui, browser, push_service):
     push_connection_live(ctx, BASE)
 
 
-@pytest.mark.xfail(strict=True, reason='ELI-713: the notifications offer still needs the login token Open WebUI 0.14.2 took out of the page; a further PR')
 def test_a_fresh_sign_up_gets_the_offer_without_a_reload(owui, pw):
     # Open WebUI signs up (and in) on the client: it stores the token and navigates without
     # loading a page. The page script loaded signed out must notice and offer, once.
@@ -685,11 +689,10 @@ def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser, push_se
     page.evaluate(CLEAR)
 
     # 4. Open WebUI's update path: every service worker unregistered, the page reloaded. The next load registers again; with
-    #    the cookie sign-in the person's tap then subscribes (ELI-647), with a new endpoint, which replaces this device's entry.
+    #    a new endpoint, which replaces this device's entry.
     page.evaluate("async () => { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); }")
     page.goto(BASE + "/")
-    assert ready(page) == "needs-enable"
-    enable_here(page)
+    assert ready(page) == "saved"   # by itself: this account turned them on here (ELI-713)
     (sub2,) = subscriptions(token, page)
     print("step 4 saved", fingerprint(sub2["endpoint"]), time.strftime("%H:%M:%S"))
     assert sub2["endpoint"] != sub["endpoint"] and sub2["device"] == sub["device"]
@@ -717,8 +720,7 @@ def test_a_subscription_the_push_service_retired_is_replaced_on_the_next_load(ow
     put_state(token, {"gone": json.dumps([fingerprint(old["endpoint"])]), "subscriptions": json.dumps(
         [s for s in json.loads(v["subscriptions"]) if s["endpoint"] != old["endpoint"]])})
     page.goto(BASE + "/")
-    assert ready(page) == "needs-enable"
-    enable_here(page)
+    assert ready(page) == "saved"   # by itself: this account turned them on here (ELI-713)
     (new,) = subscriptions(token, page)
     assert new["endpoint"] != old["endpoint"] and new["device"] == old["device"]
     assert page.evaluate(ENDPOINT) == new["endpoint"], "the page holds the new one"
@@ -3224,7 +3226,6 @@ def test_with_no_page_kept_and_no_network_the_app_shows_its_own_offline_page(owu
 
 
 @needs_offline
-@pytest.mark.xfail(strict=True, reason='ELI-713: the notifications offer still needs the login token Open WebUI 0.14.2 took out of the page; a further PR')
 def test_offline_the_notifications_offer_steps_aside_for_the_pill(owui, pw):
     """The "Enable notifications" offer sits where the offline pill is: offline it goes (the
     network going, or opened offline), and it comes back with the network."""
@@ -4145,6 +4146,110 @@ def test_an_account_that_changes_between_the_check_and_the_send_sends_nothing(ow
         assert answers == [403] and page.locator(OUTBOX_ITEM).count() == 0
         assert user_texts(owui, chat) == ["hi"]
         assert page.evaluate(STORED_TEXTS) == ["checked, then swapped"]
+    finally:
+        other.close()
+        ctx.close()
+
+
+def notified_device(pw, token):
+    """A browser of its own, signed in, with this device's notifications on: (context, page, its push address)."""
+    ctx = chrome(pw)
+    page = sign_in(ctx, token)
+    page.goto(BASE + "/")
+    ready(page)
+    allow_notifications(ctx)
+    page.bring_to_front()
+    enable_here(page)
+    assert device_on(page)
+    return ctx, page, page.evaluate(ENDPOINT)
+
+
+def test_notifications_stay_on_when_the_app_opens_with_a_login_to_renew(owui, pw):
+    """ELI-713: the 15-minute cookie is gone, the session is not (a phone that slept). The app opened again, more than once and
+    on the sign-in address too: this device keeps its push address, here and on the server."""
+    ctx, page, endpoint = notified_device(pw, owui)
+    try:
+        for path in ("/", "/", "/auth"):
+            page.goto("about:blank")
+            ctx.clear_cookies(name="token")
+            page.goto(BASE + path)
+            page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert page.evaluate(ENDPOINT) == endpoint, path
+            assert device_on(page)
+    finally:
+        ctx.close()
+
+
+def test_notifications_go_off_when_the_session_has_ended(owui, pw):
+    """The session is over without a sign-out in the app (ended on the server, or its cookies gone): the app opens on the
+    sign-in page, and this device's push address goes."""
+    ctx, page, endpoint = notified_device(pw, owui)
+    try:
+        page.goto("about:blank")
+        ctx.clear_cookies()
+        page.goto(BASE + "/")
+        page.locator("#email").wait_for(timeout=WAIT_MS)
+        end = time.time() + WAIT_MS / 1000
+        while page.evaluate(ENDPOINT):
+            assert time.time() < end, "still subscribed"
+            page.wait_for_timeout(200)
+    finally:
+        ctx.close()
+
+
+def test_a_lost_push_address_is_made_again_when_the_app_opens(owui, pw):
+    """ELI-713: the push service said the address is gone (410), so the server dropped it, and the browser has none. The app
+    opened again, notifications still allowed and the same account signed in: on again, without a tap."""
+    ctx, page, endpoint = notified_device(pw, owui)
+    try:
+        v = state(token_of(page))
+        put_state(owui, {"gone": json.dumps([fingerprint(endpoint)]), "subscriptions": json.dumps(
+            [x for x in json.loads(v["subscriptions"]) if x["endpoint"] != endpoint])})
+        page.evaluate("async () => (await (await navigator.serviceWorker.getRegistration('/')).pushManager.getSubscription()).unsubscribe()")
+        page.goto(BASE + "/")
+        assert ready(page) == "saved" and device_on(page)
+        assert page.evaluate(ENDPOINT) not in (None, endpoint)
+    finally:
+        ctx.close()
+
+
+def test_a_device_nobody_can_say_was_wanted_is_offered_and_not_turned_on(owui, pw):
+    """ELI-713, a device as the version before leaves it: allowed in the browser, no address, a sign-out mark that may have
+    been a false one. Nothing is turned on by itself; "Enable notifications" shows, and a tap turns them on."""
+    ctx, page, _ = notified_device(pw, owui)
+    try:
+        page.evaluate("""async () => { await (await (await navigator.serviceWorker.getRegistration('/')).pushManager.getSubscription()).unsubscribe();
+            localStorage.removeItem('ocPushWanted'); localStorage.setItem('ocPushUser', '');
+            await (await caches.open('oc-push-signed-out')).put('/logout/before', new Response('')); }""")
+        page.goto(BASE + "/")
+        assert ready(page) == "needs-enable"
+        bar = page.locator("#oc-push-offer")
+        bar.wait_for(timeout=WAIT_MS)
+        assert page.evaluate(ENDPOINT) is None
+        bar.get_by_role("button", name="Enable notifications").click()
+        page.wait_for_function("() => window.ocPushState === 'saved'", timeout=WAIT_MS)
+        assert device_on(page)
+    finally:
+        ctx.close()
+
+
+def test_another_account_signed_in_ends_the_first_ones_notifications_here(owui, pw):
+    """The browser's login becomes another account's without a sign-out in the app: the first one's push address goes, and
+    nothing is turned on for the second."""
+    ctx, page, _ = notified_device(pw, owui)
+    other = chrome(pw)
+    try:
+        token, _ = plain_account()
+        sign_in(other, token)
+        page.goto("about:blank")
+        ctx.clear_cookies()
+        ctx.add_cookies(other.cookies(BASE))
+        page.goto(BASE + "/")
+        assert ready(page) == "needs-enable"
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert page.evaluate(ENDPOINT) is None
+        assert json.loads(state(token).get("subscriptions") or "[]") == []
     finally:
         other.close()
         ctx.close()
