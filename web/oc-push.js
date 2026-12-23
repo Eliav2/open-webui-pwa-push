@@ -173,6 +173,7 @@
   // An answer nobody reads stays an open request of the page. With a few of them Chrome took the page for one that still loads,
   // and held back its first push subscription for a minute (ELI-713).
   const finished = (r) => r.text().catch(() => {});
+  const jsonOrNull = async (r) => { if (r.ok) return r.json(); await finished(r); return null; };
   const call = (path, body, own = OWN_KEPT) => fetch(path, {
     method: body ? "POST" : "GET",
     credentials: store.get("token") ? "omit" : "same-origin",
@@ -1888,18 +1889,20 @@
     }
     return fetch("/api/v1/chats/" + chat, {
       headers: { ...authHeaders(), [OWN_READ]: OWN_FRESH },
-    }).then((r) => {
-      if (r.headers.has(KEPT_HEADER) || r.headers.has(NOT_SAVED_HEADER)) return null;
-      if (r.ok) return r.json();
+    }).then(async (r) => {
+      const ofServer = !r.headers.has(KEPT_HEADER) && !r.headers.has(NOT_SAVED_HEADER);
+      if (ofServer && r.ok) return r.json();
+      await finished(r);
+      if (!ofServer) return null;
       // Open WebUI's 401 is also a login that ran out just now: gone only if the account still answers.
       return GONE_STATUS.has(r.status) ? session().then((u) => (u?.id === user ? GONE_CHAT : null)) : null;
     }).catch(() => null);
   };
   const kept = (chat) => fetch("/api/v1/chats/" + chat, {
     headers: { ...authHeaders(), [OWN_READ]: OWN_KEPT },
-  }).then((r) => (r.ok ? r.json() : null), () => null);
+  }).then(jsonOrNull).catch(() => null);
   const modelIds = () => fetch("/api/models", { headers: authHeaders() })
-    .then((r) => (r.ok ? r.json() : null)).then((j) => (j?.data ? new Set(j.data.map((m) => m.id)) : null), () => null);
+    .then(jsonOrNull).then((j) => (j?.data ? new Set(j.data.map((m) => m.id)) : null), () => null);
   // Already sent: a user message with this text after the message the first entry
   // followed, or written since it was queued (this device's clock, as Open WebUI stamps it).
   const taken = (server, x) => (x.sentAs || []).some((id) => server?.chat?.history?.messages?.[id]);

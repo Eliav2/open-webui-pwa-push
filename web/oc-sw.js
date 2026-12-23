@@ -109,7 +109,7 @@ async function ownIcon() {
     } catch (_) {}   // no manifest, or a sign-in page instead: Open WebUI's favicon
     const res = await fetch(src, { signal });
     const type = res.headers.get("content-type") || "";
-    if (!res.ok || res.type !== SAME_ORIGIN || !type.startsWith("image/")) return undefined;
+    if (!res.ok || res.type !== SAME_ORIGIN || !type.startsWith("image/")) return unused(res);
     const bytes = new Uint8Array(await res.arrayBuffer());
     let bin = "";
     for (let i = 0; i < bytes.length; i += BYTES_PER_CALL) bin += String.fromCharCode(...bytes.subarray(i, i + BYTES_PER_CALL));
@@ -191,13 +191,17 @@ self.addEventListener("push", (e) => {
 
 // Open WebUI's own API with the session cookie (same origin; Open WebUI reads
 // its `token` cookie when there is no Authorization header).
+const unused = (res) => { res?.body?.cancel().catch(() => {}); };   // an answer nobody reads stays an open request
 async function api(path, body, signal) {
   const r = await fetch(path, {
     method: body ? "POST" : "GET", credentials: "same-origin", redirect: "error", signal,
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!r.ok) throw new Error(path + " " + r.status);
+  if (!r.ok) {
+    unused(r);
+    throw new Error(path + " " + r.status);
+  }
   return r.json();
 }
 
@@ -773,6 +777,7 @@ async function chatLayout(req, original) {
   }
   try {
     const version = await fetch(VERSION_PATH, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(LIE_FI_MS) });
+    if (!version.ok) unused(version);
     if (!version.ok || (await version.json()).version !== CHAT_LAYOUT_VERSION) return fallback("version mismatch");
     const bytes = await original.clone().arrayBuffer();
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
@@ -969,8 +974,10 @@ async function principal(req) {
     if (err.name === ABORT || req.signal?.aborted) throw err;
     return undefined;
   }
-  if (down(response)) return undefined;
-  if (!keepable(response)) return null;
+  if (down(response) || !keepable(response)) {
+    unused(response);
+    return down(response) ? undefined : null;
+  }
   const user = await response.json().catch(() => null);
   return typeof user?.id === ID_TYPE && user.id ? user.id : null;
 }
@@ -985,7 +992,7 @@ async function accountCheck(req) {
     const res = await fetch(req, { cache: NO_STORE });
     if (down(res)) return res;
     const user = keepable(res) && await res.clone().json().catch(() => null);
-    if (epoch !== chatEpoch) continue;
+    if (epoch !== chatEpoch) { unused(res); continue; }
     if (!user?.id || (activeChatSession && activeChatSession.id !== user.id)) await invalidateChats();
     return res;
   }
