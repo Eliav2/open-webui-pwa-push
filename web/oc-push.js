@@ -129,6 +129,7 @@
     window.ocPushState = "no-token";
     document.getElementById("oc-push-bell")?.remove();
     document.getElementById("oc-push-mute-menu")?.remove();
+    document.getElementById(OFFER)?.remove();   // made for the account before; the next check offers again
   }
   function check(a) {
     if (!current(a)) throw new Error("Account changed");
@@ -347,24 +348,27 @@
   //    message or on its signed-out page, where it renews nothing. No answer, 428, 429, 5xx: nothing.
   // 2. Someone signed in: Open WebUI tells its other tabs, and this script.
   // Its sign-out needs neither: the service worker sees it (oc-sw.js signedOut).
-  async function lookAgain() {
+  // The same person as before: nothing changes, not even for a moment, or a tap on the offer just then would be refused.
+  async function lookAgain(mayBeOver) {
     while (running) await running;   // a check on its way would undo or outdate this one
-    invalidate();
-    return run();
-  }
-  const RENEWAL = "/api/v1/auths/sessions/refresh/browser", OK = 200;
-  async function renewalAnswered(answer) {
-    if (store.get("token") || (answer !== OK && answer !== UNAUTHORIZED)) return;
-    while (running) await running;
     const before = identity();
     const [id, status] = await session().then((u) => [u?.id, OK], (e) => ["", e.status]);
-    if (!current(before) || (id && id === cookieUser)) return;
-    if (id) return lookAgain();
-    if (status !== UNAUTHORIZED) return;
+    if (!current(before)) return;
+    if (id) {
+      while (running) await running;   // started meanwhile
+      if (id === cookieUser) return;
+      invalidate();
+      return run();
+    }
+    if (!mayBeOver || status !== UNAUTHORIZED) return;
     setTextUser("");
     if (!store.get("ocPushUser")) return;
     invalidate();
     await revokePush();
+  }
+  const RENEWAL = "/api/v1/auths/sessions/refresh/browser", OK = 200;
+  async function renewalAnswered(answer) {
+    if (!store.get("token") && (answer === OK || answer === UNAUTHORIZED)) await lookAgain(true);
   }
   let signedOutHere = false;   // signed out in this page: nothing is asked again until a sign-in
   // From the browser's record of the answers: Open WebUI 0.14 puts its own fetch over this script's when the script arrives
@@ -377,7 +381,7 @@
   }
   const SIGNED_IN = "login";
   if (PUSH && window.BroadcastChannel) {
-    new BroadcastChannel("webui-session").onmessage = ({ data }) => { if (data === SIGNED_IN && !store.get("token")) lookAgain(); };
+    new BroadcastChannel("webui-session").onmessage = ({ data }) => { if (data === SIGNED_IN && !store.get("token")) lookAgain(false).catch(() => {}); };
   }
 
   // The permission prompt needs a click (iOS requires one).

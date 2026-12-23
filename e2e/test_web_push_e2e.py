@@ -653,6 +653,44 @@ def test_a_fresh_sign_up_gets_the_offer_without_a_reload(owui, pw):
         ctx.close()
 
 
+# From the moment the offer shows, this script's login checks wait for the test.
+CHECKS_WAIT_FOR_OFFER = """(() => { const f = window.fetch; let go; const tapped = new Promise((ok) => { go = ok; });
+    window.ocE2eGo = go; window.ocE2eWaiting = 0;
+    window.fetch = function (input, init) {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+        if (url !== '/api/v1/auths/' || !new Headers(init?.headers).has('x-oc-own') || !document.getElementById('oc-push-offer'))
+            return f.call(this, input, init);
+        window.ocE2eWaiting++;
+        return tapped.then(() => f.call(this, input, init)); }; })()"""
+
+
+def test_a_tap_on_the_offer_while_the_login_is_checked_again(owui, pw):
+    """Signed up without a load: Open WebUI tells of the sign-in, and the login is checked once more just after the offer
+    shows. A tap right then turns notifications on all the same."""
+    ctx = chrome(pw)
+    ctx.add_init_script(CHECKS_WAIT_FOR_OFFER)
+    try:
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto(BASE + "/auth")
+        assert ready(page) == "no-token"
+        allow_notifications(ctx)
+        page.bring_to_front()
+        page.get_by_role("button", name="Sign up", exact=True).click()
+        page.locator("#name").fill("Quick")
+        page.locator("#email").fill(f"quick-{uuid.uuid4().hex[:8]}@e2e.example.com")
+        page.locator("input[type=password]").first.fill("e2e-pass-2")
+        page.get_by_role("button", name="Create Account").click()
+        page.locator("#oc-push-offer").wait_for(timeout=WAIT_MS)
+        page.wait_for_function("() => window.ocE2eWaiting > 0", timeout=WAIT_MS)
+        page.evaluate("() => { document.querySelector('#oc-push-offer button').click(); window.ocE2eGo(); }")
+        page.wait_for_function("() => /^(saved|error)/.test(window.ocPushState)", timeout=WAIT_MS)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert page.evaluate("() => window.ocPushState") == "saved" and page.evaluate(ENDPOINT)
+        assert page.locator("#oc-push-offer").count() == 0
+    finally:
+        ctx.close()
+
+
 def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser, push_service):
     ctx, page = browser
     token = owui

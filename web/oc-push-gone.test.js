@@ -369,6 +369,25 @@ test("signed in on the form: the same person stays on, another account ends it, 
   }
 });
 
+test("signed in again as the same person: the state is never lost, whatever the check answers", async () => {
+  for (const authStatus of [0, 401, 503, NO_ANSWER]) {
+    const opts = {cookie:true, wanted:"u1"};
+    const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, opts);
+    assert.equal(await p.sandbox.ocPushReady, "kept");
+    await until("the page's first reads, the bell after them", () => p.bell);
+    const seen = [];
+    let state = p.sandbox.ocPushState;
+    Object.defineProperty(p.sandbox, "ocPushState", { get: () => state, set: (v) => { seen.push(v); state = v; } });
+    opts.authStatus = authStatus;
+    const before = p.checks;
+    p.hear("login");
+    await until("the login check", () => p.checks > before);
+    await settle();
+    assert.deepEqual(seen, []);
+    assert.deepEqual(p.unsubscribed, []);
+  }
+});
+
 test("Open WebUI's \"logout\" message alone changes nothing: it asks for a new sign-in with a valid session too", async () => {
   const opts = {cookie:true, wanted:"u1"};
   const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, opts);
