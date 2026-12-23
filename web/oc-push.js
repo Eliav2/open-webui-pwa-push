@@ -42,6 +42,9 @@
   // 0.14.2+ uses an HttpOnly session cookie. Never synthesize a bearer
   // (including "Bearer null") or turn the cookie into a cache identity.
   let cookieUser = "", generation = 0;
+  // Whose the texts on this device are (drafts, messages waiting for the network): the account Open WebUI last confirmed on
+  // this page. Not cookieUser, which an odd answer empties: only a sign-out, another account or a refused login ends it.
+  let textUser = "";
   const PUSH_BLOCK = "oc-push-signed-out", LOGOUT_KEY = "ocPushLogout";
   async function revokePush() {
     store.set(LOGOUT_KEY, crypto.randomUUID());
@@ -55,7 +58,11 @@
       }),
     ]);
   }
-  addEventListener("storage", (event) => { if (event.key === LOGOUT_KEY) invalidate(); });
+  addEventListener("storage", (event) => {
+    if (event.key !== LOGOUT_KEY) return;
+    invalidate();
+    setTextUser("");
+  });
   const identity = () => ({ generation, logout: store.get(LOGOUT_KEY), user: cookieUser, token: store.get("token") });
   const current = (a) => a.generation === generation && a.logout === store.get(LOGOUT_KEY) && a.user === cookieUser && a.token === store.get("token");
   function invalidate() {
@@ -176,10 +183,14 @@
   async function ensure(explicit = false) {
     const before = identity();
     const cookie = !before.token;
-    if (cookie && !PUSH) return "no-token";
+    if (cookie && !PUSH) {   // the texts need the account with push off too
+      await session().then((user) => { if (current(before)) setTextUser(user?.id || ""); }, () => {});
+      return "no-token";
+    }
     if (cookie) {
       const user = await session().catch(async error => {
         check(before);
+        if (error.status === UNAUTHORIZED) setTextUser("");
         if (error.status === UNAUTHORIZED && store.get("ocPushUser")) {
           invalidate();
           await revokePush();
@@ -207,6 +218,7 @@
       }
       if (explicit && user.id !== cookieUser) throw new Error("Account changed; reload this page");
       cookieUser = user.id;
+      setTextUser(user.id);
     }
     // Open WebUI unregisters every service worker when it updates; this
     // registers ours again on the next page load.
@@ -1495,12 +1507,21 @@
   // keys from localStorage on each load.
   const DRAFT_COPY = "oc-draft:", LINE = "\n";
   const COMPLETIONS = "/api/chat/completions", SIGNOUT = "/api/v1/auths/signout";   // oc-sw.js SIGNOUT_PATH
-  // The signed-in user: Open WebUI's token is a JWT whose payload has its id.
+  // The signed-in user: Open WebUI's token is a JWT whose payload has its id. 0.14.2+ keeps it in a cookie scripts cannot
+  // read: there it is the account the server confirmed (textUser). "": not known, and nothing is kept, shown or sent.
   const tokenUser = () => {
     try {
       return JSON.parse(atob(store.get("token").split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).id || "";
-    } catch (_) { return ""; }
+    } catch (_) { return textUser; }
   };
+  function setTextUser(id) {
+    if (id === textUser) return;
+    textUser = id;
+    draftChat = "";   // its draft on this device is this account's
+    putDraftBack();
+    outboxNow();
+    if (id) dropGoneDrafts();
+  }
   const draftKey = (chat) => DRAFT_COPY + tokenUser() + ":" + chat;
   const dropKey = (k) => { try { localStorage.removeItem(k); } catch (_) {} };
   const draftKeys = (prefix = DRAFT_COPY) => {
@@ -1553,6 +1574,7 @@
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
     if (url.origin === location.origin && url.pathname === SIGNOUT) {
       invalidate();
+      setTextUser("");
       draftKeys().forEach(dropKey);
       return revokePush().catch(() => {}).then(() => draftFetch.call(this, input, init));
     }
@@ -1578,7 +1600,7 @@
     if (!(await call("/api/v1/auths/", null, OWN_FRESH).catch(() => null))?.id) return;
     const gone = (res) => res?.status === NO_CHAT && !res.headers.get(NOT_SAVED_HEADER) && !res.headers.get(KEPT_HEADER);
     const ask = (path) => fetch(path, {
-      headers: { Authorization: "Bearer " + store.get("token"), [OWN_READ]: OWN_FRESH },
+      headers: { ...authHeaders(), [OWN_READ]: OWN_FRESH },
     }).catch(() => null);
     for (const k of list) {
       const chat = k.slice(own.length);
@@ -1621,6 +1643,8 @@
   const UNAUTHORIZED = 401, FORBIDDEN = 403, NOT_FOUND = 404;
   const GONE_STATUS = new Set([UNAUTHORIZED, FORBIDDEN, NOT_FOUND]);   // Open WebUI's answers for a chat that is not there
   const WAITING = "Waiting for the network";
+  const OLDER = "Not sent yet";
+  const NO_ACCOUNT = "Offline: your account isn't confirmed yet. Your text stays in the box.";
   const CHAT_GONE = "Not sent: this chat no longer exists";
   const MODEL_GONE = "Not sent: this chat's model is no longer available";
   const NEW_CHAT_OFFLINE = "Offline: a new chat needs the network. Your text stays in the box.";
@@ -1656,6 +1680,7 @@
   async function outbox(chat) {
     if (!outboxDb) return [];
     const me = tokenUser();
+    if (!me) return [];
     const all = await tx("readonly", (st) => (chat ? st.index(BY_CHAT).getAll(chat) : st.getAll()));
     return all.filter((x) => x.uuid !== PROBE_KEY && x.user === me).sort((a, b) => a.at - b.at);
   }
@@ -1685,17 +1710,18 @@
   // The chat as the server has it now; GONE_CHAT when it is not there; nothing when
   // the network did not answer (the worker's kept copy, or its "not saved" error).
   const GONE_CHAT = "gone";
-  const fromServer = (chat) => fetch("/api/v1/chats/" + chat, {
-    headers: { Authorization: "Bearer " + store.get("token"), [OWN_READ]: OWN_FRESH },
+  // Null too when the login is not (or no longer) the account whose texts these are: a 401 then says nothing about the chat.
+  const fromServer = async (chat) => (await session().catch(() => null))?.id !== tokenUser() ? null : fetch("/api/v1/chats/" + chat, {
+    headers: { ...authHeaders(), [OWN_READ]: OWN_FRESH },
   }).then((r) => {
     if (r.headers.has(KEPT_HEADER) || r.headers.has(NOT_SAVED_HEADER)) return null;
     if (r.ok) return r.json();
     return GONE_STATUS.has(r.status) ? GONE_CHAT : null;
   }, () => null);
   const kept = (chat) => fetch("/api/v1/chats/" + chat, {
-    headers: { Authorization: "Bearer " + store.get("token"), [OWN_READ]: OWN_KEPT },
+    headers: { ...authHeaders(), [OWN_READ]: OWN_KEPT },
   }).then((r) => (r.ok ? r.json() : null), () => null);
-  const modelIds = () => fetch("/api/models", { headers: { Authorization: "Bearer " + store.get("token") } })
+  const modelIds = () => fetch("/api/models", { headers: authHeaders() })
     .then((r) => (r.ok ? r.json() : null)).then((j) => (j?.data ? new Set(j.data.map((m) => m.id)) : null), () => null);
   // Already sent: a user message with this text after the message the first entry
   // followed, or written since it was queued (this device's clock, as Open WebUI stamps it).
@@ -1703,8 +1729,12 @@
     m.role === USER_ROLE && same(m.content, text) &&
     ((first.parent && m.parentId === first.parent) || m.timestamp >= Math.floor(first.at / MS_PER_S)));
 
+  // `auto`: goes by itself once the network is back. An entry without it was written before ELI-713's repair, may be days old
+  // and its chat moved on: it goes only when the person says so (its Send).
   async function add(chat, text, parent, models, title, at = Date.now()) {
-    await keep({ uuid: crypto.randomUUID(), user: tokenUser(), chat, parent, models, title, text, at });
+    const user = tokenUser();
+    if (!user) throw new Error("no account");
+    await keep({ uuid: crypto.randomUUID(), user, chat, parent, models, title, text, at, auto: true });
     drawOutbox();
   }
   // Send with no network: the box's text goes to the outbox. The box empties at
@@ -1712,6 +1742,7 @@
   // text back if it could not be kept.
   async function queueFromBox(box, text) {
     const chat = chatIdNow();
+    if (!tokenUser()) return notice(NO_ACCOUNT);
     if (!chat) return notice(NEW_CHAT_OFFLINE);
     if (parked === chat) return notice(NOT_SAVED_OFFLINE);
     if (filesInDraft(chat)) return notice(FILES_OFFLINE);
@@ -1805,7 +1836,7 @@
     }
   }
   async function flushChat(chat) {
-    const list = await outbox(chat);
+    const list = (await outbox(chat)).filter((x) => x.auto);
     if (!list.length || chatIdNow() !== chat) return;
     const server = await fromServer(chat);
     if (!server) return;   // no network after all
@@ -1848,7 +1879,7 @@
     const foot = document.createElement("div");
     foot.style.cssText = "display:flex;gap:10px;align-items:center;margin-top:4px;font-size:12px;opacity:.7";
     const state = document.createElement("span");
-    state.textContent = x.reason || WAITING;
+    state.textContent = x.reason || (x.auto ? WAITING : OLDER);
     state.setAttribute("role", "status");
     const btn = (text, fn) => {
       const k = document.createElement("button");
@@ -1858,6 +1889,13 @@
       k.onclick = fn;
       return k;
     };
+    if (!x.auto) {
+      foot.append(btn("Send", async () => {
+        await keep({ ...x, auto: true, reason: "" });
+        held = "";
+        outboxNow();
+      }));
+    }
     foot.append(state, btn("Edit", async () => {
       const box = document.getElementById("chat-input");
       if (!box || boxText(box)) return;

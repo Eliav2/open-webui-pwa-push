@@ -3733,24 +3733,20 @@ def send(page, text):
 
 @needs_offline
 def test_messages_sent_offline_wait_and_go_once_as_one_message(owui, browser):
-    """Two messages sent offline wait above the box (they outlive a reload), the box is empty, the
-    server has nothing; back online they go as ONE message, joined with a blank line, and the
-    waiting ones go. A load afterwards sends nothing again."""
+    """Two messages sent offline wait above the box, the box is empty, the server has nothing; back online they go by
+    themselves as ONE message, joined with a blank line, and the waiting ones go. A load afterwards sends nothing again."""
     ctx, page = browser
     page.bring_to_front()
     chat, _ = new_chat(owui, "stub", "Chat Outbox " + uuid.uuid4().hex[:6])
     warm(page, chat)
     ctx.set_offline(True)
     try:
-        page.reload(timeout=WAIT_MS)
         page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
         send(page, "first offline")
         send(page, "second offline")
         page.locator(OUTBOX_ITEM).nth(1).wait_for(timeout=WAIT_MS)
         assert page.locator("#chat-input").inner_text().strip() == ""
         shot(page, "outbox-waiting")
-        page.reload(timeout=WAIT_MS)
-        page.locator(OUTBOX_ITEM).nth(1).wait_for(timeout=WAIT_MS)
         assert page.locator(OUTBOX_ITEM).count() == 2
         # What waits is not also a draft: no copy of it, and the box stays empty.
         assert not page.evaluate(COPY_OF, chat), "a text in the outbox kept its draft copy"
@@ -3821,7 +3817,7 @@ def test_two_tabs_back_online_together_send_it_once(owui, browser):
             page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
             send(page, "from two tabs")
             page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
-            other.reload(timeout=WAIT_MS)
+            other.evaluate("() => window.dispatchEvent(new Event('offline'))")   # the other tab draws what waits, as on the event
             other.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
         finally:
             ctx.set_offline(False)
@@ -3845,14 +3841,14 @@ def test_messages_waiting_in_another_chat_say_where_and_go_only_there(owui, brow
     warm(page, a)
     ctx.set_offline(True)
     try:
-        page.reload(timeout=WAIT_MS)
         page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
         send(page, "waiting in A")
         page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
-        page.goto(f"{BASE}/c/{b}")
-        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        page.goto("about:blank")   # the app is closed before the network is back
     finally:
         ctx.set_offline(False)
+    page.goto(f"{BASE}/c/{b}")
+    page.locator("#chat-input").wait_for(timeout=WAIT_MS)
     others = page.locator("#oc-outbox-elsewhere")
     others.wait_for(timeout=WAIT_MS)
     assert others.inner_text() == f"1 message waiting in Chat Waiting {tag}"
@@ -3897,6 +3893,119 @@ def test_a_waiting_message_whose_chat_was_deleted_stays_with_the_reason(owui, br
     page.wait_for_function("() => document.getElementById('chat-input')?.innerText.includes('to a chat that goes')", timeout=WAIT_MS)
     settled(page, f"() => ({OUTBOX_COUNT})().then((n) => n === 0)")
     page.evaluate("() => document.getElementById('chat-input').editor.commands.clearContent(true)")
+
+
+WAITING_ENTRY = """([user, chat, text, auto]) => new Promise((ok, no) => { const r = indexedDB.open('oc-outbox', 1);
+    r.onerror = () => no(r.error);
+    r.onsuccess = () => { const t = r.result.transaction('entries', 'readwrite');
+      t.objectStore('entries').put({uuid: crypto.randomUUID(), user, chat, parent: null, models: ['stub'], title: '', text, at: Date.now() - 864e5, ...(auto ? {auto} : {})});
+      t.oncomplete = () => { r.result.close(); ok(true); }; }; })"""
+STORED_TEXTS = """() => new Promise((ok, no) => { const r = indexedDB.open('oc-outbox', 1); r.onerror = () => no(r.error);
+    r.onsuccess = () => { const g = r.result.transaction('entries').objectStore('entries').getAll();
+      g.onsuccess = () => { r.result.close(); ok(g.result.map((x) => x.text).filter(Boolean)); }; }; })"""
+NOTHING_SENT_S = 6   # several of the app's reads are answered in it, each a chance to send
+
+
+@needs_offline
+def test_a_waiting_message_never_brings_up_the_sign_in_page_and_goes_after_the_app_was_closed(owui, pw):
+    """ELI-713 (Open WebUI 0.14.3): a message waits, the app is closed and opened again with the network back. The chat opens,
+    not the sign-in page, and the message goes, once."""
+    chat, _ = new_chat(owui, "stub", "Chat Closed " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        warm(page, chat)
+        ctx.set_offline(True)
+        page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
+        send(page, "before closing")
+        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+        page.goto("about:blank")
+        ctx.set_offline(False)
+        page.goto(f"{BASE}/c/{chat}")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        wait_user_texts(owui, chat, ["hi", "before closing"])
+        settled_none_sent(page, owui, chat, ["hi", "before closing"])
+        assert "/auth" not in page.url
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_messages_from_before_wait_for_the_person_and_unowned_ones_are_not_shown(owui, pw):
+    """ELI-713: what an earlier version left on the device. With this account: shown in its chat with Send, Edit, Delete, and
+    never sent by itself; Send sends it, once. With no account: not shown, not sent, not deleted."""
+    chat, _ = new_chat(owui, "stub", "Chat Before " + uuid.uuid4().hex[:6])
+    me = api("/api/v1/auths/", token=owui)["id"]
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        warm(page, chat)
+        page.evaluate(WAITING_ENTRY, [me, chat, "days old", False])
+        page.evaluate(WAITING_ENTRY, ["", chat, "nobody's", False])
+        page.reload()
+        item = page.locator(OUTBOX_ITEM)
+        item.first.wait_for(timeout=WAIT_MS)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert item.count() == 1 and "days old" in item.inner_text(), item.all_inner_texts()
+        assert [b for b in ("Send", "Edit", "Delete") if item.get_by_role("button", name=b).count() == 1] == ["Send", "Edit", "Delete"]
+        assert user_texts(owui, chat) == ["hi"] and "/auth" not in page.url
+        item.get_by_role("button", name="Send").click()
+        wait_user_texts(owui, chat, ["hi", "days old"])
+        page.locator(OUTBOX_ITEM).first.wait_for(state="detached", timeout=WAIT_MS)
+        assert page.evaluate(STORED_TEXTS) == ["nobody's"]
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_a_waiting_message_is_never_shown_to_or_sent_by_another_account(owui, pw):
+    """ELI-713: a message waits for the first account; another one signs in on the same browser. It sees and sends nothing of
+    it, and it is still there for the first account."""
+    chat, _ = new_chat(owui, "stub", "Chat Mine " + uuid.uuid4().hex[:6])
+    b_cred = {"name": "E2E D", "email": f"d-{uuid.uuid4().hex[:8]}@e2e.example.com", "password": "e2e-pass-d"}
+    b_token = api("/api/v1/auths/signup", b_cred)["token"]
+    api("/api/v1/users/user/settings/update", {"ui": {"showChangelog": False}}, b_token)
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        warm(page, chat)
+        ctx.set_offline(True)
+        page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
+        send(page, "the first account's")
+        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+        page.goto("about:blank")
+        ctx.set_offline(False)
+        ctx.clear_cookies()   # the login changed without a sign-out in the app
+        page = sign_in(ctx, b_token)
+        page.goto(BASE + "/")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert page.locator(OUTBOX_ITEM).count() == 0 and page.locator("#oc-outbox-elsewhere").count() == 0
+        assert "first account" not in page.locator("body").inner_text()
+        assert user_texts(owui, chat) == ["hi"]
+        assert page.evaluate(STORED_TEXTS) == ["the first account's"]
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_a_login_that_ran_out_is_renewed_when_a_chat_is_opened(owui, pw):
+    """ELI-713: the 15-minute cookie is gone, the session is not (a phone that slept). Opening a chat renews it: the chat opens,
+    not the sign-in page and not Open WebUI's home."""
+    chat, answer = new_chat(owui, "stub", "Chat Slept " + uuid.uuid4().hex[:6])
+    say(owui, chat, answer, "after the sleep")
+    other, _ = new_chat(owui, "stub", "Chat Awake " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        warm(page, other)
+        link = sidebar_link(page, chat)
+        ctx.clear_cookies(name="token")
+        link.click()
+        page.get_by_text("after the sleep").first.wait_for(timeout=WAIT_MS)
+        assert page.url.endswith("/c/" + chat)
+    finally:
+        ctx.close()
 
 
 @needs_offline
