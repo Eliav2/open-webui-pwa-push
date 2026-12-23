@@ -1895,6 +1895,13 @@
     box.editor.commands.setContent(text.split(LINE).map((l) => `<p>${esc(l)}</p>`).join(""), true);
     return true;
   }
+  // The cursor after the box's text, now. The editor's own command moves the focus on the next frame: keys pressed until then
+  // went to the page, and with a slow frame an edited message lost its change, its Enter too.
+  function typeOn(box) {
+    if (!box.editor) return;
+    box.editor.commands.focus("end");
+    box.editor.view.focus();
+  }
   const same = (a, b) => String(a ?? "").replace(/\s+/g, " ").trim() === String(b ?? "").replace(/\s+/g, " ").trim();
   const filesInDraft = (chat) => {   // Open WebUI's own draft of the box (sessionStorage), with its files
     try { return (JSON.parse(sessionStorage.getItem("chat-input-" + chat) || "{}").files || []).length > 0; } catch (_) { return false; }
@@ -2185,7 +2192,7 @@
     const rest = all.replace(text, () => "").trim();
     if (!rest) return clearBox(box);
     fillBox(box, rest);
-    box.editor?.commands.focus("end");
+    typeOn(box);
     if (chatIdNow() === chat) setDraft(chat, rest);
   }
   async function flushChat(chat) {
@@ -2306,7 +2313,7 @@
       if (!box || boxText(box) || !takeBack(x)) return;
       fillBox(box, x.text);
       setDraft(x.chat, x.text);
-      box.editor?.commands.focus("end");
+      typeOn(box);
       await drop([x]);
       drawOutbox();
     }), btn("Copy", () => navigator.clipboard.writeText(x.text).then(() => notice(COPIED), () => notice(COPY_FAILED))), btn("Delete", async () => {

@@ -3930,9 +3930,20 @@ def until(page, what, fn):
         page.wait_for_timeout(100)
 
 
+WHERE_IS_THE_TEXT = """async () => ({box: document.getElementById('chat-input')?.innerText,
+    focus: document.activeElement?.id || document.activeElement?.tagName,
+    locked: !!document.getElementById('chat-input')?.closest('form')?.inert, online: navigator.onLine,
+    outbox: (await window.ocOutbox?.entries())?.map((x) => [x.text, x.auto, x.reason]), held: window.ocOutboxHeld,
+    says: [...document.querySelectorAll('.oc-outbox-item [role=status]')].map((x) => x.textContent),
+    drafts: Object.keys(localStorage).filter((k) => k.startsWith('oc-draft:')).map((k) => localStorage[k])})"""
+
+
 def wait_user_texts_pumped(page, token, chat, want):
     """wait_user_texts for a test that answers the send itself: its sleep would hold that answer up."""
-    until(page, f"server user messages are not {want}", lambda: user_texts(token, chat) == want)
+    try:
+        until(page, f"server user messages are not {want}", lambda: user_texts(token, chat) == want)
+    except AssertionError as e:   # where the text is instead
+        raise AssertionError(f"{e}\nserver: {user_texts(token, chat)}\npage: {json.dumps(page.evaluate(WHERE_IS_THE_TEXT))}") from None
 
 
 def comes_to_the_front(page):
@@ -4751,6 +4762,109 @@ def test_a_draft_copy_follows_what_the_editor_does_without_an_input_event(owui, 
         ctx.close()
 
 
+CHANGE_STORED = """(what) => new Promise((ok, no) => { const r = indexedDB.open('oc-outbox', 1); r.onerror = () => no(r.error);
+    r.onsuccess = () => { const t = r.result.transaction('entries', 'readwrite'), s = t.objectStore('entries'), g = s.getAll();
+      g.onsuccess = () => g.result.filter((x) => x.text).forEach((x) => (what === 'deleted' ? s.delete(x.uuid) : s.put({...x, user: 'another'})));
+      t.oncomplete = () => { r.result.close(); ok(); }; }; })"""
+STORED_WITH_TRIES = """() => new Promise((ok, no) => { const r = indexedDB.open('oc-outbox', 1); r.onerror = () => no(r.error);
+    r.onsuccess = () => { const g = r.result.transaction('entries').objectStore('entries').getAll();
+      g.onsuccess = () => { r.result.close(); ok(g.result.filter((x) => x.text).map((x) => [x.text, x.user, x.reason || '', (x.sentAs || []).length])); }; }; })"""
+CHANGE_AFTER_THE_CLICK = f"""(what) => {{ const f = window.fetch, change = {CHANGE_STORED};   // before the outbox writes to its entry
+    window.fetch = async function (input, init) {{
+        if (String(input.url || input).includes('/api/chat/completions') && !window.ocE2eChanged) {{
+            window.ocE2eChanged = true; await change(what); }}
+        return f.call(this, input, init); }}; }}"""
+
+
+@needs_offline
+@pytest.mark.parametrize("what", ["deleted", "of_another_account"])
+@pytest.mark.parametrize("when", ["while_claimed", "after_the_click"])
+def test_a_stored_message_changed_during_a_wait_is_not_written_back(owui, pw, when, what):
+    """ELI-713: a stored message is deleted, or becomes another account's, while the page waits: for the chat that says whose it
+    is, or between the outbox's click and the request. What the page writes afterwards never brings it back or takes it over."""
+    chat, _ = new_chat(owui, "stub", "Chat Not Back " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    held, hold = [], [False]
+    def read(route):
+        if hold[0] and route.request.method == "GET":
+            return held.append(route)
+        route.fallback()
+    try:
+        if when == "while_claimed":
+            warm(page, chat)
+            page.evaluate(WAITING_ENTRY, ["", chat, "changed meanwhile", False])
+            ctx.route("**/api/v1/chats/" + chat, read)
+            hold[0] = True
+            comes_to_the_front(page)
+            until(page, "the chat was not read", lambda: held)
+            page.evaluate(CHANGE_STORED, what)
+            hold[0] = False
+            for r in held:
+                r.fallback()
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        else:
+            queued_offline(ctx, page, chat, "changed meanwhile")
+            page.evaluate(CHANGE_AFTER_THE_CLICK, what)
+            with sends_go(ctx, lambda r: r.abort(SEND_FAILED_ON_NETWORK)) as tries:
+                ctx.set_offline(False)
+                until(page, "nothing was sent", lambda: tries)
+                page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert page.evaluate(STORED_WITH_TRIES) == ([] if what == "deleted" else [["changed meanwhile", "another", "", 0]])
+        assert page.locator(OUTBOX_ITEM).count() == 0 and user_texts(owui, chat) == ["hi"]
+    finally:
+        ctx.close()
+
+
+HOLD_FRAMES = """() => { const f = window.requestAnimationFrame, waiting = [];   // no frame is drawn until ocE2eFrames()
+    window.requestAnimationFrame = (cb) => waiting.push(cb);
+    window.ocE2eFrames = () => { window.requestAnimationFrame = f; waiting.splice(0).forEach((cb) => f.call(window, cb)); }; }"""
+
+
+@needs_offline
+@pytest.mark.parametrize("enter", ["before_the_read_ends", "after_it"])
+def test_keys_pressed_right_after_edit_reach_the_box_before_the_next_frame(owui, pw, enter):
+    """ELI-713: Edit puts the waiting text in the box, and the person types on at once, before the page has drawn a frame (a slow
+    device). Every key counts, and the message goes once as edited, whether the outbox's read of the chat has ended or not."""
+    chat, _ = new_chat(owui, "stub", "Chat Edit Now " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    held, hold = [], [True]
+    def read(route):
+        if hold[0] and route.request.method == "GET":
+            return held.append(route)
+        route.fallback()
+    def let_go():
+        hold[0] = False
+        for r in held:
+            r.fallback()
+    try:
+        queued_offline(ctx, page, chat, "taken back")
+        ctx.route("**/api/v1/chats/" + chat, read)
+        with sends_go(ctx, lambda r: r.fallback()) as tries:
+            ctx.set_offline(False)
+            until(page, "the chat was not read", lambda: held)
+            page.evaluate(HOLD_FRAMES)
+            page.locator(OUTBOX_ITEM).get_by_role("button", name="Edit").click()   # a real one: it takes the focus
+            page.keyboard.type(" and changed")
+            assert page.evaluate(BOX_TEXT).strip() == "taken back and changed"
+            page.evaluate("() => window.ocE2eFrames()")
+            if enter == "after_it":
+                let_go()
+                page.wait_for_timeout(NOTHING_SENT_S * 1000)
+                assert tries == []
+            page.keyboard.press("Enter")
+            if hold[0]:
+                until(page, "nothing was sent", lambda: tries)
+                let_go()
+            wait_user_texts_pumped(page, owui, chat, ["hi", "taken back and changed"])
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert user_texts(owui, chat) == ["hi", "taken back and changed"] and len(tries) == 1, tries
+            assert page.evaluate(STORED_TEXTS) == [] and page.evaluate(BOX_TEXT).strip() == ""
+    finally:
+        ctx.close()
+
+
 KEY_GAP_MS = 70   # a person typing at a normal speed
 
 
@@ -5136,6 +5250,12 @@ def shown(page):
     return page.evaluate(NOTES)
 
 
+# Before the diagnostics open tabs of their own: what the worker did with each push, and what it decides by.
+WORKER_SAID = """async () => ({decided: (window.ocPushSeen || []).map((d) => [d.shown, d.payload.chat_id || d.payload.channel_id]),
+    marks: await caches.open('oc-push-signed-out').then((c) => c.keys()).then((ks) => ks.length),
+    focused: document.hasFocus(), visible: document.visibilityState})"""
+
+
 def wait_shown(page, tag):
     """Waits until a notification with this tag is showing; returns it."""
     end = time.time() + PUSH_WAIT_MS / 1000
@@ -5144,6 +5264,7 @@ def wait_shown(page, tag):
         if found:
             return found[0]
         time.sleep(STATE_POLL_S)
+    print("the worker's decisions here (none: it never got the push, or a sign-out mark stopped it):", json.dumps(page.evaluate(WORKER_SAID)))
     print(push_diagnostics(page))
     print("shown now:", json.dumps(shown(page)))
     for other in ALL_DEVICES:
