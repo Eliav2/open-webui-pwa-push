@@ -704,7 +704,7 @@ def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser, push_se
     assert d["shown"]
 
 
-def test_a_subscription_the_push_service_retired_is_replaced_on_the_next_load(owui, browser, push_service):
+def test_a_subscription_the_push_service_retired_is_replaced_on_the_next_load(owui, browser, subscribed, push_service):
     """A push service can retire a subscription the browser keeps (Chrome still lists it, no
     pushsubscriptionchange). The function then drops it and remembers its fingerprint in `gone`
     (GoneTests; the round trip with a real 410); the page's next load replaces it instead of saving
@@ -1145,7 +1145,7 @@ def side_chat(token, parent, question):
     return side, msg
 
 
-def test_a_side_chats_notification_opens_its_parent_with_the_side_chat_in_the_panel(owui, browser, push_service):
+def test_a_side_chats_notification_opens_its_parent_with_the_side_chat_in_the_panel(owui, browser, subscribed, push_service):
     """A reply in a side chat: the tap opens the parent chat, its panel showing the side chat, not the side
     chat as a chat of its own. Mute, read and reply still act on the side chat."""
     ctx, page = browser
@@ -1174,7 +1174,7 @@ def test_a_side_chats_notification_opens_its_parent_with_the_side_chat_in_the_pa
     page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=side, timeout=WAIT_MS)
 
 
-def test_a_side_chats_tap_with_the_parent_already_open_shows_the_side_chat(owui, browser):
+def test_a_side_chats_tap_with_the_parent_already_open_shows_the_side_chat(owui, browser, subscribed):
     """The parent is on screen with its sheet closed (on a phone the sheet lists only the side tabs, the main
     chat being the page itself): the tap opens the sheet on the side chat's tab, with no load."""
     ctx, page = browser
@@ -1191,7 +1191,7 @@ def test_a_side_chats_tap_with_the_parent_already_open_shows_the_side_chat(owui,
     assert page.evaluate("() => performance.timeOrigin") == origin, "the page was loaded again"
 
 
-def test_the_page_script_finds_open_webuis_tabs_button_and_tab_by_structure(owui, browser):
+def test_the_page_script_finds_open_webuis_tabs_button_and_tab_by_structure(owui, browser, subscribed):
     """The DOM contract of oc-push.js pendingSide, pinned against the real Open WebUI: its Tabs button is
     found without its (translated) label, and a side chat's tab has the id `chat-panel-<tab id>`."""
     ctx, page = browser
@@ -1554,7 +1554,7 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
         put_state(token, {"mutes": "{}", "folder_mutes": "{}"})
         page.set_viewport_size({"width": 390, "height": 844})
 
-def test_the_mute_menu_on_top_with_a_gutter_and_the_day(owui, browser):
+def test_the_mute_menu_on_top_with_a_gutter_and_the_day(owui, browser, subscribed):
     """H2: an Open WebUI toast over the bell's menu does not take its taps; H4: on a phone the menu keeps
     a gutter at both edges; H5: a mute that ends on another day says which day."""
     ctx, page = browser
@@ -3227,8 +3227,8 @@ def test_with_no_page_kept_and_no_network_the_app_shows_its_own_offline_page(owu
 
 @needs_offline
 def test_offline_the_notifications_offer_steps_aside_for_the_pill(owui, pw):
-    """The "Enable notifications" offer sits where the offline pill is: offline it goes (the
-    network going, or opened offline), and it comes back with the network."""
+    """The "Enable notifications" offer sits where the offline pill is: offline it goes, and it
+    comes back with the network."""
     chat, _ = new_chat(owui, "stub", "Chat Offer Offline")
     ctx, page = own_chrome(pw, owui)
     offer, pill = page.locator(OFFER), page.locator("#oc-offline")
@@ -3240,9 +3240,6 @@ def test_offline_the_notifications_offer_steps_aside_for_the_pill(owui, pw):
         try:
             pill.wait_for(timeout=WAIT_MS)
             offer.wait_for(state="detached", timeout=WAIT_MS)
-            page.reload(timeout=WAIT_MS)
-            pill.wait_for(timeout=WAIT_MS)
-            assert ready(page) == "no-permission"
             shot(page, "offline-offer")
             assert offer.count() == 0, "the offer covers the offline pill"
         finally:
@@ -3250,6 +3247,24 @@ def test_offline_the_notifications_offer_steps_aside_for_the_pill(owui, pw):
         offer.wait_for(timeout=WAIT_MS)
         pill.wait_for(state="detached", timeout=WAIT_MS)
     finally:
+        ctx.close()
+
+
+@pytest.mark.xfail(strict=True, reason="ELI-653: with the cookie sign-in, a load without a network ends on Open WebUI's sign-in page")
+@needs_offline
+def test_opened_offline_the_app_shows_the_pill_and_no_notifications_offer(owui, pw):
+    """The same with the app opened offline."""
+    chat, _ = new_chat(owui, "stub", "Chat Offer Opened Offline")
+    ctx, page = own_chrome(pw, owui)
+    try:
+        warm(page, chat)
+        ctx.set_offline(True)
+        page.reload(timeout=WAIT_MS)
+        page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
+        assert ready(page) == "no-permission"
+        assert page.locator(OFFER).count() == 0, "the offer covers the offline pill"
+    finally:
+        ctx.set_offline(False)
         ctx.close()
 
 
