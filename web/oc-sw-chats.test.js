@@ -956,3 +956,63 @@ test("bearer offline: a denial (401) seen by a restarted worker deletes the toke
   third.authn.offline = true;
   await noPrivate(await until(privateRead(third, TOKEN_A, { client: "reloaded-page" }), () => third.net.fail(chatUrl(CHAT))));
 });
+
+// ELI-713: Open WebUI's own account check (GET /api/v1/auths/ with the cookie) decides whether its app opens or its sign-in
+// page does. Something else dropping the kept chats while that check is on its way is no change of account: the check is
+// asked again and answered, not failed.
+const WHO_URL = ORIGIN + "/api/v1/auths/";
+const whoChecks = (w) => {
+  const held = [];
+  w.authn.delay = () => new Promise((resolve) => { held.push(resolve); reached(); });
+  return { held, answer(id) { held.shift()(new SiteResponse(JSON.stringify({ id }), { status: id ? OK : 401 })); } };
+};
+test("ELI-713: a request refused for a bad login while Open WebUI checks its account: the check is answered, not failed", async () => {
+  const w = worker();
+  await seedPrivate(w, null);
+  const check = whoChecks(w);
+  const who = w.read(WHO_URL, { auth: null });
+  await turnsUntil(() => check.held.length === 1);
+  const odd = w.read(chatUrl(CHAT), { auth: "Bearer null" });
+  await turnsUntil(() => check.held.length === 2);
+  check.held.splice(1, 1)[0](new SiteResponse("{}", { status: 401 }));
+  await odd;
+  check.answer("A");
+  while (check.held.length) check.answer("A");
+  const res = await who;
+  assert.equal(res.type, "basic", "Response.error() sends Open WebUI to its sign-in page");
+  assert.equal((await res.json()).id, "A");
+});
+test("ELI-713: a bad login that is not the session's own leaves the session's kept chats", async () => {
+  const w = worker();
+  await seedPrivate(w, null);
+  const odd = w.read(chatUrl(CHAT), { auth: "Bearer nobody" });
+  w.authn.user = null;
+  await odd.catch(() => {});
+  w.authn.user = "A";
+  w.authn.offline = true;
+  assert.equal(await text(await until(privateRead(w, null), () => fail502(w))), "private A");
+});
+test("ELI-713: the account really changed while the check was on its way: the answer is the new account, never the old", async () => {
+  const w = worker();
+  await seedPrivate(w, null);
+  const check = whoChecks(w);
+  const who = w.read(WHO_URL, { auth: null });
+  await turnsUntil(() => check.held.length === 1);
+  const logout = w.read(ORIGIN + "/api/v1/auths/signout", { auth: null, method: "POST" });
+  await logout;
+  check.answer("A");   // asked before the sign-out: of no use
+  await turnsUntil(() => check.held.length === 1);
+  check.answer("B");
+  assert.equal((await (await who).json()).id, "B");
+});
+test("ELI-713: the session's cookie is refused (it ran out): the page gets the server's own 401 and can renew, and no kept chat", async () => {
+  const w = worker();
+  await seedPrivate(w, null);
+  w.authn.user = null;
+  const open = privateRead(w, null);
+  await asked(w, chatUrl(CHAT), 2);
+  w.net.answer(chatUrl(CHAT), "{}", 401);
+  const res = await open;
+  assert.equal(res.status, 401);
+  await noPrivate(res);
+});

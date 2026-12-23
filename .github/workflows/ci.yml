@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: Eliav2/openclaw-openwebui-integration
-          ref: 1958c8e09aa0c9eeed776be8867b4d081859c3d4
+          ref: 77e3756d8e0da43679b2148b69608c0d173e997a
           path: pipe
       - uses: astral-sh/setup-uv@v10.3.3
       - uses: oven-sh/setup-bun@v2

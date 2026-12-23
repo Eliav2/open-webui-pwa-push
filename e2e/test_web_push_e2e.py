@@ -50,7 +50,51 @@ DRAFT_RESTORE_WAIT_MS = 4000  # Open WebUI has loaded the chat and handled its o
 SECRETS = ("STUB-SECRET-REPLY", "PIPE-SECRET-REPLY")
 
 
+# Open WebUI 0.14.2+ signs a browser in with a cookie its scripts cannot read, and a token lasts 15 minutes. A token here is the
+# name of a signed-in user: api() sends that user's latest one, sign_in() signs a browser in as them with the real form.
+SIGNED_IN = {}   # the token first given -> {cred, token (the latest), at}
+RENEW_TOKEN_S = 600
+SIGN_PATHS = ("/api/v1/auths/signin", "/api/v1/auths/signup")
+
+
+def live_token(token):
+    user = SIGNED_IN.get(token)
+    if not user:
+        return token
+    if time.time() - user["at"] > RENEW_TOKEN_S:
+        cred = {k: user["cred"][k] for k in ("email", "password")}
+        user.update(token=request_api(SIGN_PATHS[0], cred)["token"], at=time.time())
+    return user["token"]
+
+
 def api(path, body=None, token=None, method=None):
+    answer = request_api(path, body, live_token(token), method)
+    if path in SIGN_PATHS:
+        SIGNED_IN[answer["token"]] = {"cred": body, "token": answer["token"], "at": time.time()}
+    return answer
+
+
+def sign_in(ctx, token):
+    """Signs this browser in as that user the way a person does: Open WebUI's own form. Without our two scripts, so a
+    test still sees their first load. Returns the page, empty."""
+    cred = SIGNED_IN[token]["cred"]
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    ours = re.compile(r"/(oc-sw|static/loader)\.js$")
+    ctx.route(ours, lambda route: route.abort())
+    try:
+        page.goto(BASE + "/auth")
+        page.locator("#email").fill(cred["email"])
+        page.locator("#password").fill(cred["password"])
+        page.locator("button[type=submit]").first.click()
+        page.wait_for_url(lambda url: "/auth" not in url, timeout=WAIT_MS)
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        page.goto("about:blank")
+    finally:
+        ctx.unroute(ours)
+    return page
+
+
+def request_api(path, body=None, token=None, method=None):
     req = urllib.request.Request(OWUI + path, data=json.dumps(body).encode() if body is not None else None,
                                  method=method or ("POST" if body is not None else "GET"),
                                  headers={"Content-Type": "application/json",
@@ -187,11 +231,17 @@ def fingerprint(endpoint):
     return hashlib.sha256(endpoint.encode()).hexdigest()[:FINGERPRINT_CHARS] if endpoint else "none"
 
 
+def token_of(page):
+    """The token (its name here) of the user this page is signed in as."""
+    email = page.evaluate("() => fetch('/api/v1/auths/').then((r) => r.json()).then((u) => u.email)")
+    return next(t for t, user in SIGNED_IN.items() if user["cred"]["email"] == email)
+
+
 def push_diagnostics(page):
     """A push that never came: Chrome's own view of push (its registrations and their log, what it
     received) and of the service workers, with this page's subscription, for the failure's output."""
     endpoint = page.evaluate(ENDPOINT)
-    st = state(page.evaluate("() => localStorage.getItem('token')"))
+    st = state(token_of(page))
     saved = json.loads(st.get("subscriptions") or "[]")
     out = ["--- push diagnostics", "page subscription: " + fingerprint(endpoint),
            "saved subscriptions: " + ", ".join(fingerprint(x["endpoint"]) for x in saved),
@@ -317,6 +367,21 @@ def sw_diagnostics(page):
 def ready(page):
     page.wait_for_function("() => window.ocPushState !== undefined", timeout=WAIT_MS)
     return page.evaluate("() => window.ocPushState")
+
+
+def device_on(page):
+    """This device gets notifications: subscribed here, and the server has that subscription. With the cookie sign-in a
+    load leaves the state at "needs-enable" (oc-push.js: only the person's tap may subscribe again, ELI-647)."""
+    state_now, endpoint = ready(page), page.evaluate(ENDPOINT)
+    saved = [x["endpoint"] for x in json.loads(state(token_of(page)).get("subscriptions") or "[]")]
+    assert state_now in ("kept", "saved", "needs-enable") and endpoint in saved, (state_now, fingerprint(endpoint), len(saved))
+    return True
+
+
+def enable_here(page):
+    """What the bell's tap does on a device with no subscription (enableHere), the permission already given."""
+    got = page.evaluate("() => window.ocPushEnable().then((s) => { window.ocPushState = s; return s; })")
+    assert got == "saved", got
 
 
 # chrome://gcm-internals is Chrome's own view of its push connection. A fresh profile checks in with
@@ -485,11 +550,8 @@ def chrome(pw, profile=None):
 @pytest.fixture(scope="module")
 def browser(owui, pw):
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    sign_in(ctx, owui)
     ctx.add_init_script(DECISIONS)
-    # Open WebUI's sign-in sets this cookie in a browser; the service worker's
-    # actions authenticate with it (same origin, no token of their own).
-    ctx.add_cookies([{"name": "token", "value": owui, "url": BASE}])
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     yield ctx, page
     ctx.close()
@@ -515,10 +577,8 @@ def subscribed(owui, browser, push_service):
     if ready(page) == "no-permission":
         allow_notifications(ctx)
         page.bring_to_front()
-        page.get_by_role("button", name="Enable notifications for replies").click()
-        page.wait_for_function("() => window.ocPushState !== 'no-permission'", timeout=WAIT_MS)
-        assert page.evaluate("() => window.ocPushState") == "saved"
-    assert ready(page) in ("kept", "saved")
+        enable_here(page)
+    assert device_on(page)
     push_connection_live(ctx, BASE)
 
 
@@ -547,18 +607,15 @@ def test_a_fresh_sign_up_gets_the_offer_without_a_reload(owui, pw):
 def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser, push_service):
     ctx, page = browser
     token = owui
-    # 1. The offer appears while the permission is not decided; Enable subscribes.
+    # 1. The permission is not decided; enabling subscribes. (The offer: test_a_fresh_sign_up_gets_the_offer.)
     page.goto(BASE + "/")
     assert ready(page) == "no-permission"
-    page.locator("#oc-push-offer").wait_for(timeout=WAIT_MS)
     if os.environ.get("E2E_SHOTS"):
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)   # Open WebUI drawn around it
         page.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "web-push-offer.png"))
     allow_notifications(ctx)
     page.bring_to_front()
-    page.get_by_role("button", name="Enable notifications for replies").click()
-    page.wait_for_function("() => window.ocPushState !== 'no-permission'", timeout=WAIT_MS)
-    assert page.evaluate("() => window.ocPushState") == "saved"
+    enable_here(page)
     (sub,) = subscriptions(token, page)
     print("step 1 saved", fingerprint(sub["endpoint"]), time.strftime("%H:%M:%S"))   # for push_diagnostics
     assert sub["endpoint"].startswith("https://fcm.googleapis.com/"), sub["endpoint"][:40]
@@ -582,7 +639,7 @@ def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser, push_se
     #    the function, the Pipe's (source openclaw-pipe) is sent, and the worker drops it (on screen).
     b_chat, b_msg = new_chat(token, "openclaw_gateway.fake", "Chat B")
     page.goto(f"{BASE}/c/{b_chat}")
-    assert ready(page) == "kept"
+    assert device_on(page)
     page.bring_to_front()
     reply(token, "openclaw_gateway.fake", b_chat, b_msg)
     (d,) = seen_for(page, b_chat)
@@ -604,11 +661,12 @@ def test_enable_subscribe_notify_suppress_and_resubscribe(owui, browser, push_se
     assert d["shown"] and d["payload"]["source"] == "openclaw-pipe"
     page.evaluate(CLEAR)
 
-    # 4. Open WebUI's update path: every service worker unregistered, the page reloaded. The next
-    #    load registers again with a new endpoint, which replaces this device's entry.
+    # 4. Open WebUI's update path: every service worker unregistered, the page reloaded. The next load registers again; with
+    #    the cookie sign-in the person's tap then subscribes (ELI-647), with a new endpoint, which replaces this device's entry.
     page.evaluate("async () => { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); }")
     page.goto(BASE + "/")
-    assert ready(page) == "saved"
+    assert ready(page) == "needs-enable"
+    enable_here(page)
     (sub2,) = subscriptions(token, page)
     print("step 4 saved", fingerprint(sub2["endpoint"]), time.strftime("%H:%M:%S"))
     assert sub2["endpoint"] != sub["endpoint"] and sub2["device"] == sub["device"]
@@ -630,13 +688,14 @@ def test_a_subscription_the_push_service_retired_is_replaced_on_the_next_load(ow
     token = owui
     page.bring_to_front()
     page.goto(BASE + "/")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     (old,) = subscriptions(token, page)
     v = state(token)
     put_state(token, {"gone": json.dumps([fingerprint(old["endpoint"])]), "subscriptions": json.dumps(
         [s for s in json.loads(v["subscriptions"]) if s["endpoint"] != old["endpoint"]])})
     page.goto(BASE + "/")
-    assert ready(page) == "saved"
+    assert ready(page) == "needs-enable"
+    enable_here(page)
     (new,) = subscriptions(token, page)
     assert new["endpoint"] != old["endpoint"] and new["device"] == old["device"]
     assert page.evaluate(ENDPOINT) == new["endpoint"], "the page holds the new one"
@@ -694,7 +753,7 @@ def test_preview_reply_mute_and_the_bell(owui, browser, push_service):
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     other = behind(ctx, page)
 
     # B. Preview on: the start of the reply, as plain text, is the body.
@@ -823,7 +882,7 @@ def test_one_notification_per_chat_and_the_folder_mute(owui, browser, push_servi
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     other = behind(ctx, page)
     page.evaluate(CLEAR)
 
@@ -907,7 +966,7 @@ def test_opening_a_chat_clears_its_notifications(owui, browser, push_service, su
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     other = behind(ctx, page)
     page.evaluate(CLEAR)
     # Chrome closes a shown notification by itself after about 25 s (measured here: 25.3 s), and a push
@@ -959,7 +1018,7 @@ def test_mark_as_read_from_the_notification(owui, browser, push_service):
     ctx, page = browser
     token = owui
     page.goto(BASE + "/")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     api("/api/v1/functions/id/web_push/valves/update",
         {**api("/api/v1/functions/id/web_push/valves", token=token), "NOTIFICATION_ACTIONS": "reply,read"}, token)
     try:
@@ -1007,7 +1066,7 @@ def test_a_tap_opens_the_chat_without_a_reload(owui, browser):
     a_chat, _ = new_chat(token, "stub", "Chat TA")
     b_chat, _ = new_chat(token, "stub", "Chat TB")
     page.goto(f"{BASE}/c/{b_chat}")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     page.locator("#chat-input").wait_for(timeout=WAIT_MS)
     origin = page.evaluate("() => performance.timeOrigin")
     # On chat B, the notification for chat A.
@@ -1068,7 +1127,7 @@ def test_a_side_chats_notification_opens_its_parent_with_the_side_chat_in_the_pa
     parent, _ = new_chat(token, "stub", "Chat SP")
     side, msg = side_chat(token, parent, "a side question SQ")   # its own text, not its title: the sidebar lists that
     page.goto(BASE + "/")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     behind(ctx, page)
     page.evaluate(CLEAR)
     reply(token, "stub", side, msg)
@@ -1097,7 +1156,7 @@ def test_a_side_chats_tap_with_the_parent_already_open_shows_the_side_chat(owui,
     parent, _ = new_chat(token, "stub", "Chat SO")
     side, _ = side_chat(token, parent, "an open side question SO")
     page.goto(BASE + f"/c/{parent}")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     page.locator("#chat-input").wait_for(timeout=WAIT_MS)
     assert page.get_by_role("dialog").count() == 0, "the sheet starts closed"
     origin = page.evaluate("() => performance.timeOrigin")
@@ -1114,7 +1173,7 @@ def test_the_page_script_finds_open_webuis_tabs_button_and_tab_by_structure(owui
     parent, _ = new_chat(token, "stub", "Chat SC")
     side, _ = side_chat(token, parent, "a contract side question SC")
     page.goto(BASE + f"/c/{parent}")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     page.locator("#chat-input").wait_for(timeout=WAIT_MS)
     selector = re.search(r'TABS_BUTTON = "([^"]+)"', open(os.path.join(ROOT, "web", "oc-push.js")).read()).group(1)
     found = page.evaluate("(s) => [...document.querySelectorAll(s)].map((b) => b.getAttribute('aria-label'))", selector)
@@ -1136,8 +1195,7 @@ def test_an_unsent_reply_opened_by_a_full_load_is_put_in_the_box_once(owui, pw):
     chat, _ = new_chat(token, "stub", "Chat Once")
     ctx = chrome(pw)
     try:
-        ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
-        ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
+        sign_in(ctx, token)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(BASE + "/")
         controlled(page)
@@ -1198,7 +1256,7 @@ def test_mark_as_read_from_the_chat_menu(owui, browser):
     page.bring_to_front()
     page.set_viewport_size({"width": 1280, "height": 844})   # the sidebar open beside the chat
     page.goto(BASE + "/")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     menu = chat_menu(page, m_chat)
     own = menu.locator("button[role=menuitem]")
     item = menu.get_by_role("menuitem", name="Mark as read")
@@ -1313,11 +1371,7 @@ def test_a_real_tap_on_a_folders_menu_is_seen_on_a_phone(owui, pw):
     ctx = pw.chromium.launch_persistent_context(
         tempfile.mkdtemp(prefix="webpush-e2e-"), executable_path=CHROME, headless=False, args=["--no-sandbox"],
         viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
-    # Signed in as Open WebUI's sign-in leaves a browser: the token in localStorage and in the cookie.
-    # Without the cookie the first /api/config is anonymous (no features), and the sidebar can come
-    # up with no Folders section at all.
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
-    ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
+    sign_in(ctx, token)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(BASE + "/")
@@ -1360,7 +1414,7 @@ def test_mute_from_open_webuis_own_menus(owui, browser):
     g_chat, _ = new_chat(token, "stub", "Chat G")
     api(f"/api/v1/chats/{g_chat}/folder", {"folder_id": folder}, token)
     page.goto(BASE + "/")
-    assert ready(page) in ("kept", "saved")
+    assert device_on(page)
     page.locator("#chat-input").wait_for(timeout=WAIT_MS)
     if page.locator("#sidebar-open-button").is_visible():
         page.locator("#sidebar-open-button").click()
@@ -1743,7 +1797,7 @@ def test_a_network_change_during_the_first_load_still_opens_the_chat(owui, brows
     page.evaluate(NO_API_CACHES)   # nothing kept: as on the first load the worker handles
     failed = []
     def fail_once(route):
-        if route.request.service_worker is None or route.request.url in failed:
+        if route.request.url in failed:
             return route.fallback()
         failed.append(route.request.url)
         route.abort("connectionreset")   # a request cut on its way, as a network change does
@@ -1766,7 +1820,7 @@ def test_start_reads_cut_by_a_network_change_still_open_the_chat(owui, pw):
     list open. Its own browser: nothing kept from other tests."""
     chat, _ = new_chat(owui, "stub", "Chat Start Cut")
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    sign_in(ctx, owui)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(f"{BASE}/c/{chat}")
@@ -1826,7 +1880,7 @@ def test_a_page_reloaded_before_its_worker_activated_comes_under_it(owui, pw):
     the reload is on its way, and the reload waits until the worker is active."""
     chat, _ = new_chat(owui, "stub", "Chat Reloaded While Installing")
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    sign_in(ctx, owui)
     ctx.add_init_script(f"caches.open({json.dumps(HOLD_INSTALL)})")
     reload, status = [], {}
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -1879,7 +1933,7 @@ def test_a_start_read_the_worker_gave_up_on_is_not_asked_again_by_the_page(owui,
     attempts through the worker)."""
     chat, _ = new_chat(owui, "stub", "Chat Start Cut Twice")
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    sign_in(ctx, owui)
     ctx.add_init_script(f"({OUTER_FETCH})({json.dumps(PINNED_PATH)})")
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -2059,10 +2113,10 @@ def test_the_kept_app_opens_without_waiting_for_the_version(owui, browser):
 
 
 def test_a_load_reads_the_users_valves_once(owui, pw):
-    """Open WebUI navigates a few times while it starts; the page script reads the user's valves
-    (mutes, devices) once for all of them. Notifications not asked yet (no subscription to save)."""
+    """Open WebUI navigates a few times while it starts; the page script reads the user's state
+    (mutes, devices; with the cookie sign-in from the Worker's /oc-push-state) once for all of them. Notifications not asked yet (no subscription to save)."""
     chat, _ = new_chat(owui, "stub", "Chat One Read")
-    body = json.dumps(api(VALVES_READ, token=owui)).encode()
+    body = json.dumps({"account": api("/api/v1/auths/", token=owui)["id"], "state": state(owui)}).encode()
     reads, answered = [], threading.Event()
     def answer(path):
         reads.append(path)
@@ -2070,17 +2124,17 @@ def test_a_load_reads_the_users_valves_once(owui, pw):
         return body, "application/json"
     srv = slow_server(answer)
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    sign_in(ctx, owui)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(f"{BASE}/c/{chat}")
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
         # A slow answer (a slow network): Open WebUI's start navigations come while it is on its way.
-        ctx.route(f"**{VALVES_READ}", lambda route: route.continue_(url=f"http://127.0.0.1:{srv.server_address[1]}/")
+        ctx.route("**/oc-push-state", lambda route: route.continue_(url=f"http://127.0.0.1:{srv.server_address[1]}/")
                   if route.request.method == "GET" else route.fallback())
         page.reload()
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        assert answered.wait(WAIT_MS / 1000), "the page script never read the valves"
+        assert answered.wait(WAIT_MS / 1000), "the page script never read the state"
         # Open WebUI's start navigations all came while that first read was on its way.
         assert len(reads) == 1, reads
     finally:
@@ -2252,28 +2306,25 @@ def test_another_user_on_the_same_browser_never_sees_the_first_users_chats(owui,
     ctx = chrome(pw)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(BASE + "/auth")
-        page.evaluate("(t) => localStorage.setItem('token', t)", owui)
+        sign_in(ctx, owui)
         warm(page, a_chat)
         page.get_by_text(a_title).first.wait_for(timeout=WAIT_MS)
         a_caches = page.evaluate("() => caches.keys().then((ks) => ks.filter((k) => k.startsWith('oc-api-')))")
         assert any(k.startswith("oc-api-session-") for k in a_caches), a_caches
-        assert any(not k.startswith("oc-api-session-") for k in a_caches), a_caches
-        # B signs in on this browser (Open WebUI keeps the token in localStorage).
-        page.evaluate("(t) => localStorage.setItem('token', t)", b_token)
+        # B signs in on this browser: A signs out, B uses the form.
+        page.evaluate("() => fetch('/api/v1/auths/signout', {method: 'POST', credentials: 'include'}).then((r) => r.text())")
+        sign_in(ctx, b_token)
         page.goto(BASE + "/")
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        settled(page, """(a) => caches.keys().then((ks) => a.every(k => !ks.includes(k))
-            && ks.some((k) => k.startsWith('oc-api-')))""", a_caches)
+        settled(page, "(a) => caches.keys().then((ks) => a.every(k => !ks.includes(k)))", a_caches)
         # B asks for A's chat by its address, as Open WebUI would: the server's answer, never A's kept copy.
-        got = page.evaluate("""([c, t]) => fetch('/api/v1/chats/' + c, {headers: {authorization: 'Bearer ' + t}})
-            .then(async (r) => ({status: r.status, kept: r.headers.get('x-oc-kept'), body: await r.text()}))""",
-                            [a_chat, b_token])
+        got = page.evaluate("""(c) => fetch('/api/v1/chats/' + c)
+            .then(async (r) => ({status: r.status, kept: r.headers.get('x-oc-kept'), body: await r.text()}))""", a_chat)
         assert got["status"] != 200 and not got["kept"] and a_title not in got["body"], got
         ctx.set_offline(True)
         page.reload(timeout=WAIT_MS)
-        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
+        # The app, or its sign-in page (0.14.2+ offline, ELI-653): neither shows anything of A's.
+        page.locator("#chat-input, #email").first.wait_for(timeout=WAIT_MS)
         assert page.get_by_text(a_title).count() == 0
         found = page.evaluate("""(c) => caches.keys().then(async (ks) => {
             for (const k of ks) if (await (await caches.open(k)).match(location.origin + '/api/v1/chats/' + c)) return k;
@@ -2294,11 +2345,14 @@ def say(token, chat_id, message_id, text):
     api(f"/api/v1/chats/{chat_id}", {"chat": {"history": c["history"], "messages": c["messages"]}}, token)
 
 
+# What is slow: the chat and what hangs on it, its running tasks. Not the app's start (account, settings, models) nor the short
+# lists (tools, machines): with the cookie sign-in the worker keeps none of those, so held, no chat is drawn at all.
+HELD = re.compile(r"^/api/(v1/chats/[0-9a-f]{8}-|tasks/chat/)")
+
+
 def slow_network(ctx, token, chat_id):
-    """A slow network: every read of Open WebUI's API for the page (with the page's
-    Authorization; the worker's or the page's own) waits at a gate, then gets the server's
-    answer as it is. Not only the chat's: Open WebUI draws a chat once its other reads are in too (its tags, its running tasks,
-    the tools), so a test that slows only the chat's read misses what a slow phone sees. The
+    """A slow network: every read a chat is drawn from (HELD; the worker's or the page's own) waits at a gate, then gets the server's
+    answer as it is. The
     worker's own reads (its cookie, a notification's reply) go at once. Returns the gate and a
     function that undoes it."""
     gate = threading.Event()
@@ -2306,7 +2360,7 @@ def slow_network(ctx, token, chat_id):
     class Held(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             gate.wait(WAIT_MS / 1000)
-            req = urllib.request.Request(OWUI + self.path, headers={"Authorization": "Bearer " + token})
+            req = urllib.request.Request(OWUI + self.path, headers={"Authorization": "Bearer " + live_token(token)})
             try:
                 r = urllib.request.urlopen(req, timeout=30)
                 status, kind, body = r.status, r.headers.get("Content-Type", "application/json"), r.read()
@@ -2325,7 +2379,10 @@ def slow_network(ctx, token, chat_id):
 
     def held(route):
         # The page's own reads too (those the worker lets through go from the page).
-        if route.request.method != "GET" or "authorization" not in route.request.headers:
+        if route.request.method != "GET" or not HELD.match(urllib.parse.urlsplit(route.request.url).path):
+            return route.fallback()
+        # The worker's own read (a notification's reply) goes at once: Open WebUI's say they are JSON, the worker's own do not.
+        if route.request.service_worker is not None and "content-type" not in route.request.headers:
             return route.fallback()
         note("held", f"sw={route.request.service_worker is not None} {route.request.url}")
         u = urllib.parse.urlsplit(route.request.url)
@@ -2340,65 +2397,55 @@ def slow_network(ctx, token, chat_id):
 
 
 def warm_kept(page, chat):
-    """warm(), and the tools list and the machines list kept too: Open WebUI waits for them before it draws a chat after a
-    load, and a person who opened the chat before has them (warm() waits for the chat only).
-    For the worker with kept chats: main's never keeps the tools list."""
+    """warm(): the chat is kept. (With the cookie sign-in of Open WebUI 0.14.2+ the tools and machines lists are not:
+    the worker keeps no other read of a user it has not checked.)"""
     warm(page, chat)
-    settled(page, """() => caches.keys().then(async (ks) => {
-        for (const k of ks.filter((k) => k.startsWith('oc-api-')))
-            if (await (await caches.open(k)).match(location.origin + '/api/v1/tools/?')) return true;
-        return false; })""")
-    # Open WebUI 0.13.5 awaits the user's machines before it sets the model list, and follows a chat only
-    # once the models are in (ELI-564): a person who opened the chat before has that list kept too.
-    # (An Open WebUI without that list, 0.13.2: nothing to wait for.)
-    if page.evaluate("() => fetch('/api/v1/machines/', {headers: {Authorization: 'Bearer ' + localStorage.token}}).then((r) => r.text().then(() => r.status))") == 404:
-        return
-    settled(page, """() => caches.keys().then(async (ks) => {
-        for (const k of ks.filter((k) => k.startsWith('oc-api-')))
-            if (await (await caches.open(k)).match(location.origin + '/api/v1/machines/')) return true;
-        return false; })""")
 
 
-# ELI-651: whether the page ever drew the chat without the reply that came in while it was away (`old` on screen, `new`
-# not), or ever showed "Updating…": a chat open is the network's copy, never a kept one first.
-STALE_WATCH = """([old, newer]) => { window.__ocStale = false; window.__ocUpdating = false;
+# ELI-651 (Eliav: the last messages were missing) and ELI-364 (B): the kept copy may be on screen first, but never looking
+# current. __ocUnmarked: the chat was once drawn with `old` and not `new` while nothing said "Updating…".
+STALE_WATCH = """([old, newer]) => { window.__ocUnmarked = false;
   new MutationObserver(() => {
     const text = document.body?.innerText || '';
-    if (text.includes(old) && !text.includes(newer)) window.__ocStale = true;
-    if (document.getElementById('oc-updating')) window.__ocUpdating = true;
+    if (text.includes(old) && !text.includes(newer) && !document.getElementById('oc-updating')) window.__ocUnmarked = true;
   }).observe(document.documentElement, {childList: true, subtree: true, characterData: true}); }"""
+TIME_ORIGIN = "() => performance.timeOrigin"   # a document's identity: another one after a reload
 
 
-def network_copy_only(page, gate, chat, old, new):
-    """The open is waiting for the network (its read held at the gate), or was answered from the kept copy (the old
-    worker): either way decided. Then the network answers: `new` on screen, and the chat was never drawn stale."""
-    page.wait_for_function("""(c) => { const k = window.ocPushKept; return !!k && (k.kept.includes(c) || k.reading[c] > 0); }""",
-                           arg=chat, timeout=WAIT_MS)
+def swapped_in(page, release, old, new):
+    """The kept copy is on screen and marked while the server has not answered; then it answers, and what came in is there:
+    in the same document (no reload), the mark gone, the chat never drawn stale and unmarked."""
+    page.get_by_text(old).first.wait_for(timeout=SHOWN_SOON_MS)
+    assert page.evaluate("() => window.ocChatFromKept") is True, "the worker does not know this build's chat view (oc-sw.js CHAT_VIEW)"
+    page.locator(UPDATING_PILL).wait_for(timeout=SHOWN_SOON_MS)
+    assert page.get_by_text(new).count() == 0
+    origin = page.evaluate(TIME_ORIGIN)
     note("gate", "released")
-    gate.set()
+    release()
     try:
         page.get_by_text(new).first.wait_for(timeout=WAIT_MS)
+        page.locator(UPDATING_PILL).wait_for(state="detached", timeout=WAIT_MS)
     except Exception:
-        print(sw_diagnostics(page), "\nupdating pill:", page.locator(UPDATING_PILL).count(),
-              "| old shown:", page.get_by_text(old).count())
+        print(sw_diagnostics(page), "\nkept state:", page.evaluate("() => JSON.stringify(window.ocPushKept)"))
         raise
-    stale, updating = page.evaluate("() => [window.__ocStale, window.__ocUpdating]")
-    assert not stale, f"the chat was drawn without {new!r} first (the kept copy)"
-    assert not updating, "'Updating…' was shown: the chat was opened from the kept copy"
+    assert page.evaluate(TIME_ORIGIN) == origin, "the page was loaded again"
+    assert not page.evaluate("() => window.__ocUnmarked"), f"the chat was drawn without {new!r} and nothing said so"
 
+
+SHOWN_SOON_MS = 5000   # a CI machine's drawing time; the chat's own read never answers before it
 
 
 @needs_chats
-def test_a_chat_opened_before_opens_with_the_networks_copy_never_the_kept_one(owui, pw):
-    """ELI-651: opened again with the network slow (a long chat on a phone), a chat that got a reply while it was away
-    is drawn from the network's copy, never first from the copy kept of it (which lacks that reply) and then replaced.
-    The same from a notification's tap while another chat is open. Its own browser."""
+def test_a_chat_opened_before_shows_its_kept_copy_marked_and_then_the_networks_without_a_reload(owui, pw):
+    """ELI-651, ELI-364: opened again with the network slow (a long chat on a phone), a chat that got a reply while it was away
+    shows the copy kept of it at once, marked, and that reply as soon as the server answers. The same from a
+    notification's tap while another chat is open. Its own browser."""
     tag = uuid.uuid4().hex[:6]
     chat, answer = new_chat(owui, "stub", "Chat Kept " + tag)
     other, _ = new_chat(owui, "stub", "Chat Other " + tag)
     say(owui, chat, answer, "Kept reply " + tag)
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    sign_in(ctx, owui)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         warm_kept(page, chat)
@@ -2407,7 +2454,7 @@ def test_a_chat_opened_before_opens_with_the_networks_copy_never_the_kept_one(ow
         gate, undo = slow_network(ctx, owui, chat)
         try:
             page.reload()
-            network_copy_only(page, gate, chat, "Kept reply " + tag, "Fresh reply " + tag)
+            swapped_in(page, gate.set, "Kept reply " + tag, "Fresh reply " + tag)
         finally:
             undo()
         # Another chat open; a notification for this one, a newer reply on the server.
@@ -2419,9 +2466,234 @@ def test_a_chat_opened_before_opens_with_the_networks_copy_never_the_kept_one(ow
         try:
             tap(page, "", {"chat_id": chat, "url": f"/c/{chat}"})
             page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=chat, timeout=WAIT_MS)
-            network_copy_only(page, gate, chat, "Fresh reply " + tag, "Newest reply " + tag)
+            swapped_in(page, gate.set, "Fresh reply " + tag, "Newest reply " + tag)
         finally:
             undo()
+    finally:
+        ctx.close()
+
+
+SETTLED_S = 60   # oc-sw.js
+
+
+class HeldRead:
+    """Requests that match wait, unanswered, until release()."""
+    def __init__(self, ctx, pattern):
+        self.ctx, self.pattern, self.waiting, self.held = ctx, pattern, [], True
+        ctx.route(pattern, self._route)
+
+    def _route(self, route):
+        if self.held:
+            self.waiting.append(route)
+        else:
+            route.continue_()
+
+    def release(self):
+        # Continued before the unroute: Playwright itself continues what still waits when a route is removed.
+        self.held = False
+        for route in self.waiting:
+            route.continue_()
+        self.ctx.unroute(self.pattern)
+
+
+@needs_chats
+def test_a_chat_opened_before_and_not_changed_since_shows_while_the_server_is_slow_with_it(owui, pw):
+    """ELI-364: switched to after the app was loaded again, a chat this device has kept and nobody changed since is on
+    screen while the server has not answered its read yet (long chats take seconds). With the real sign-in: Open WebUI
+    0.14.2 stopped sending the header the kept copy depended on, and no test noticed."""
+    tag = uuid.uuid4().hex[:6]
+    chat, answer = new_chat(owui, "stub", "Chat Unchanged " + tag)
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    say(owui, chat, answer, "Unchanged reply " + tag)
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        # A copy counts as current only when it was read well after the chat's last change (oc-sw.js SETTLED_S).
+        time.sleep(max(0, api(f"/api/v1/chats/{chat}", token=owui)["updated_at"] + SETTLED_S + 1 - time.time()))
+        warm_kept(page, chat)
+        page.goto(f"{BASE}/c/{other}")   # the app loaded again: nothing in Open WebUI's memory
+        link = sidebar_link(page, chat)
+        only_the_chat = re.compile(rf"/api/v1/chats/{chat}$")
+        gate = HeldRead(ctx, only_the_chat)
+        try:
+            link.click()
+            page.get_by_text("Unchanged reply " + tag).first.wait_for(timeout=SHOWN_SOON_MS)
+            assert gate.waiting, "the chat's own read was never slow: this shows nothing"
+            # Not changed: the server's chat list says so, and the mark goes with the chat's own read still not answered.
+            page.locator(UPDATING_PILL).wait_for(state="detached", timeout=SHOWN_SOON_MS)
+        finally:
+            gate.release()
+    finally:
+        ctx.close()
+
+
+def add_turn(token, chat_id, question, reply_text):
+    """A question and its finished reply at the end of the chat, on the server (another device). Returns the reply's id."""
+    c = api(f"/api/v1/chats/{chat_id}", token=token)["chat"]
+    hist = c["history"]
+    q, a, last = str(uuid.uuid4()), str(uuid.uuid4()), hist["currentId"]
+    hist["messages"][last].setdefault("childrenIds", []).append(q)
+    hist["messages"][q] = {"id": q, "role": "user", "content": question, "parentId": last, "childrenIds": [a], "models": ["stub"]}
+    hist["messages"][a] = {"id": a, "role": "assistant", "content": reply_text, "parentId": q, "childrenIds": [], "model": "stub", "done": True}
+    hist["currentId"] = a
+    api(f"/api/v1/chats/{chat_id}", {"chat": {"history": hist, "messages": list(hist["messages"].values())}}, token)
+    return a
+
+
+def reopened_behind(ctx, page, token, chat, other, tag):
+    """The app loaded again on another chat, `chat` kept but behind by one turn; its read is held and it is opened from the
+    sidebar. Returns (the held read, the new reply's id)."""
+    page.goto(f"{BASE}/c/{other}")
+    newest = add_turn(token, chat, "Away question " + tag, "Away reply " + tag)
+    link = sidebar_link(page, chat)
+    gate = HeldRead(ctx, re.compile(rf"/api/v1/chats/{chat}$"))
+    link.click()
+    page.locator(UPDATING_PILL).wait_for(timeout=SHOWN_SOON_MS)
+    page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=chat, timeout=WAIT_MS)
+    return gate, newest
+
+
+SCROLLER = "document.getElementById('messages-container')"
+STILL_PX = 2   # rounding
+
+
+@needs_chats
+@pytest.mark.parametrize("reading", ["at the bottom", "further up"])
+def test_the_new_messages_come_in_without_a_jump(owui, pw, reading):
+    """ELI-364: who reads at the bottom stays at the bottom; who reads further up stays on the line he is on."""
+    tag = uuid.uuid4().hex[:6]
+    chat = big_chat(owui, "stub", "Chat Scroll " + tag, size=400_000, per=8_000)
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        warm_kept(page, chat)
+        gate, newest = reopened_behind(ctx, page, owui, chat, other, tag)
+        try:
+            at_bottom = f"() => {{ const s = {SCROLLER}; return !!s && s.scrollHeight > 2 * s.clientHeight && s.scrollHeight - s.scrollTop - s.clientHeight < 5; }}"
+            page.wait_for_function(at_bottom, timeout=WAIT_MS)
+            line = f"""() => {{ const top = {SCROLLER}.getBoundingClientRect().top;
+                const m = [...document.querySelectorAll('[id^="message-"]')].find((e) => e.getBoundingClientRect().bottom > top + 50);
+                return m && {{id: m.id, y: m.getBoundingClientRect().top - top}}; }}"""
+            if reading == "further up":
+                box = page.locator("#messages-container").bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.wheel(0, -1500)
+                page.wait_for_function(f"() => {{ const s = {SCROLLER}; return s.scrollHeight - s.scrollTop - s.clientHeight > 1000; }}", timeout=WAIT_MS)
+                page.wait_for_timeout(500)   # the wheel's smooth scrolling has ended
+            before = page.evaluate(line)
+        finally:
+            gate.release()
+        page.locator(UPDATING_PILL).wait_for(state="detached", timeout=WAIT_MS)
+        if reading == "at the bottom":
+            page.get_by_text("Away reply " + tag).first.wait_for(timeout=WAIT_MS)
+            page.wait_for_function(at_bottom, timeout=WAIT_MS)
+        else:
+            page.wait_for_timeout(1000)   # a jump that comes late would be here
+            after = page.evaluate(line)
+            assert after["id"] == before["id"] and abs(after["y"] - before["y"]) <= STILL_PX, (before, after)
+    finally:
+        ctx.close()
+
+
+@needs_chats
+def test_a_message_sent_after_the_check_hangs_on_the_newest_one_and_none_can_go_before_it(owui, pw):
+    """ELI-364: while the kept copy is on screen nothing can be sent from it; the first message after hangs on the reply
+    that came in on another device, not on the kept copy's last one."""
+    tag = uuid.uuid4().hex[:6]
+    chat, answer = new_chat(owui, "stub", "Chat Send " + tag)
+    say(owui, chat, answer, "Kept reply " + tag)   # finished: a copy that ends in a running reply is not opened from
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        warm_kept(page, chat)
+        gate, newest = reopened_behind(ctx, page, owui, chat, other, tag)
+        try:
+            page.wait_for_function("() => document.getElementById('chat-input')?.closest('form')?.inert === true", timeout=WAIT_MS)
+            refused = page.evaluate("""(c) => fetch('/api/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({chat_id: c, model: 'stub', messages: []})}).then((r) => r.status)""", chat)
+            assert refused == 409
+        finally:
+            gate.release()
+        page.wait_for_function(BOX_TAKES_TEXT, timeout=WAIT_MS)
+        page.locator("#chat-input").click()
+        page.keyboard.type("sent after " + tag)
+        page.keyboard.press("Enter")
+        end = time.time() + WAIT_MS / 1000
+        mine = None
+        while time.time() < end and not mine:
+            mine = next((m for m in history(owui, chat)["messages"].values() if m.get("content") == "sent after " + tag), None)
+            page.wait_for_timeout(STATE_POLL_S * 1000)
+        assert mine and mine["parentId"] == newest, (mine, newest)
+    finally:
+        ctx.close()
+
+
+@needs_chats
+def test_a_check_that_fails_leaves_the_chat_marked_and_is_made_again(owui, pw):
+    """ELI-364: the server answers the check with an error: the kept copy stays on screen and stays marked (Open WebUI alone would
+    empty the chat and go home), past the mark's 8 s stop, with no reload. Looked at again with the server back, it is current."""
+    tag = uuid.uuid4().hex[:6]
+    chat, answer = new_chat(owui, "stub", "Chat Fail " + tag)
+    say(owui, chat, answer, "Kept reply " + tag)
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    ctx = chrome(pw)
+    only_the_chat = re.compile(rf"/api/v1/chats/{chat}$")
+    try:
+        page = sign_in(ctx, owui)
+        warm_kept(page, chat)
+        page.goto(f"{BASE}/c/{other}")
+        add_turn(owui, chat, "Away question " + tag, "Away reply " + tag)
+        link = sidebar_link(page, chat)
+        origin = page.evaluate(TIME_ORIGIN)
+        down = lambda route: route.fulfill(status=502, body="{}", content_type="application/json")   # noqa: E731
+        ctx.route(only_the_chat, down)
+        link.click()
+        page.get_by_text("Kept reply " + tag).first.wait_for(timeout=SHOWN_SOON_MS)
+        page.wait_for_timeout(SWITCH_SETTLE_MS)
+        assert page.locator(UPDATING_PILL).count() == 1 and page.get_by_text("Kept reply " + tag).count() >= 1
+        ctx.unroute(only_the_chat, down)
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        page.get_by_text("Away reply " + tag).first.wait_for(timeout=WAIT_MS)
+        page.locator(UPDATING_PILL).wait_for(state="detached", timeout=WAIT_MS)
+        assert page.evaluate(TIME_ORIGIN) == origin
+    finally:
+        ctx.close()
+
+
+@needs_chats
+def test_a_tab_left_open_never_shows_the_kept_chat_once_another_account_signed_in(owui, pw):
+    """ELI-364: the account changes in another tab. The first tab still lists the first user's chats; opening one never draws
+    its kept copy, not for a moment."""
+    tag = uuid.uuid4().hex[:6]
+    chat, answer = new_chat(owui, "stub", "Chat Private " + tag)
+    say(owui, chat, answer, "Private reply " + tag)
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    b_cred = {"name": "E2E C", "email": f"c-{uuid.uuid4().hex[:8]}@e2e.example.com", "password": "e2e-pass-c"}
+    api("/api/v1/auths/signup", b_cred)
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        warm_kept(page, chat)
+        page.goto(f"{BASE}/c/{other}")
+        link = sidebar_link(page, chat)
+        page.evaluate("""(t) => { window.__ocSeen = false; new MutationObserver(() => {
+            if ((document.body?.innerText || '').includes(t)) window.__ocSeen = true; })
+            .observe(document.documentElement, {childList: true, subtree: true, characterData: true}); }""", "Private reply " + tag)
+        tab = ctx.new_page()
+        tab.goto(BASE + "/oc-sw.js")   # a page of the site that is not the app
+        signed = tab.evaluate("""async (cred) => { await fetch('/api/v1/auths/signout', {method: 'POST'});
+            return (await fetch('/api/v1/auths/signin', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(cred)})).status; }""",
+            {"email": b_cred["email"], "password": b_cred["password"]})
+        assert signed == 200
+        if page.url.endswith(other):   # Open WebUI may have left by itself
+            with ctx.expect_event("response", lambda r: r.url.endswith("/api/v1/chats/" + chat), timeout=WAIT_MS) as got:
+                link.click()
+            assert got.value.status != 200, got.value.status
+            page.wait_for_timeout(2000)
+            assert page.evaluate("() => window.__ocSeen ?? false") is False
+        assert page.get_by_text("Private reply " + tag).count() == 0
     finally:
         ctx.close()
 
@@ -2440,7 +2712,7 @@ def test_switching_fast_between_two_kept_chats_never_leaves_updating_on_screen(o
     its body read, and the chat the user ends on stayed on "Updating…" with the box locked for good."""
     token = owui
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    sign_in(ctx, token)
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     a, a_msg = new_chat(token, "stub", "Chat Switch A")
     b, b_msg = new_chat(token, "stub", "Chat Switch B")
@@ -2524,7 +2796,7 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
         ignore_default_args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
     ctx.set_default_navigation_timeout(WAIT_MS)
     ctx.add_init_script(PAGE_READS)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    sign_in(ctx, token)
     for page in ctx.pages:
         trace(page)
     ctx.on("page", trace)
@@ -2532,12 +2804,12 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     loads, stop_loads = page_loads(page)
     try:
-        # The chat opened before, with its lists kept (warm() waits for the main message box, which this view hides).
+        # The chat opened before and kept (warm() waits for the main message box, which this view hides).
         page.goto(f"{BASE}/c/{a}")
         controlled(page)
         page.reload()
         page.wait_for_function("() => [...document.querySelectorAll('[role=textbox]')].some((e) => e.checkVisibility())", timeout=WAIT_MS)
-        for path in (f"/api/v1/chats/{a}", "/api/v1/tools/?", "/api/v1/machines/"):
+        for path in (f"/api/v1/chats/{a}",):
             settled(page, """(p) => caches.keys().then(async (ks) => {
                 for (const k of ks.filter((k) => k.startsWith('oc-api-')))
                     if (await (await caches.open(k)).match(location.origin + p)) return true;
@@ -2604,12 +2876,15 @@ NET_LOG = """(() => { if (window.ocE2eNet) return; const log = [], f = window.fe
 
 
 def signed_in_phone(pw, token):
-    """A phone-sized Chrome of its own, signed in, with notifications allowed: its first load subscribes it, so the bell is drawn."""
+    """A phone-sized Chrome of its own, signed in, with notifications allowed and turned on (with the cookie sign-in a load
+    never subscribes by itself), so the bell is drawn."""
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    page = sign_in(ctx, token)
     ctx.grant_permissions(["notifications"], origin=BASE)
-    ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
-    return ctx, (ctx.pages[0] if ctx.pages else ctx.new_page())
+    page.goto(BASE + "/")
+    ready(page)
+    enable_here(page)
+    return ctx, page
 
 
 def big_chat(token, model, title, size=BIG_CHAT_BYTES, per=40_000):
@@ -2642,9 +2917,9 @@ def test_the_bell_opens_at_once_without_reading_the_chat(owui, pw):
     cdp = None
     try:
         page.goto(BASE + "/")   # subscribed first, on a light page: the long chat is then only what is read
-        assert ready(page) in ("kept", "saved")
+        assert device_on(page)
         page.goto(f"{BASE}/c/{chat}")
-        assert ready(page) in ("kept", "saved")
+        assert device_on(page)
         bell = page.locator("#oc-push-bell")
         bell.wait_for(timeout=WAIT_MS)
         page.wait_for_function("() => window.ocE2eNet && window.ocE2eNet.pending === 0", timeout=WAIT_MS)
@@ -2682,7 +2957,7 @@ def test_the_sidebar_chat_menu_finds_the_folder_without_reading_a_chat_not_opene
     ctx.add_init_script(NET_LOG)
     try:
         page.goto(BASE + "/")
-        assert ready(page) in ("kept", "saved")
+        assert device_on(page)
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
         if page.locator("#sidebar-open-button").is_visible():
             page.locator("#sidebar-open-button").click()
@@ -2748,7 +3023,7 @@ def test_a_folder_mute_is_checked_against_the_chats_folder_when_it_is_chosen(owu
     api(f"/api/v1/chats/{chat}/folder", {"folder_id": old}, token)
     try:
         page.goto(f"{BASE}/c/{chat}")
-        assert ready(page) in ("kept", "saved")
+        assert device_on(page)
         bell = page.locator("#oc-push-bell")
         bell.wait_for(timeout=WAIT_MS)
         bell.click()
@@ -2786,13 +3061,14 @@ def test_the_bell_is_in_a_folders_chat_tab_for_that_tabs_chat(owui, pw):
         viewport={"width": 1440, "height": 900},
         ignore_default_args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
     ctx.set_default_navigation_timeout(WAIT_MS)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    sign_in(ctx, token)
     ctx.grant_permissions(["notifications"], origin=BASE)
-    ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     try:
         page.goto(f"{BASE}/c/{a}")
-        assert ready(page) in ("kept", "saved")
+        ready(page)
+        enable_here(page)
+        assert device_on(page)
         bell = page.locator("#oc-push-bell")
         bell.wait_for(timeout=WAIT_MS)
         assert bell.get_attribute("data-chat") == a, "the bell is for the chat of the tab on screen"
@@ -2831,8 +3107,7 @@ def test_an_unsent_reply_waiting_for_a_kept_chat_stays_if_the_page_goes_elsewher
     api(f"/api/v1/chats/{chat}", {"chat": {"models": ["no-such-model"]}}, owui)
     other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
-    ctx.add_cookies([{"name": "token", "value": owui, "url": BASE}])
+    sign_in(ctx, owui)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         warm_kept(page, chat)
@@ -2843,8 +3118,8 @@ def test_an_unsent_reply_waiting_for_a_kept_chat_stays_if_the_page_goes_elsewher
             text = "unsent " + tag
             tap(page, "reply", {"chat_id": chat, "url": f"/c/{chat}", "fn": "web_push"}, text)
             page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=chat, timeout=WAIT_MS)
-            # The chat's read held at the gate: no box yet, the reply waits for it.
-            page.wait_for_function("(c) => window.ocPushKept?.reading[c] > 0", arg=chat, timeout=WAIT_MS)
+            # The server's copy is held at the gate: no box that takes text yet, the reply waits for it.
+            page.wait_for_function("(c) => window.ocPushKept?.replies.includes(c)", arg=chat, timeout=WAIT_MS)
             tap(page, "", {"chat_id": other, "url": f"/c/{other}"})   # elsewhere, in the app
             page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=other, timeout=WAIT_MS)
             page.wait_for_function("() => !!window.ocPushReply", timeout=WAIT_MS)
@@ -2866,15 +3141,28 @@ def test_a_sign_out_drops_the_kept_chats(owui, pw):
     api("/api/v1/users/user/settings/update", {"ui": {"showChangelog": False}}, token)
     chat, _ = new_chat(token, "stub", "Chat Signed Out")
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    sign_in(ctx, token)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        warm_kept(page, chat)
+        page.evaluate("() => fetch('/api/v1/auths/signout', {method: 'POST', credentials: 'include'}).then((r) => r.text())")
+        settled(page, "() => caches.keys().then((ks) => !ks.some((k) => k.startsWith('oc-api-')))")
+    finally:
+        ctx.close()
+
+
+@needs_chats
+def test_a_sign_out_drops_the_draft_copies(owui, pw):
+    """The same sign-out: no copy of a draft stays on the device."""
+    chat, _ = new_chat(owui, "stub", "Chat Draft Signed Out")
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
         warm_kept(page, chat)
         type_draft(page, chat, "a draft before the sign-out")
         assert page.evaluate(DRAFT_COPIES), "the draft has no copy that outlives the tab"
         page.evaluate("() => fetch('/api/v1/auths/signout', {method: 'POST', credentials: 'include'}).then((r) => r.text())")
-        settled(page, "() => caches.keys().then((ks) => !ks.some((k) => k.startsWith('oc-api-')))")
-        assert page.evaluate(DRAFT_COPIES) == [], "a draft copy stayed after the sign-out"
+        settled(page, f"() => ({DRAFT_COPIES})().length === 0")
     finally:
         ctx.close()
 
@@ -3046,7 +3334,7 @@ def test_warm_kept_leaves_none_of_its_own_reads_unread(owui, pw):
     (the kill-switch test's takeover, run 50273708762 attempt 1: the machines probe of warm_kept was never read)."""
     chat, _ = new_chat(owui, "stub", "Chat Unread Probe")
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    sign_in(ctx, owui)
     ctx.add_init_script(PAGE_READS)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -3066,7 +3354,7 @@ def test_the_kill_switch_drops_the_caches_and_stops_serving(owui, pw):
     new one waits for it."""
     chat, _ = new_chat(owui, "stub", "Chat Kill Switch")
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(owui)})")
+    sign_in(ctx, owui)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         warm_kept(page, chat)
@@ -3103,7 +3391,7 @@ NOTHING_LOADED = "() => performance.getEntriesByType('resource').length === 0"
 def own_chrome(pw, token):
     """chrome() signed in as `token`, with no notification permission asked yet."""
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    sign_in(ctx, token)
     return ctx, (ctx.pages[0] if ctx.pages else ctx.new_page())
 
 
@@ -3209,15 +3497,13 @@ OWUI_DRAFT = "(c) => sessionStorage.getItem('chat-input-' + c) || ''"   # Open W
 DRAFT_STATE = """() => ({box: document.getElementById('chat-input')?.innerText, url: location.pathname,
   session: Object.fromEntries(Object.keys(sessionStorage).filter((k) => k.startsWith('chat-input')).map((k) => [k, sessionStorage.getItem(k)])),
   copies: Object.keys(localStorage).filter((k) => k.startsWith('oc-draft:')),
-  user: (() => { try { return JSON.parse(atob(localStorage.token.split('.')[1])).id; } catch (e) { return String(e); } })()})"""
+  state: window.ocPushState})"""
 DRAFT_COPIES = "() => Object.keys(localStorage).filter((k) => k.startsWith('oc-draft:'))"   # oc-push.js DRAFT_COPY
 COPY_OF = "(c) => Object.keys(localStorage).some((k) => k.startsWith('oc-draft:') && k.endsWith(':' + c))"   # this chat's copy
 
 
 def signed_in(ctx, token):
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
-    ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
-    return ctx.pages[0] if ctx.pages else ctx.new_page()
+    return sign_in(ctx, token)
 
 
 def type_draft(page, chat, text):
@@ -3359,7 +3645,7 @@ def post_like_owui_send(token, chat, text, model):
     req = urllib.request.Request(OWUI + "/api/chat/completions", method="POST", data=json.dumps(
         {"model": model, "messages": [{"role": "user", "content": text}], "stream": True, "chat_id": chat,
          "id": aid, "assistant_message_id": aid, "user_message": umsg, "session_id": "e2e-send"}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + live_token(token)})
     with urllib.request.urlopen(req, timeout=120) as r:
         r.read()
     return aid
@@ -3592,7 +3878,7 @@ def test_a_waiting_message_whose_chat_was_deleted_stays_with_the_reason(owui, br
         page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
         send(page, "to a chat that goes")
         page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
-        req = urllib.request.Request(f"{OWUI}/api/v1/chats/{chat}", method="DELETE", headers={"Authorization": "Bearer " + owui})
+        req = urllib.request.Request(f"{OWUI}/api/v1/chats/{chat}", method="DELETE", headers={"Authorization": "Bearer " + live_token(owui)})
         urllib.request.urlopen(req, timeout=30).read()
     finally:
         ctx.set_offline(False)
@@ -3696,16 +3982,13 @@ def enabled_device(pw, token):
     ctx, page = own_chrome(pw, token)
     ctx.add_init_script(DECISIONS)
     ctx.add_init_script(KEEP_SOCKETS)   # in_channel_rooms
-    ctx.add_cookies([{"name": "token", "value": token, "url": BASE}])
     page.goto(BASE + "/")
     assert ready(page) == "no-permission"
     ctx.grant_permissions(["notifications"], origin=BASE)
     ctx.new_cdp_session(ctx.new_page()).send("Browser.setPermission", {
         "permission": {"name": "push", "userVisibleOnly": True}, "setting": "granted", "origin": BASE})
     page.bring_to_front()
-    page.get_by_role("button", name="Enable notifications for replies").click()
-    page.wait_for_function("() => window.ocPushState !== 'no-permission'", timeout=WAIT_MS)
-    assert page.evaluate("() => window.ocPushState") == "saved"
+    enable_here(page)
     push_connection_live(ctx, BASE)
     return ctx, page
 
@@ -3874,7 +4157,7 @@ FRESH_DEADLINE_MS = 5000   # the grace of the page script (1.5 s) and a reload, 
 def test_a_chat_with_a_new_message_since_is_not_left_on_the_kept_copy(owui, pw, quick):
     token = owui
     ctx = chrome(pw)
-    ctx.add_init_script(f"localStorage.setItem('token', {json.dumps(token)})")
+    sign_in(ctx, token)
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     a, a_msg = new_chat(token, "stub", "Chat Fresh A")
     b, b_msg = new_chat(token, "stub", "Chat Fresh B")

@@ -26,7 +26,7 @@ class Pipe:
     async def pipe(self, body: dict, __metadata__: dict = None, __user__: dict = None):
         meta = __metadata__ or {}
         ocp = _real_pipe()
-        request = ocp._owui_request_task(meta.get("task_id"))
+        request = ocp._owui_request_task(ocp._owui_request_run_id(meta))   # `run_id`; `task_id` before 0.14.0
         chat_id, message_id, user_id = meta.get("chat_id"), meta.get("message_id"), (__user__ or {}).get("id")
 
         def ended(task):
