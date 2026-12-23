@@ -75,6 +75,22 @@ def api(path, body=None, token=None, method=None):
     return answer
 
 
+# Open WebUI takes 15 sign-ins of one account in this minute and the three before it (routers/auths.py signin_rate_limiter,
+# utils/rate_limit.py), then answers 429. The suite signs its admin in for nearly every test: it waits before that.
+SIGN_INS, SIGN_IN_LIMIT, SIGN_IN_MINUTES, MINUTE_S = collections.defaultdict(list), 15, 4, 60
+
+
+def before_sign_in(email, sleep=time.sleep):
+    """Waits until this sign-in is one the server takes, and counts it."""
+    while True:
+        minute = int(time.time()) // MINUTE_S
+        recent = [m for m in SIGN_INS[email] if m > minute - SIGN_IN_MINUTES]
+        if len(recent) < SIGN_IN_LIMIT:
+            SIGN_INS[email] = [*recent, minute]
+            return
+        sleep(1)
+
+
 def sign_in(ctx, token):
     """Signs this browser in as that user the way a person does: Open WebUI's own form. Without our two scripts, so a
     test still sees their first load. Returns the page, empty."""
@@ -86,6 +102,7 @@ def sign_in(ctx, token):
         page.goto(BASE + "/auth")
         page.locator("#email").fill(cred["email"])
         page.locator("#password").fill(cred["password"])
+        before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
         page.locator("button[type=submit]").first.click()
         page.wait_for_url(lambda url: "/auth" not in url, timeout=WAIT_MS)
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
@@ -96,6 +113,8 @@ def sign_in(ctx, token):
 
 
 def request_api(path, body=None, token=None, method=None):
+    if path == SIGN_PATHS[0]:
+        before_sign_in(body["email"])
     req = urllib.request.Request(OWUI + path, data=json.dumps(body).encode() if body is not None else None,
                                  method=method or ("POST" if body is not None else "GET"),
                                  headers={"Content-Type": "application/json",
@@ -579,6 +598,7 @@ def login_not_worn_out(request):
         cred = SIGNED_IN[request.getfixturevalue("owui")]["cred"]
         page.goto(BASE + "/")
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
         assert page.evaluate(SIGN_IN_AGAIN, {k: cred[k] for k in ("email", "password")}) == 200
         ctx.oc_renewals.clear()
     yield
