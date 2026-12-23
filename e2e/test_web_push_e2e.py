@@ -3623,9 +3623,9 @@ def test_a_send_that_fails_on_the_network_is_tried_once_for_each_real_event(owui
         page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
         ctx.set_offline(False)
     def opened_again():
-        sidebar_link(page, other).click()
-        page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=other, timeout=WAIT_MS)
-        sidebar_link(page, chat).click()
+        for c in (other, chat):   # a click on the link itself: the list may have it out of view
+            sidebar_link(page, c).evaluate("(a) => a.click()")
+            page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=c, timeout=WAIT_MS)
     def socket_back():
         page.evaluate("() => window.__sockets.filter((s) => s.url.includes('/ws/socket.io')).forEach((s) => s.close())")
     try:
@@ -3668,7 +3668,8 @@ def test_a_send_the_server_took_without_an_answer_is_never_sent_twice(owui, pw):
                 else:
                     warm(page, chat)
                     send(page, "answer lost")
-                wait_user_texts(owui, chat, ["hi", "answer lost"])
+                # Not wait_user_texts: its sleep would hold up this test's own answer to the send.
+                until(page, "the send never reached the server", lambda: user_texts(owui, chat) == ["hi", "answer lost"])
                 page.wait_for_timeout(NOTHING_SENT_S * 1000)
                 comes_to_the_front(page)
                 settled_none_sent(page, owui, chat, ["hi", "answer lost"])
