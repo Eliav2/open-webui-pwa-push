@@ -68,6 +68,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the tests with an old build read it from the history
       # The OpenClaw case runs the real Pipe's build (e2e/fake_openclaw_pipe.py loads it), at a pinned commit: a push
       # there does not change this repo's checks. Move it on purpose.
       - uses: actions/checkout@v7

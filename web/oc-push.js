@@ -1657,7 +1657,7 @@
       draftKeys().forEach(dropKey);
       return revokePush().catch(() => {}).then(() => draftFetch.call(this, input, init));
     }
-    if (url.origin === location.origin && SIGNIN.test(url.pathname)) { pageUser = ""; signedOutHere = false; }   // Open WebUI signs in without a load
+    if (url.origin === location.origin && SIGNIN.test(url.pathname)) { setTextUser(""); pageUser = ""; signedOutHere = false; }   // Open WebUI signs in without a load
     if (url.origin === location.origin && url.pathname === COMPLETIONS && init?.body) {
       let chat = "";
       try { chat = JSON.parse(init.body).chat_id || ""; } catch (_) {}   // not JSON: not a send
@@ -1889,27 +1889,22 @@
   }
   function again() {
     if (navigator.onLine) held = window.ocOutboxHeld = heldWhy = "";
-    if (sending && !sending.out) sending.done({ why: LATER });   // Open WebUI never sent it: free to try again
     outboxNow();
   }
-  let sending = null;        // the outbox's own send on its way: {user, chat, list, done}
+  let sending = null;        // the outbox's own send on its way: {user, chat, list, text, done}, `out` once Open WebUI sent it
   const sendBody = (init) => { try { return typeof init?.body === TEXT ? JSON.parse(init.body) : null; } catch (_) { return null; } };
   async function sendFailed(body) {
     const chat = body?.chat_id, msg = body?.user_message;
     if (!chat || typeof msg?.content !== TEXT || !outboxDb) return;
-    if (sending?.chat === chat) {   // the outbox's own: its entries are still there
-      stale = chat;
-      hold(chat, WAITING);
-      notice(QUEUED_LIE_FI);
-      return;
-    }
     if ((body.files || msg.files || []).length || !(await readOfflineOn())) return;
     try {
       await add(chat, msg.content, body.parent_id ?? msg.parentId ?? null, msg.models || [body.model].filter(Boolean), document.title,
         Date.now(), [msg.id].filter(Boolean));
       stale = chat;
       notice(QUEUED_LIE_FI);
-      outboxNow();   // its one try, now: on a quiet page no other answer may come for a minute to start it
+      // Its one try, now: on a quiet page no other answer may come for a minute to start it. Or after the send on its way.
+      if (flushing) another = true;
+      else outboxNow();
     } catch (_) {}
   }
   // The outbox's own send goes for the account that wrote it, or not at all. With the cookie the Worker checks the account
@@ -1917,6 +1912,7 @@
   // tab's sign-in. With a token, the one this send carries is read now.
   const BOUND_SEND = "/oc-push-state", REFUSED_HEADER = "x-oc-refused";   // index.js
   // Answers that say nothing about the message itself: the login ran out, too many requests, the server or a proxy is down.
+  const CONFLICT = 409;   // to a send: its parent is not on the server, or its own id already is (taken())
   const TIMED_OUT = 408, TOO_EARLY = 425, TOO_MANY = 429, SERVER_ERRORS = 500;
   const tryLater = (status) => status >= SERVER_ERRORS || [UNAUTHORIZED, TIMED_OUT, TOO_EARLY, TOO_MANY].includes(status);
   // How the outbox's own send was answered: true (the server has it), or why it is still here.
@@ -1924,8 +1920,9 @@
     if (res.ok) return (await res.clone().json().catch(() => null))?.status === true || { why: LATER };
     if (res.headers.get(REFUSED_HEADER)) return { account: true };
     if (tryLater(res.status)) return { why: LATER };
+    // Open WebUI says why it refuses. Without that it was not Open WebUI (a proxy, a Worker of before boundSend).
     const detail = (await res.clone().json().catch(() => null))?.detail;
-    return { refused: typeof detail === TEXT && detail ? REFUSED + " (" + detail + ")" : REFUSED };
+    return detail ? { refused: typeof detail === TEXT ? REFUSED + " (" + detail + ")" : REFUSED } : { why: LATER };
   }
   async function sendBound(init, body) {
     const mine = sending, id = body.user_message?.id;
@@ -1946,21 +1943,26 @@
     const url = new URL(req ? req.url : String(input), location.href);
     const isSend = url.origin === location.origin && (init?.method || req?.method || GET).toUpperCase() === POST && url.pathname === COMPLETIONS;
     const body = isSend ? sendBody(init) : null;
-    const own = !!sending && body?.chat_id === sending.chat;
-    if (own) sending.out = true;
+    // The outbox's own send: the first with its text after its click. Another one in that chat is the person's.
+    const own = sending && !sending.out && body?.chat_id === sending.chat && same(body.user_message?.content, sending.text) ? sending : null;
+    if (own) own.out = true;
+    // Written while what comes before it has not reached the server: refused then for its parent, not for itself.
+    const behind = !own && !!body?.chat_id && (sending?.chat === body.chat_id || stale === body.chat_id);
     const p = (own && sendBound(init, body)) || outboxFetch.call(this, input, init);
     if (url.origin !== location.origin) return p;
     if (isSend) {
       return p.then((res) => {
         if (own) {
-          const mine = sending;
           if (!res.ok) stale = body.chat_id;   // the page shows a send that failed
-          answerOf(res).then((a) => mine?.done(a));
-        }
+          answerOf(res).then(own.done);
+        } else if (behind && res.status === CONFLICT) sendFailed(body);
         return res;
       }, (err) => {
-        if (own) sending?.done({ why: WAITING });
-        if (err instanceof TypeError) sendFailed(body);
+        if (own) {   // its entries are still there
+          stale = own.chat;
+          own.done({ why: WAITING });
+          notice(QUEUED_LIE_FI);
+        } else if (err instanceof TypeError) sendFailed(body);
         throw err;
       });
     }
@@ -2011,7 +2013,7 @@
   const tapped = new Set();   // entries the person sent with offline mode off
   const readOfflineOn = async () => { offlineOn = !(await switchedOff()); return offlineOn; };
   const goes = (x) => x.auto && (offlineOn || tapped.has(x.uuid));
-  let waitingHere = 0, flushing = false;
+  let waitingHere = 0, flushing = false, another = false;   // another: a message came to wait while one was on its way
   async function flush() {
     const chat = chatIdNow();
     if (!outboxDb || flushing || !navigator.onLine || !chat || parked === chat || held === chat) return;
@@ -2022,7 +2024,9 @@
     } catch (_) {
     } finally {
       flushing = false;
-      drawOutbox();
+      if (another) outboxNow();
+      else drawOutbox();
+      another = false;
     }
   }
   async function flushChat(chat) {
@@ -2059,11 +2063,15 @@
     if (!box || boxText(box) || text.length > FLUSH_TEXT_LIMIT) return;   // the person is writing: next time
     if (!fillBox(box, text)) return;
     if (!same(boxText(box), text)) { clearBox(box); return; }
-    const sent = new Promise((ok) => { sending = { user: list[0].user, chat, list, done: ok }; });
+    const sent = new Promise((ok) => { sending = { user: list[0].user, chat, list, text, done: ok }; });
     // After Open WebUI has read the box (its own update runs on the next frame).
     await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
     document.getElementById(SEND_BUTTON)?.click();
     drawOutbox();   // "Sending…"
+    // Open WebUI empties its box when it takes a message, before it sends it, and leaves the text in when it does not.
+    // (No frames are drawn in the background: its answer may come first.)
+    await Promise.race([sent, new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))]);
+    if (!sending.out && same(boxText(box), text)) sending.done({ why: LATER });
     const answer = await sent;
     const out = sending.out;
     sending = null;

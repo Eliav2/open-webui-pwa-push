@@ -3163,6 +3163,9 @@ OFF_HERE = """() => caches.keys().then((ks) => ks.includes('oc-switched-off') &&
     !ks.some((k) => k.startsWith('oc-shell-') || k.startsWith('oc-api-')))"""
 
 
+TAKE_OVERS = []   # whether each of the unforced ones hung
+
+
 def turned_off(ctx, page, held):
     """The Worker's OFFLINE turned to "0" and the browser told to look: marked as off, no cache left. Chrome sometimes leaves
     the new worker waiting (ELI-382); then the app is closed, which is what README.md promises, and a warning counts it.
@@ -3183,6 +3186,9 @@ def turned_off(ctx, page, held):
         assert not held and "installed" in status.values(), status   # only this hang is met by closing the app
         warnings.warn("the take-over hung: the app was closed (ELI-382)", stacklevel=2)
         hung = True
+    if not held:
+        TAKE_OVERS.append(hung)
+        assert TAKE_OVERS[-2:] != [True, True], "two take-overs in a row hung: not Chrome's rare one"
     if held or hung:
         for p in ctx.pages:   # the app's; the tab allow_notifications() keeps the permission with stays, as a phone keeps it
             if p.url.startswith(BASE):
@@ -3357,7 +3363,7 @@ def test_the_old_page_script_under_the_new_worker_loses_no_message(owui, pw):
 @pytest.mark.skipif(not os.environ.get("E2E_RUN"), reason="set E2E_RUN=<run_dir> (stack.sh up) to change the Worker's build")
 def test_after_a_rollback_a_waiting_message_is_kept_not_lost(owui, pw):
     """A page with the new script and the old Cloudflare Worker, which does not know the outbox's send: nothing is sent and
-    the message stays on the device."""
+    the message stays on the device, also with the old script, and goes once the new build is back."""
     chat, _ = new_chat(owui, "stub", "Chat Rolled Back " + uuid.uuid4().hex[:6])
     ctx = chrome(pw)
     page = sign_in(ctx, owui)
@@ -3370,6 +3376,16 @@ def test_after_a_rollback_a_waiting_message_is_kept_not_lost(owui, pw):
             page.wait_for_timeout(NOTHING_SENT_S * 1000)
             assert user_texts(owui, chat) == ["hi"]
             assert page.evaluate(OUTBOX_COUNT) == 1
+            page.goto(f"{BASE}/c/{chat}")   # the old script, from here or from the load after
+            page.goto(f"{BASE}/c/{chat}")
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert user_texts(owui, chat) == ["hi"]
+            stack_serves(None)
+            page.goto(f"{BASE}/c/{chat}")
+            settled(page, NEW_SCRIPT)
+            page.goto(f"{BASE}/c/{chat}")
+            wait_user_texts_pumped(page, owui, chat, ["hi", "written before the rollback"])
+            settled_none_sent(page, owui, chat, ["hi", "written before the rollback"])
     finally:
         ctx.close()
         stack_serves(None)
@@ -3889,6 +3905,66 @@ def test_a_send_that_fails_on_the_network_is_tried_once_for_each_real_event(owui
         comes_to_the_front(page)
         wait_user_texts(owui, chat, ["hi", "sent on lie-fi"])
         settled_none_sent(page, owui, chat, ["hi", "sent on lie-fi"])
+    finally:
+        ctx.close()
+
+
+@needs_offline
+@pytest.mark.parametrize("ending", ["second_fails", "second_refused_for_its_parent", "both_fail"])
+def test_a_message_sent_while_a_waiting_one_is_on_its_way_keeps_its_own_fate(owui, pw, ending):
+    """ELI-713 (W8): the first is on its way and slow; the person sends a second in the same chat. Whatever happens to the
+    second is not the first's: neither is lost, stored twice or marked refused, and both reach the chat, in order."""
+    chat, _ = new_chat(owui, "stub", "Chat Two " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    held = []
+    texts = lambda: page.locator(OUTBOX_ITEM + " > div:first-child").all_inner_texts()
+    try:
+        queued_offline(ctx, page, chat, "first")
+        with sends_go(ctx, lambda r: held.append(r) if len(held) < 2 else r.fallback()):
+            ctx.set_offline(False)
+            until(page, "the first did not go", lambda: len(held) == 1)
+            page.wait_for_function(BOX_TAKES_TEXT, timeout=WAIT_MS)
+            send(page, "second")
+            until(page, "the second did not go", lambda: len(held) == 2)
+            if ending == "second_refused_for_its_parent":
+                held[1].fallback()   # Open WebUI's own 409: the first is not there yet
+            else:
+                held[1].abort(SEND_FAILED_ON_NETWORK)
+            until(page, f"not both on the device: {ending}", lambda: texts() == ["first", "second"])
+            if ending == "both_fail":
+                held[0].abort(SEND_FAILED_ON_NETWORK)
+                page.wait_for_timeout(NOTHING_SENT_S * 1000)
+                assert texts() == ["first", "second"] and user_texts(owui, chat) == ["hi"]
+                want = ["hi", "first\n\nsecond"]
+                comes_to_the_front(page)
+            else:
+                held[0].fallback()
+                want = ["hi", "first", "second"]
+            wait_user_texts_pumped(page, owui, chat, want)
+            settled_none_sent(page, owui, chat, want)
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert user_texts(owui, chat) == want
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_an_event_between_the_click_and_the_send_does_not_let_go_of_the_message(owui, pw):
+    """ELI-713: the app comes to the front just after the outbox's click, before Open WebUI has sent. That send is still the
+    outbox's own: the message leaves the device, once."""
+    chat, _ = new_chat(owui, "stub", "Chat Just After " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        queued_offline(ctx, page, chat, "just after the click")
+        page.evaluate("""() => document.addEventListener('click', (e) => {
+            if (e.target.closest?.('#send-message-button')) document.dispatchEvent(new Event('visibilitychange')); }, true)""")
+        with sends_go(ctx, lambda r: r.fallback()) as tries:
+            ctx.set_offline(False)
+            wait_user_texts_pumped(page, owui, chat, ["hi", "just after the click"])
+            settled_none_sent(page, owui, chat, ["hi", "just after the click"])
+            assert len(tries) == 1 and tries[0].endswith(SENDS[1]), tries
     finally:
         ctx.close()
 
