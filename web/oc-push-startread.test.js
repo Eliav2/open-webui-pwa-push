@@ -50,6 +50,8 @@ function page({ worker = true, onLine = true, answers = [] } = {}) {
     WebSocket: class {},
     location: { pathname: "/", search: "", hash: "", href: "https://chat.example/", origin: "https://chat.example", reload() {} },
     fetch: async (input, init) => {
+      // The page script's own account check (whose texts are on this device, ELI-713) is not one of Open WebUI's reads.
+      if (String(input) === "/api/v1/auths/" && new Headers(init?.headers).has("x-oc-own")) return new Response("{}", { status: 401 });
       calls.push(String(input));
       const a = answers[calls.length - 1];
       if (a instanceof Error) throw a;

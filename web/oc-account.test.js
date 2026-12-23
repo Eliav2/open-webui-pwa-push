@@ -95,3 +95,52 @@ for (const path of ["/api/v1/users/user/settings", "/api/v1/functions/id/test/va
     assert.ok(paths.includes(path));
   });
 }
+
+// A message that waited on a device (ELI-713): the account checked and the account that sends are one cookie's.
+async function waiting({ cookie = "A", expected = "A", source = origin, method = "POST", who } = {}) {
+  const sent = [], paths = [];
+  const sandbox = { URL, Response, fetch: async (url, init) => {
+    paths.push(url.pathname);
+    if (url.pathname === "/api/v1/auths/") return who ? who() : Response.json({ id: init.headers.cookie });
+    sent.push({ path: url.pathname, as: init.headers.cookie, origin: init.headers.origin, body: init.body, auth: init.headers.authorization });
+    return Response.json({ status: true });
+  }};
+  vm.runInNewContext(src, sandbox);
+  const headers = { "x-oc-send": "1", authorization: "Bearer other", ...(cookie && { cookie }), ...(source && { origin: source }), ...(expected && { "x-oc-account": expected }) };
+  const res = await sandbox.worker.fetch(new Request(origin + "/oc-push-state", { method, headers, ...(method === "POST" && { body: '{"chat_id":"c"}' }) }), {});
+  return { status: res.status, why: res.headers.get("x-oc-refused"), sent, paths };
+}
+
+test("a waiting message is sent with the cookie its account was checked with, push on or off", async () => {
+  const r = await waiting();
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.sent, [{ path: "/api/chat/completions", as: "A", origin, body: '{"chat_id":"c"}', auth: undefined }]);
+});
+
+for (const [name, how] of Object.entries({
+  "another account's cookie": { cookie: "B" },
+  "no cookie": { cookie: "" },
+  "no account named": { expected: "" },
+  "another origin": { source: "https://other.invalid" },
+  "no origin": { source: "" },
+  "a read": { method: "GET" },
+  "a refused check": { who: () => new Response(null, { status: 401 }) },
+  "a redirected check": { who: () => new Response(null, { status: 302, headers: { location: "https://access.invalid/" } }) },
+  "a check with no account in it": { who: () => Response.json(null) },
+  "a check that is not JSON": { who: () => new Response("<html>") },
+  "a check with no answer": { who: () => Promise.reject(new TypeError("network")) },
+})) {
+  test("a waiting message is not sent: " + name, async () => {
+    const r = await waiting(how);
+    assert.ok([401, 403, 502].includes(r.status), String(r.status));
+    assert.deepEqual(r.sent, []);
+  });
+}
+
+test("the page can tell why nothing was sent", async () => {
+  const is = async (how) => { const r = await waiting(how); return [r.status, r.why]; };
+  assert.deepEqual(await is({ cookie: "B" }), [403, "account"]);
+  assert.deepEqual(await is({ who: () => new Response(null, { status: 401 }) }), [401, null]);   // the login ran out
+  assert.deepEqual(await is({ who: () => new Response(null, { status: 503 }) }), [502, null]);
+  assert.deepEqual(await is({ who: () => Promise.reject(new TypeError("network")) }), [502, null]);
+});

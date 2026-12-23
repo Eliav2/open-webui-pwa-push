@@ -9,6 +9,46 @@
 // function's state (the user's Open WebUI settings), through Open WebUI's own API with the user's token.
 // In a chat it adds a bell (mute this chat for every device of the user) and
 // puts a reply that could not be sent from a notification into the message box.
+// --- This script's fetch stays in the way of the page's requests (ELI-713). Open WebUI 0.14.2+ puts its own fetch over
+// window.fetch once its login is renewed, around the one it found when it started. When this script arrived in between, that is
+// the browser's own: its assignment then took this script out for as long as the page stayed, and a waiting message was sent
+// twice or stayed on the device after it was sent. So window.fetch is a property here. A new function is asked once for an
+// address that never reaches the network. It arrives at this script's fetch: built on it, all is well. It does not: this
+// script's layers go over the new one.
+// No loop, whatever the other function does: each fetch given out here keeps, for good, the one it was put over. One that was
+// built on this script's after all, and only did not hand that address on, passes the layers twice and ends at the browser's.
+(() => {
+  const PROBE = "data:,oc-", TEXT = "string", FUNCTION = "function";
+  const layers = [], reached = new Set(), browsers = window.fetch;
+  let probes = 0, now;
+  const over = (base) => {
+    const all = layers.reduce((inner, layer) => layer(inner), base);
+    return function (input, init) {
+      const url = typeof input === TEXT ? input : input?.url || String(input);
+      if (!url.startsWith(PROBE)) return all.call(this, input, init);
+      reached.add(url);
+      return Promise.resolve(new Response(""));
+    };
+  };
+  // layer: (inner) => a fetch that calls inner. All of them are put in while this script loads.
+  window.ocFetchLayer = (layer) => {
+    layers.push(layer);
+    now = over(browsers);
+  };
+  async function set(next) {
+    now = next;
+    if (typeof next !== FUNCTION) return;
+    const probe = PROBE + ++probes;
+    let asked;
+    try { asked = next.call(window, probe); } catch (_) {}
+    if (!reached.has(probe)) await Promise.resolve(asked).catch(() => {});   // one that waits for something first
+    if (reached.delete(probe) || now !== next) return;   // built on this script's; or replaced meanwhile, and asked for itself
+    now = over(next);
+  }
+  now = over(browsers);
+  Object.defineProperty(window, "fetch", { configurable: true, enumerable: true, get: () => now, set: (next) => { set(next); } });
+})();
+
 (() => {
   const VAPID = "__VAPID_PUBLIC_KEY__", FN = "__FUNCTION_ID__";
   if (!("serviceWorker" in navigator)) return;
@@ -42,6 +82,27 @@
   // 0.14.2+ uses an HttpOnly session cookie. Never synthesize a bearer
   // (including "Bearer null") or turn the cookie into a cache identity.
   let cookieUser = "", generation = 0;
+  // Whose the texts on this device are (drafts, messages waiting for the network): the account Open WebUI last confirmed on
+  // this page. Not cookieUser, which an odd answer empties: only a sign-out, another account or a refused login ends it.
+  let textUser = "";
+  let pageUser = "";   // the first account confirmed on this page: another one's login does not make this page's texts its own
+  let asking = null, answered = false;   // askTexts() on its way; Open WebUI has had an answer with this login
+  function confirmTexts(id) {
+    pageUser ||= id;
+    setTextUser(id === pageUser ? id : "");
+  }
+  const askTexts = () => asking ||= (async () => {
+    const before = identity();
+    try {
+      const user = await session();
+      if (current(before)) confirmTexts(user?.id || "");
+    } catch (error) {
+      if (error.status === UNAUTHORIZED && current(before)) setTextUser("");
+    } finally {
+      asking = null;
+    }
+  })();
+  const switchedOff = () => caches.has("oc-switched-off").catch(() => false);   // oc-sw.js SWITCHED_OFF
   const PUSH_BLOCK = "oc-push-signed-out", LOGOUT_KEY = "ocPushLogout";
   // The account that turned notifications on here. While it is signed in and the browser still allows them, an address that
   // went missing is made again without a tap (ELI-713). Emptied by a sign-out, another account, and the person's own switch,
@@ -60,7 +121,11 @@
       }),
     ]);
   }
-  addEventListener("storage", (event) => { if (event.key === LOGOUT_KEY) invalidate(); });
+  addEventListener("storage", (event) => {
+    if (event.key !== LOGOUT_KEY) return;
+    invalidate();
+    setTextUser("");
+  });
   const identity = () => ({ generation, logout: store.get(LOGOUT_KEY), user: cookieUser, token: store.get("token") });
   const current = (a) => a.generation === generation && a.logout === store.get(LOGOUT_KEY) && a.user === cookieUser && a.token === store.get("token");
   function invalidate() {
@@ -71,6 +136,7 @@
     window.ocPushState = "no-token";
     document.getElementById("oc-push-bell")?.remove();
     document.getElementById("oc-push-mute-menu")?.remove();
+    document.getElementById(OFFER)?.remove();   // made for the account before; the next check offers again
   }
   function check(a) {
     if (!current(a)) throw new Error("Account changed");
@@ -94,7 +160,7 @@
       headers: { "x-oc-account": a.user, "Content-Type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
     });
-    const result = response.ok && await response.json();
+    const result = response.ok ? await response.json() : void await finished(response);
     check(a);
     if (result?.account !== a.user) {
       // A rejected binding can mean the cookie changed while the request ran.
@@ -111,12 +177,20 @@
     return token ? { Authorization: "Bearer " + token } : {};
   };
   const session = () => call("/api/v1/auths/", undefined, OWN_FRESH);
+  // An answer nobody reads stays an open request of the page. With a few of them Chrome took the page for one that still loads,
+  // and held back its first push subscription for a minute (ELI-713).
+  const finished = (r) => r.text().catch(() => {});
+  const jsonOrNull = async (r) => { if (r.ok) return r.json(); await finished(r); return null; };
   const call = (path, body, own = OWN_KEPT) => fetch(path, {
     method: body ? "POST" : "GET",
     credentials: store.get("token") ? "omit" : "same-origin",
     headers: { ...authHeaders(), "Content-Type": "application/json", [OWN_READ]: own },
     body: body ? JSON.stringify(body) : undefined,
-  }).then((r) => (r.ok ? r.json() : Promise.reject(Object.assign(new Error(path + " " + r.status), {status:r.status}))));
+  }).then(async (r) => {
+    if (r.ok) return r.json();
+    await finished(r);
+    throw Object.assign(new Error(path + " " + r.status), {status:r.status});
+  });
   // The function's state (devices, mutes) is in the user's Open WebUI settings under its own key, not in its
   // user valves (ELI-442). Open WebUI 0.13's settings update replaces only the top-level keys it is sent. What
   // 0.6.0 kept in the user valves is read under it, field by field, so it carries over on the first write. A failed
@@ -181,10 +255,17 @@
   async function ensure(explicit = false) {
     const before = identity();
     const cookie = !before.token;
-    if (cookie && !PUSH) return "no-token";
+    if (cookie && !PUSH) {   // the texts need the account with push off too
+      await askTexts();
+      return "no-token";
+    }
     if (cookie) {
       // Refused is not signed out: the login's 15 minutes may be over, and Open WebUI renews it (renewalAnswered).
-      const user = await session().catch(() => { check(before); return null; });
+      const user = await session().catch(async error => {
+        check(before);
+        if (error.status === UNAUTHORIZED) setTextUser("");
+        return null;
+      });
       if (!current(before)) return "no-token";
       if (!user?.id) { invalidate(); return "no-token"; }
       const previous = store.get("ocPushUser");
@@ -206,6 +287,7 @@
       }
       if (explicit && user.id !== cookieUser) throw new Error("Account changed; reload this page");
       cookieUser = user.id;
+      confirmTexts(user.id);
     }
     // Open WebUI unregisters every service worker when it updates; this
     // registers ours again on the next page load.
@@ -235,7 +317,8 @@
     const markers = await block.keys();
     // Permission alone isn't consent: only an account that turned them on here gets its device back.
     if (cookie && !explicit) {
-      if (store.get(WANTED) !== user || markers.length) {   // a mark: signed out here, maybe seen by the service worker alone
+      // A mark: signed out here, maybe seen by the service worker alone. Offline mode off: nothing registers by itself.
+      if (store.get(WANTED) !== user || markers.length || await switchedOff()) {
         if (!sub || markers.length) offer();
         return NEEDS_ENABLE;
       }
@@ -280,34 +363,40 @@
   //    message or on its signed-out page, where it renews nothing. No answer, 428, 429, 5xx: nothing.
   // 2. Someone signed in: Open WebUI tells its other tabs, and this script.
   // Its sign-out needs neither: the service worker sees it (oc-sw.js signedOut).
-  async function lookAgain() {
+  // The same person as before: nothing changes, not even for a moment, or a tap on the offer just then would be refused.
+  async function lookAgain(mayBeOver) {
     while (running) await running;   // a check on its way would undo or outdate this one
-    invalidate();
-    return run();
-  }
-  const RENEWAL = "/api/v1/auths/sessions/refresh/browser", OK = 200;
-  async function renewalAnswered(answer) {
-    if (store.get("token") || (answer !== OK && answer !== UNAUTHORIZED)) return;
-    while (running) await running;
     const before = identity();
     const [id, status] = await session().then((u) => [u?.id, OK], (e) => ["", e.status]);
-    if (!current(before) || (id && id === cookieUser)) return;
-    if (id) return lookAgain();
-    if (status !== UNAUTHORIZED || !store.get("ocPushUser")) return;
+    if (!current(before)) return;
+    if (id) {
+      while (running) await running;   // started meanwhile
+      if (id === cookieUser) return;
+      invalidate();
+      return run();
+    }
+    if (!mayBeOver || status !== UNAUTHORIZED) return;
+    setTextUser("");
+    if (!store.get("ocPushUser")) return;
     invalidate();
     await revokePush();
   }
+  const RENEWAL = "/api/v1/auths/sessions/refresh/browser", OK = 200;
+  async function renewalAnswered(answer) {
+    if (!store.get("token") && (answer === OK || answer === UNAUTHORIZED)) await lookAgain(true);
+  }
+  let signedOutHere = false;   // signed out in this page: nothing is asked again until a sign-in
   // From the browser's record of the answers: Open WebUI 0.14 puts its own fetch over this script's when the script arrives
   // during the renewal. A browser whose record has no status (Safari): from this script's fetch, below.
   const answersRecorded = "responseStatus" in (window.PerformanceResourceTiming?.prototype || {});
-  if (PUSH && answersRecorded) {
+  if (answersRecorded) {   // push off too: the texts need the account
     new PerformanceObserver((list) => {
       for (const e of list.getEntries()) if (e.name === location.origin + RENEWAL) renewalAnswered(e.responseStatus).catch(() => {});
     }).observe({ type: "resource", buffered: true });
   }
   const SIGNED_IN = "login";
   if (PUSH && window.BroadcastChannel) {
-    new BroadcastChannel("webui-session").onmessage = ({ data }) => { if (data === SIGNED_IN && !store.get("token")) lookAgain(); };
+    new BroadcastChannel("webui-session").onmessage = ({ data }) => { if (data === SIGNED_IN && !store.get("token")) lookAgain(false).catch(() => {}); };
   }
 
   // The permission prompt needs a click (iOS requires one).
@@ -318,16 +407,35 @@
     check(a);
     return permission === GRANTED ? ensure(true) : DENIED;
   }
+  // Chrome can take a minute for a browser's first subscription: until the end the offer (or a line, from the bell) says so,
+  // and another tap does nothing.
+  const TURNING_ON = "Turning on…";
   function enableHere() {
+    if (enabling) return enabling;
     const a = identity();
-    return enabling ||= enable().then(async (state) => {
+    const bar = document.getElementById(OFFER);
+    if (bar) {
+      const [button, dismiss] = bar.children;
+      button.textContent = TURNING_ON;
+      button.setAttribute("aria-label", TURNING_ON);
+      button.disabled = true;
+      dismiss.remove();
+    } else notice(TURNING_ON, { stay: true });
+    const done = () => {
+      document.getElementById(OFFER)?.remove();
+      if (!bar) document.getElementById(NOTICE)?.remove();
+    };
+    return enabling = enable().then(async (state) => {
       check(a);
       window.ocPushState = state;
+      done();
       if (state === DENIED) return notice("Allow notifications in this site's browser settings, then tap the bell.");
       if (state !== SAVED && state !== KEPT_DEVICE) return notice("Notifications not enabled. Reload and try again.");
+      mutes = null;
       await loadMutes();
+      chatPage();
       drawBell();
-    }).catch(() => notice("Could not enable notifications. Reload and try again."))
+    }).catch(() => { done(); notice("Could not enable notifications. Reload and try again."); })
       .finally(() => { enabling = null; });
   }
 
@@ -367,24 +475,19 @@
       bar.appendChild(b);
       return b;
     };
-    btn("Enable notifications", "Enable notifications for replies").onclick = async () => {
-      bar.remove();
-      window.ocPushState = await enable().catch((e) => "error:" + e.message);
-      mutes = null;
-      chatPage();
-    };
+    btn("Enable notifications", "Enable notifications for replies").onclick = enableHere;
     btn("×", "Dismiss").onclick = () => { store.set(offerKey(), DISMISSED); bar.remove(); };
     document.body.appendChild(bar);
   }
 
   // A short line at the top of the page (a reply that was not sent, a failed mute).
   // One that must be read (nothing can be sent) stays until it is tapped.
-  const NOTICE_MS = 8000;
+  const NOTICE = "oc-push-notice", NOTICE_MS = 8000;
   const NOTICE_RADIUS_PX = 14, NOTICE_PAD_PX = 10, NOTICE_PAD_X_EXTRA_PX = 4;
   function notice(text, { stay = false } = {}) {
-    document.getElementById("oc-push-notice")?.remove();
+    document.getElementById(NOTICE)?.remove();
     const n = document.createElement("div");
-    n.id = "oc-push-notice";
+    n.id = NOTICE;
     n.setAttribute("role", "status");
     n.dir = "auto";
     // A rounded box, not the pill: a long notice wraps to several lines on a phone. Its own width
@@ -585,8 +688,7 @@
     }
     readOnly();
   }
-  const pageFetch = window.fetch;
-  window.fetch = function (input, init) {
+  window.ocFetchLayer((pageFetch) => function (input, init) {
     const req = input instanceof Request ? input : null;
     const url = new URL(req ? req.url : String(input), location.href);
     const id = (init?.method || req?.method || GET).toUpperCase() === GET && url.origin === location.origin &&
@@ -646,7 +748,7 @@
       };
       return res;
     }, (err) => { done(); throw err; });
-  };
+  });
 
   // Open WebUI's socket (socket.io, a WebSocket at /ws/socket.io): Open WebUI
   // refreshes the chat on screen when it joins the chat's room, and again on every
@@ -661,7 +763,7 @@
         // Up once the server speaks (socket.io's open packet), not on the bare connect.
         let up = false;
         this.addEventListener("message", () => { if (!up) socketUp(); up = true; });
-        this.addEventListener("close", () => { up = false; });
+        this.addEventListener("close", () => { if (up) socketLost = true; up = false; });
       }
     };
   }
@@ -763,8 +865,7 @@
   // against a muted folder with no request of ours (ELI-647).
   const MOVE_METHOD = "POST";   // POST below is declared later in this script
   const FOLDER_LIST = /^\/api\/v1\/chats\/folder\/([^/]+)\/list$/, FOLDER_PAGE_CHATS = /^\/api\/v1\/folders\/([^/]+)\/shared\/chats$/, CHAT_MOVE = /^\/api\/v1\/chats\/([^/]+)\/folder$/;
-  const sidebarFetch = window.fetch;
-  window.fetch = function (input, init) {
+  window.ocFetchLayer((sidebarFetch) => function (input, init) {
     const out = sidebarFetch.call(this, input, init);
     if (!PUSH) return out;
     const req = input instanceof Request ? input : null;
@@ -784,7 +885,7 @@
       }
     }).catch(() => {});
     return out;
-  };
+  });
 
   // Is an open-tab alert for `chat` muted? Asked by the stock layout (oc-sw.js GUARDED_ALERT) with the event chat and its own
   // signed-in user; never inferred from the open tab, the notification text or the title. Decided from what this page holds,
@@ -1188,6 +1289,8 @@
     return running ||= (ranFor = store.get("token"), ensure())
     .catch((e) => "error:" + e.message).then((state) => {
       running = null;
+      // Refused at load, before Open WebUI had renewed the login (a phone that slept): it has had answers since.
+      if (answered && !store.get("token") && !textUser && !signedOutHere) { answered = false; return run(); }
       if (started !== generation) return "no-token";
       // The token changed while this run was on its way: the result is stale.
       const t = store.get("token");
@@ -1214,11 +1317,14 @@
       parked = id;
     } else if (parked !== chatIdNow()) parked = "";
   }
+  let outboxAt = chatIdNow();
   const navigated = (how) => {
     stayOnChat(how);
     wentTo();
     readOnly();
-    outboxNow();
+    if (outboxAt !== chatIdNow()) again();   // a chat opened
+    else outboxNow();
+    outboxAt = chatIdNow();
     const t = store.get("token");
     if ((t && t !== ranFor) || (!t && !cookieUser && chatIdNow())) run();
     else chatPage();
@@ -1259,6 +1365,7 @@
   let awayAt = 0, socketsEverUp = false;
   function socketUp() {
     if (socketsEverUp) resyncSoon();
+    if (socketLost && held) again();   // lost and back since the send that failed: the network is back
     socketsEverUp = true;
   }
   function screenLeaf() {
@@ -1561,12 +1668,22 @@
   // keys from localStorage on each load.
   const DRAFT_COPY = "oc-draft:", LINE = "\n";
   const COMPLETIONS = "/api/chat/completions", SIGNOUT = "/api/v1/auths/signout";   // oc-sw.js SIGNOUT_PATH
-  // The signed-in user: Open WebUI's token is a JWT whose payload has its id.
+  const SIGNIN = /^\/api\/v1\/auths\/(signin|signup|ldap)$/;
+  // The signed-in user: Open WebUI's token is a JWT whose payload has its id. 0.14.2+ keeps it in a cookie scripts cannot
+  // read: there it is the account the server confirmed (textUser). "": not known, and nothing is kept, shown or sent.
   const tokenUser = () => {
     try {
       return JSON.parse(atob(store.get("token").split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).id || "";
-    } catch (_) { return ""; }
+    } catch (_) { return textUser; }
   };
+  function setTextUser(id) {
+    if (id === textUser) return;
+    textUser = id;
+    draftChat = "";   // its draft on this device is this account's
+    putDraftBack();
+    outboxNow();
+    if (id) dropGoneDrafts();
+  }
   const draftKey = (chat) => DRAFT_COPY + tokenUser() + ":" + chat;
   const dropKey = (k) => { try { localStorage.removeItem(k); } catch (_) {} };
   const draftKeys = (prefix = DRAFT_COPY) => {
@@ -1603,8 +1720,26 @@
     touched = true;
     // The editor takes the keystroke into its text from the DOM change, after this
     // event: read the box once it has.
-    queueMicrotask(copyTyped);
+    queueMicrotask(() => { copyTyped(); boxWritten(); });
   }, true);
+  // What the editor does itself (all of it selected and deleted, cut, pasted, undone) comes with no input event: the box's
+  // text before that event and after it. Not a send, which empties the box too.
+  let textBefore = null;
+  for (const type of [KEYDOWN, "cut", "paste", "drop"]) {
+    document.addEventListener(type, (e) => {
+      const b = messageBox();
+      textBefore = e.isTrusted && b?.contains(e.target) && !sendIntent(e) ? boxText(b) : null;
+    }, true);
+    document.addEventListener(type, () => {
+      const b = messageBox(), was = textBefore;
+      textBefore = null;
+      if (was === null || !b || boxText(b) === was) return;
+      draftOnScreen();
+      touched = true;
+      if (tokenUser()) copyTyped();
+      boxWritten();
+    });
+  }
   // The outbox (below) takes a text from the box: its copy goes. Its Edit puts one back
   // in the box: the copy holds it, as if typed.
   function setDraft(chat, text) {
@@ -1614,14 +1749,18 @@
     if (chat === draftChat) { draftText = text || null; touched = true; }
   }
   new MutationObserver(putDraftBack).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-  const draftFetch = window.fetch;
-  window.fetch = function (input, init) {
+  window.ocFetchLayer((draftFetch) => function (input, init) {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
     if (url.origin === location.origin && url.pathname === SIGNOUT) {
       invalidate();
+      setTextUser("");
+      pageUser = "";
+      signedOutHere = true;
+      answered = false;
       draftKeys().forEach(dropKey);
       return revokePush().catch(() => {}).then(() => draftFetch.call(this, input, init));
     }
+    if (url.origin === location.origin && SIGNIN.test(url.pathname)) { setTextUser(""); pageUser = ""; signedOutHere = false; }   // Open WebUI signs in without a load
     if (url.origin === location.origin && url.pathname === COMPLETIONS && init?.body) {
       let chat = "";
       try { chat = JSON.parse(init.body).chat_id || ""; } catch (_) {}   // not JSON: not a send
@@ -1631,9 +1770,9 @@
       }
     }
     const p = draftFetch.call(this, input, init);
-    if (PUSH && !answersRecorded && url.origin === location.origin && url.pathname === RENEWAL) p.then((r) => renewalAnswered(r.status)).catch(() => {});
+    if (!answersRecorded && url.origin === location.origin && url.pathname === RENEWAL) p.then((r) => renewalAnswered(r.status)).catch(() => {});
     return p;
-  };
+  });
   // Open WebUI answers a chat that is not there with 401 (get_chat_by_id), as it does a
   // token that is no good: a copy goes only when the token is good (the user's own read
   // answers) and the network's answer for its chat is that 401. Never offline, and never
@@ -1646,8 +1785,8 @@
     if (!(await call("/api/v1/auths/", null, OWN_FRESH).catch(() => null))?.id) return;
     const gone = (res) => res?.status === NO_CHAT && !res.headers.get(NOT_SAVED_HEADER) && !res.headers.get(KEPT_HEADER);
     const ask = (path) => fetch(path, {
-      headers: { Authorization: "Bearer " + store.get("token"), [OWN_READ]: OWN_FRESH },
-    }).catch(() => null);
+      headers: { ...authHeaders(), [OWN_READ]: OWN_FRESH },
+    }).then(async (res) => { await finished(res); return res; }).catch(() => null);
     for (const k of list) {
       const chat = k.slice(own.length);
       // The chat's pinned flag answers 200 for the user's own chat and the same 401 for one that is not there, in a few bytes
@@ -1689,6 +1828,14 @@
   const UNAUTHORIZED = 401, FORBIDDEN = 403, NOT_FOUND = 404;
   const GONE_STATUS = new Set([UNAUTHORIZED, FORBIDDEN, NOT_FOUND]);   // Open WebUI's answers for a chat that is not there
   const WAITING = "Waiting for the network";
+  const SENDING = "Sending…";
+  const LATER = "The server didn't take it yet. It's tried again when you come back to the app or open this chat.";
+  const NO_ANSWER = "Waiting for the server to answer";
+  const BOX_FULL = "Goes once the message box is empty";
+  const OLDER = "Not sent yet";
+  const REFUSED = "Not sent: the server refused it";
+  const COPIED = "Copied", COPY_FAILED = "Couldn't copy";
+  const NO_ACCOUNT = "Offline: your account isn't confirmed yet. Your text stays in the box.";
   const CHAT_GONE = "Not sent: this chat no longer exists";
   const MODEL_GONE = "Not sent: this chat's model is no longer available";
   const NEW_CHAT_OFFLINE = "Offline: a new chat needs the network. Your text stays in the box.";
@@ -1724,12 +1871,20 @@
   async function outbox(chat) {
     if (!outboxDb) return [];
     const me = tokenUser();
+    if (!me) return [];
     const all = await tx("readonly", (st) => (chat ? st.index(BY_CHAT).getAll(chat) : st.getAll()));
     return all.filter((x) => x.uuid !== PROBE_KEY && x.user === me).sort((a, b) => a.at - b.at);
   }
   const keep = (x) => tx("readwrite", (st) => st.put(x));
   const drop = (list) => tx("readwrite", (st) => { for (const x of list) st.delete(x.uuid); });
-  const mark = (list, reason) => tx("readwrite", (st) => { for (const x of list) st.put({ ...x, reason }); });
+  // Changes entries read earlier, as they are now: one deleted since stays deleted, one that got its account keeps it.
+  const update = (list, change) => tx("readwrite", (st) => {
+    for (const x of list) {
+      const r = st.get(x.uuid);
+      r.onsuccess = () => { if (r.result && r.result.user === x.user) st.put({ ...r.result, ...change(r.result) }); };
+    }
+  });
+  const mark = (list, reason) => update(list, () => ({ reason }));
 
   // Open WebUI's message box is a TipTap editor; its element holds it (`.editor`).
   // Its text (boxText, above): one line per paragraph, as Open WebUI reads it.
@@ -1739,6 +1894,13 @@
     if (!box.editor) return false;
     box.editor.commands.setContent(text.split(LINE).map((l) => `<p>${esc(l)}</p>`).join(""), true);
     return true;
+  }
+  // The cursor after the box's text, now. The editor's own command moves the focus on the next frame: keys pressed until then
+  // went to the page, and with a slow frame an edited message lost its change, its Enter too.
+  function typeOn(box) {
+    if (!box.editor) return;
+    box.editor.commands.focus("end");
+    box.editor.view.focus();
   }
   const same = (a, b) => String(a ?? "").replace(/\s+/g, " ").trim() === String(b ?? "").replace(/\s+/g, " ").trim();
   const filesInDraft = (chat) => {   // Open WebUI's own draft of the box (sessionStorage), with its files
@@ -1753,33 +1915,52 @@
   // The chat as the server has it now; GONE_CHAT when it is not there; nothing when
   // the network did not answer (the worker's kept copy, or its "not saved" error).
   const GONE_CHAT = "gone";
-  const fromServer = (chat) => fetch("/api/v1/chats/" + chat, {
-    headers: { Authorization: "Bearer " + store.get("token"), [OWN_READ]: OWN_FRESH },
-  }).then((r) => {
-    if (r.headers.has(KEPT_HEADER) || r.headers.has(NOT_SAVED_HEADER)) return null;
-    if (r.ok) return r.json();
-    return GONE_STATUS.has(r.status) ? GONE_CHAT : null;
-  }, () => null);
+  // Null too when the login is not (or no longer) the account whose texts these are: a 401 then says nothing about the chat.
+  const fromServer = async (chat) => {
+    const user = (await session().catch(() => null))?.id;
+    if (!user) return null;
+    if (user !== tokenUser()) {
+      if (!store.get("token")) confirmTexts(user);   // another account is signed in now: this page's texts are not its
+      return null;
+    }
+    return fetch("/api/v1/chats/" + chat, {
+      headers: { ...authHeaders(), [OWN_READ]: OWN_FRESH },
+    }).then(async (r) => {
+      const ofServer = !r.headers.has(KEPT_HEADER) && !r.headers.has(NOT_SAVED_HEADER);
+      if (ofServer && r.ok) return r.json();
+      await finished(r);
+      if (!ofServer) return null;
+      // Open WebUI's 401 is also a login that ran out just now: gone only if the account still answers.
+      return GONE_STATUS.has(r.status) ? session().then((u) => (u?.id === user ? GONE_CHAT : null)) : null;
+    }).catch(() => null);
+  };
   const kept = (chat) => fetch("/api/v1/chats/" + chat, {
-    headers: { Authorization: "Bearer " + store.get("token"), [OWN_READ]: OWN_KEPT },
-  }).then((r) => (r.ok ? r.json() : null), () => null);
-  const modelIds = () => fetch("/api/models", { headers: { Authorization: "Bearer " + store.get("token") } })
-    .then((r) => (r.ok ? r.json() : null)).then((j) => (j?.data ? new Set(j.data.map((m) => m.id)) : null), () => null);
+    headers: { ...authHeaders(), [OWN_READ]: OWN_KEPT },
+  }).then(jsonOrNull).catch(() => null);
+  const modelIds = () => fetch("/api/models", { headers: authHeaders() })
+    .then(jsonOrNull).then((j) => (j?.data ? new Set(j.data.map((m) => m.id)) : null), () => null);
   // Already sent: a user message with this text after the message the first entry
   // followed, or written since it was queued (this device's clock, as Open WebUI stamps it).
+  const taken = (server, x) => (x.sentAs || []).some((id) => server?.chat?.history?.messages?.[id]);
   const alreadySent = (server, first, text) => Object.values(server?.chat?.history?.messages || {}).some((m) =>
     m.role === USER_ROLE && same(m.content, text) &&
     ((first.parent && m.parentId === first.parent) || m.timestamp >= Math.floor(first.at / MS_PER_S)));
 
-  async function add(chat, text, parent, models, title, at = Date.now()) {
-    await keep({ uuid: crypto.randomUUID(), user: tokenUser(), chat, parent, models, title, text, at });
+  // `auto`: goes by itself once the network is back. An entry without it was written before ELI-713's repair, may be days old
+  // and its chat moved on: it goes only when the person says so (its Send).
+  // `sentAs`: the message ids it was sent with and no answer came: the server may have it (taken()).
+  // `user`: who wrote it, taken when it was sent. By the time it is stored another account can be signed in. "": not known
+  // yet, so it is kept like those with no account (claimUnowned).
+  async function add({ user, chat, text, parent, models, title, at = Date.now(), sentAs = [] }) {
+    await keep({ uuid: crypto.randomUUID(), user, chat, parent, models, title, text, at, auto: !!user, sentAs });
     drawOutbox();
   }
   // Send with no network: the box's text goes to the outbox. The box empties at
   // once, as a send does (the next message can be typed right away), and gets the
   // text back if it could not be kept.
   async function queueFromBox(box, text) {
-    const chat = chatIdNow();
+    const chat = chatIdNow(), user = tokenUser();
+    if (!user) return notice(NO_ACCOUNT);
     if (!chat) return notice(NEW_CHAT_OFFLINE);
     if (parked === chat) return notice(NOT_SAVED_OFFLINE);
     if (filesInDraft(chat)) return notice(FILES_OFFLINE);
@@ -1787,11 +1968,11 @@
     clearBox(box);
     try {
       const c = await kept(chat);   // the copy on this device: the message it ends with, its models, title
-      await add(chat, text, c?.chat?.history?.currentId ?? null, c?.chat?.models ?? [], c?.title || "", at);
-      setDraft(chat, "");
+      await add({ user, chat, text, parent: c?.chat?.history?.currentId ?? null, models: c?.chat?.models ?? [], title: c?.title || "", at });
+      if (tokenUser() === user) setDraft(chat, "");
     } catch (_) {
       const now = document.getElementById("chat-input");
-      if (now && chatIdNow() === chat) fillBox(now, [text, boxText(now)].filter(Boolean).join(LINE));
+      if (now && chatIdNow() === chat && tokenUser() === user) fillBox(now, [text, boxText(now)].filter(Boolean).join(LINE));
       notice(KEEP_FAILED);
     }
   }
@@ -1800,6 +1981,7 @@
     : !!e.target?.closest?.("#" + SEND_BUTTON));
   for (const type of [KEYDOWN, CLICK]) {
     document.addEventListener(type, (e) => {
+      if (sendIntent(e) && messageBox() && boxText(messageBox())) touched = true;   // Open WebUI empties the box now, before its request: a draft put back in it stays out
       if (navigator.onLine || !offline || !outboxDb || !sendIntent(e)) return;
       const box = document.getElementById("chat-input");
       const text = box ? boxText(box) : "";
@@ -1818,47 +2000,148 @@
   // is not reloaded again: with reads getting through and sends not, each load's
   // send failed and reloaded the page again, about once a second (ELI-586).
   let stale = "";            // a chat whose page shows a send that never reached the server
-  let held = "";             // a chat whose outbox's own send failed on this load: no more tries on it
-  let sending = null;        // the outbox's own send on its way: {chat, text, done}
-  const sendBody = (init) => { try { return typeof init?.body === TEXT ? JSON.parse(init.body) : null; } catch (_) { return null; } };
-  async function sendFailed(body) {
-    const chat = body?.chat_id, msg = body?.user_message;
-    if (!chat || typeof msg?.content !== TEXT || !outboxDb) return;
-    if (sending?.chat === chat) {   // the outbox's own: its entries are still there
-      stale = held = window.ocOutboxHeld = chat;   // ocOutboxHeld: for tests and tools
-      notice(QUEUED_LIE_FI);
-      return;
-    }
-    if ((body.files || msg.files || []).length) return;
-    try {
-      await add(chat, msg.content, body.parent_id ?? msg.parentId ?? null, msg.models || [body.model].filter(Boolean), document.title);
-      stale = chat;
-      notice(QUEUED_LIE_FI);
-    } catch (_) {}
+  // A chat whose outbox's own send failed, and why. No more tries on it until something real happens (again()): the network
+  // or Open WebUI's socket comes back, the app comes to the front, the chat is opened. One try for each, never a timer.
+  let held = "", heldWhy = "", socketLost = false;
+  let unread = "";           // a chat the server gave no answer for when it was read before a send
+  function hold(chat, why) {
+    socketLost = false;
+    held = window.ocOutboxHeld = chat;   // ocOutboxHeld: for tests and tools
+    heldWhy = why;
   }
-  const outboxFetch = window.fetch;
-  window.fetch = function (input, init) {
+  function again() {
+    if (navigator.onLine) held = window.ocOutboxHeld = heldWhy = "";
+    outboxNow();
+  }
+  let sending = null;        // the outbox's own send on its way: {user, chat, list, text, done}, `out` once Open WebUI sent it
+  const sendBody = (init) => { try { return typeof init?.body === TEXT ? JSON.parse(init.body) : null; } catch (_) { return null; } };
+  // `user`, `title`: as they were when the message left.
+  const keeping = new Set();   // ids of failed messages being kept now: a request that passed here twice is kept once
+  async function sendFailed(body, user, title) {
+    const chat = body?.chat_id, msg = body?.user_message;
+    if (!chat || typeof msg?.content !== TEXT || !outboxDb || keeping.has(msg.id)) return;
+    if (msg.id) keeping.add(msg.id);
+    try {
+      if ((body.files || msg.files || []).length || !(await readOfflineOn())) return;
+      if (msg.id && (await tx("readonly", (st) => st.getAll())).some((x) => x.sentAs?.includes(msg.id))) return;
+      await add({ user, chat, text: msg.content, parent: body.parent_id ?? msg.parentId ?? null,
+        models: msg.models || [body.model].filter(Boolean), title, sentAs: [msg.id].filter(Boolean) });
+      stale = chat;
+      if (user !== tokenUser()) return;   // it waits for the account that wrote it
+      notice(QUEUED_LIE_FI);
+      // Its one try, now: on a quiet page no other answer may come for a minute to start it. Or after the send on its way.
+      if (flushing) another = true;
+      else outboxNow();
+    } catch (_) {
+    } finally {
+      keeping.delete(msg.id);
+    }
+  }
+  // The outbox's own send goes for the account that wrote it, or not at all. With the cookie the Worker checks the account
+  // and sends, with the one cookie the request came with (index.js boundSend): a check here could be overtaken by another
+  // tab's sign-in. With a token, the one this send carries is read now.
+  const BOUND_SEND = "/oc-push-state", REFUSED_HEADER = "x-oc-refused";   // index.js
+  // Answers that say nothing about the message itself: the login ran out, too many requests, the server or a proxy is down.
+  const CONFLICT = 409;   // to a send: its parent is not on the server, or its own id already is (taken())
+  const TIMED_OUT = 408, TOO_EARLY = 425, TOO_MANY = 429, SERVER_ERRORS = 500;
+  const tryLater = (status) => status >= SERVER_ERRORS || [UNAUTHORIZED, TIMED_OUT, TOO_EARLY, TOO_MANY].includes(status);
+  // How the outbox's own send was answered: true (the server has it), or why it is still here.
+  async function answerOf(res) {
+    if (res.ok) return (await res.clone().json().catch(() => null))?.status === true || { why: LATER };
+    if (res.headers.get(REFUSED_HEADER)) return { account: true };
+    if (tryLater(res.status)) return { why: LATER };
+    // Open WebUI says why it refuses. Without that it was not Open WebUI (a proxy, a Worker of before boundSend).
+    const detail = (await res.clone().json().catch(() => null))?.detail;
+    return detail ? { refused: typeof detail === TEXT ? REFUSED + " (" + detail + ")" : REFUSED } : { why: LATER };
+  }
+  async function sendBound(outboxFetch, init, body) {
+    const mine = sending, id = body.user_message?.id;
+    // Before it leaves: without an answer, this id says later whether the server has it.
+    if (id) await update(mine.list, (x) => ({ sentAs: [...(x.sentAs || []), id] }));
+    if (store.get("token")) {
+      return tokenUser() === mine.user ? outboxFetch.call(window, COMPLETIONS, init)
+        : new Response(null, { status: FORBIDDEN, headers: { [REFUSED_HEADER]: "account" } });
+    }
+    return outboxFetch.call(window, BOUND_SEND, {
+      method: POST, credentials: "same-origin", cache: "no-store", redirect: "error", signal: init?.signal, body: init.body,
+      headers: { "Content-Type": "application/json", "x-oc-account": mine.user, "x-oc-send": "1" },
+    });
+  }
+  window.ocFetchLayer((outboxFetch) => function (input, init) {
     const req = input instanceof Request ? input : null;
     const url = new URL(req ? req.url : String(input), location.href);
-    const p = outboxFetch.call(this, input, init);
+    const isSend = url.origin === location.origin && (init?.method || req?.method || GET).toUpperCase() === POST && url.pathname === COMPLETIONS;
+    const body = isSend ? sendBody(init) : null, writer = tokenUser(), title = document.title;
+    // The outbox's own send: the first with its text after its click. Another one in that chat is the person's.
+    const own = sending && !sending.out && body?.chat_id === sending.chat && same(body.user_message?.content, sending.text) ? sending : null;
+    if (own) own.out = true;
+    // Written while what comes before it has not reached the server: refused then for its parent, not for itself.
+    const behind = !own && !!body?.chat_id && (sending?.chat === body.chat_id || stale === body.chat_id);
+    const p = (own && sendBound(outboxFetch, init, body)) || outboxFetch.call(this, input, init);
     if (url.origin !== location.origin) return p;
-    if ((init?.method || req?.method || GET).toUpperCase() === POST && url.pathname === COMPLETIONS) {
-      const body = sendBody(init);
+    if (isSend) {
       return p.then((res) => {
-        if (sending && body?.chat_id === sending.chat && same(body?.user_message?.content, sending.text)) sending.done(res.ok);
+        if (own) {
+          if (!res.ok) stale = body.chat_id;   // the page shows a send that failed
+          answerOf(res).then(own.done);
+        } else if (behind && res.status === CONFLICT) sendFailed(body, writer, title);
         return res;
       }, (err) => {
-        if (sending && body?.chat_id === sending.chat) sending.done(false);
-        if (err instanceof TypeError) sendFailed(body);
+        if (own) {   // its entries are still there
+          stale = own.chat;
+          own.done({ why: WAITING });
+          notice(QUEUED_LIE_FI);
+        } else if (err instanceof TypeError) sendFailed(body, writer, title);
         throw err;
       });
     }
-    p.then((res) => { if (res.ok && waitingHere > 0) flush(); }, () => {});
+    p.then((res) => {
+      if (!res.ok) return;
+      if (url.pathname.startsWith("/api/v1/") && url.pathname !== RENEWAL && !new Headers(init?.headers).has(OWN_READ)) {
+        answered = true;
+        if (!running && !store.get("token") && !textUser && !pageUser && !signedOutHere) run();
+      }
+      if (waitingHere > 0 || reloadDue) flush();
+    }, () => {});
     return p;
-  };
+  });
+
+  // Messages an earlier version kept with no account (Open WebUI's cookie sign-in, ELI-713). Whose they are, only their chat
+  // can say: the account signed in now OWNS it (being able to read it is not enough), and no other account ever wrote in it
+  // (a chat shared to be continued). Then the account is saved with them, and they show like any older one, for the person to
+  // send. Anything else (not the owner, no answer, chat gone, no chat yet): not shown, not sent, not deleted.
+  // Left: someone allowed to write in that chat whose very first message there is the one that waits.
+  const judged = new Set();   // account and chat the server has answered for on this page
+  let claiming = null;
+  const onlyWriter = (server, me) => server.user_id === me &&
+    Object.values(server.chat?.history?.messages || {}).every((m) => m.role !== USER_ROLE || !m.user_id || m.user_id === me);
+  async function claimUnowned() {
+    const me = tokenUser();
+    if (!me || !outboxDb || !navigator.onLine) return;
+    const unowned = (await tx("readonly", (st) => st.getAll())).filter((x) => !x.user && x.chat && x.uuid !== PROBE_KEY);
+    const here = chatIdNow();
+    const chats = [...new Set(unowned.map((x) => x.chat))].sort((a, b) => (b === here) - (a === here));   // the one on screen first
+    for (const chat of chats) {
+      if (judged.has(me + chat)) continue;
+      const server = await fromServer(chat);
+      if (tokenUser() !== me) return;
+      if (!server) continue;   // no answer: asked again on the next event
+      judged.add(me + chat);
+      if (server === GONE_CHAT || !onlyWriter(server, me)) continue;
+      await update(unowned.filter((x) => x.chat === chat), () => ({ user: me }));
+      drawOutbox();
+    }
+  }
+  const claim = () => claiming ||= claimUnowned().catch(() => {}).finally(() => { claiming = null; });
 
   // Going out, for the chat on screen.
-  let waitingHere = 0, flushing = false;
+  // OFFLINE turned off (the worker's mark): nothing is kept, sent or registered by itself any more. What waits
+  // is still shown, and goes on the person's own Send.
+  let offlineOn = true;
+  const tapped = new Set();   // entries the person sent with offline mode off
+  const readOfflineOn = async () => { offlineOn = !(await switchedOff()); return offlineOn; };
+  const goes = (x) => x.auto && (offlineOn || tapped.has(x.uuid));
+  let waitingHere = 0, flushing = false, another = false;   // another: a message came to wait while one was on its way
   async function flush() {
     const chat = chatIdNow();
     if (!outboxDb || flushing || !navigator.onLine || !chat || parked === chat || held === chat) return;
@@ -1869,15 +2152,69 @@
     } catch (_) {
     } finally {
       flushing = false;
-      drawOutbox();
+      if (another) outboxNow();
+      else drawOutbox();
+      another = false;
     }
   }
+  // Taken back by the person (Edit, Delete) on this page, known at once; the entry goes from the device a moment later.
+  const takenBack = new Set();
+  const takeBack = (x) => {
+    if (sending?.clicked && sending.list.some((y) => y.uuid === x.uuid)) return false;   // too late
+    takenBack.add(x.uuid);
+    return true;
+  };
+  // What goes by itself now. One with a reason was refused: it stays for the person (Edit, Copy, Delete).
+  const ready = async (chat) => (await outbox(chat)).filter((x) => goes(x) && !x.reason && !takenBack.has(x.uuid));
+  const still = async (chat, list) => {
+    const now = await ready(chat);
+    return list.every((x) => now.some((y) => y.uuid === x.uuid));
+  };
+  // Text in the box, or a draft from before that is about to be put back in it.
+  const writing = (box) => {
+    draftOnScreen();
+    return !!boxText(box) || (!touched && !!draftText);
+  };
+  // A load of the page that shows a send as failed takes the keys pressed during it: not with text in the box, and not when
+  // the person typed since this look at the chat began (`before`), even if the box is empty again. Then: another look.
+  let strokes = 0, reloadDue = false;
+  function reloadStale(before) {
+    const box = messageBox();
+    const busy = !!box && writing(box);
+    reloadDue = busy || strokes !== before;
+    if (!reloadDue) location.reload();
+    else if (!busy) another = true;
+  }
+  // The outbox's text out of the box again; what the person typed beside it stays, as their draft.
+  function takeOut(box, chat, text) {
+    const all = boxText(box);
+    if (!all.includes(text)) return;
+    const rest = all.replace(text, () => "").trim();
+    if (!rest) return clearBox(box);
+    fillBox(box, rest);
+    typeOn(box);
+    if (chatIdNow() === chat) setDraft(chat, rest);
+  }
   async function flushChat(chat) {
-    const list = await outbox(chat);
-    if (!list.length || chatIdNow() !== chat) return;
+    const before = strokes;
+    await readOfflineOn();
+    let list = await ready(chat);
+    if (chatIdNow() !== chat || (!list.length && !(reloadDue && stale === chat))) return;
     const server = await fromServer(chat);
+    unread = server ? "" : chat;
     if (!server) return;   // no network after all
     if (server === GONE_CHAT) return mark(list, CHAT_GONE);
+    if (!list.length) return chatIdNow() === chat ? reloadStale(before) : undefined;   // put off while the person wrote
+    // A try that got no answer may have reached the server: what it has is not sent again.
+    const there = list.filter((x) => taken(server, x));
+    if (there.length) {
+      await drop(there);
+      list = list.filter((x) => !there.includes(x));
+      if (!list.length) {
+        if (stale === chat) reloadStale(before);   // the page shows it as failed
+        return;
+      }
+    }
     const text = list.map((x) => x.text).join(JOIN);
     if (alreadySent(server, list[0], text)) return drop(list);
     const models = [...new Set(list.flatMap((x) => x.models || []))];
@@ -1885,24 +2222,57 @@
       const have = await modelIds();
       if (have && models.some((m) => !have.has(m))) return mark(list, MODEL_GONE);
     }
-    if (list.some((x) => x.reason)) await mark(list, "");
-    // The page shows a send that failed on the network: a fresh load first (its
-    // load sends what waits).
-    if (stale === chat) { location.reload(); return; }
+    if (!(await still(chat, list))) return void (another = true);   // Edit or Delete meanwhile: from the start, with what is left
+    // The page shows a send that failed on the network: a fresh load first (its load sends what waits).
+    if (stale === chat) return reloadStale(before);
     await writable();
-    const box = chatIdNow() === chat ? document.getElementById("chat-input") : null;
-    if (!box || boxText(box) || text.length > FLUSH_TEXT_LIMIT) return;   // the person is writing: next time
+    const box = chatIdNow() === chat ? messageBox() : null;
+    if (!box || writing(box) || text.length > FLUSH_TEXT_LIMIT) return;   // the person is writing: next time
     if (!fillBox(box, text)) return;
     if (!same(boxText(box), text)) { clearBox(box); return; }
-    const sent = new Promise((ok) => { sending = { chat, text, done: ok }; });
+    const sent = new Promise((ok) => { sending = { user: list[0].user, chat, list, text, done: ok }; });
     // After Open WebUI has read the box (its own update runs on the next frame).
     await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
-    document.getElementById(SEND_BUTTON)?.click();
-    const ok = await sent;
+    // The last look, with nothing to wait for between it and the click: still to be sent, and the box holds that and no more.
+    // (The person's own Enter in between has sent it: sending.out.)
+    const goesOn = await still(chat, list).catch(() => false);
+    if (!sending.out && (!goesOn || chatIdNow() !== chat || !same(boxText(box), text))) {
+      sending = null;
+      another = !goesOn;
+      return takeOut(box, chat, text);
+    }
+    sending.clicked = true;
+    if (!sending.out) document.getElementById(SEND_BUTTON)?.click();
+    drawOutbox();   // "Sending…"
+    // Open WebUI empties its box when it takes a message, before it sends it, and leaves the text in when it does not.
+    // (No frames are drawn in the background: its answer may come first.)
+    await Promise.race([sent, new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))]);
+    if (!sending.out && same(boxText(box), text)) sending.done({ why: LATER });
+    const answer = await sent;
+    const out = sending.out;
     sending = null;
-    if (ok && alreadySent(await fromServer(chat), list[0], text)) await drop(list);
+    if (!out && chatIdNow() === chat && same(boxText(box), text)) clearBox(box);
+    if (answer === true) return drop(list);
+    if (answer.why) hold(chat, answer.why);
+    else if (answer.account) return askTexts();   // another account is signed in: kept for its own, no more tries here
+    else {
+      const now = await fromServer(chat);   // refused, but an earlier try may be why (409: it is there already)
+      const mine = await outbox(chat).then((l) => l.filter((x) => list.some((y) => y.uuid === x.uuid)));
+      const has = now && now !== GONE_CHAT ? mine.filter((x) => taken(now, x)) : [];
+      if (has.length) await drop(has);
+      await mark(mine.filter((x) => !has.includes(x)), now === GONE_CHAT ? CHAT_GONE : answer.refused);
+    }
   }
 
+  // What a message that goes by itself waits for: only what is true now.
+  function waitsFor(x) {
+    if (sending?.list.some((y) => y.uuid === x.uuid)) return SENDING;
+    if (!navigator.onLine) return WAITING;
+    if (held === x.chat) return heldWhy;
+    if (unread === x.chat) return NO_ANSWER;
+    const box = document.getElementById("chat-input");
+    return box && boxText(box) ? BOX_FULL : SENDING;
+  }
   // The entries of the chat on screen, above its message box; a pill for the others.
   function bubble(x) {
     const b = document.createElement("div");
@@ -1916,7 +2286,7 @@
     const foot = document.createElement("div");
     foot.style.cssText = "display:flex;gap:10px;align-items:center;margin-top:4px;font-size:12px;opacity:.7";
     const state = document.createElement("span");
-    state.textContent = x.reason || WAITING;
+    state.textContent = x.reason || (goes(x) ? waitsFor(x) : OLDER);
     state.setAttribute("role", "status");
     const btn = (text, fn) => {
       const k = document.createElement("button");
@@ -1926,20 +2296,37 @@
       k.onclick = fn;
       return k;
     };
-    foot.append(state, btn("Edit", async () => {
-      const box = document.getElementById("chat-input");
-      if (!box || boxText(box)) return;
-      await drop([x]);
+    if (!goes(x)) {
+      foot.append(btn("Send", async () => {
+        tapped.add(x.uuid);
+        await update([x], () => ({ auto: true, reason: "" }));
+        again();
+      }));
+    }
+    foot.append(state);
+    if (sending?.list.some((y) => y.uuid === x.uuid)) {   // on its way: nothing to change
+      b.append(t, foot);
+      return b;
+    }
+    foot.append(btn("Edit", async () => {
+      const box = messageBox();
+      if (!box || boxText(box) || !takeBack(x)) return;
       fillBox(box, x.text);
       setDraft(x.chat, x.text);
-      box.editor?.commands.focus("end");
+      typeOn(box);
+      await drop([x]);
       drawOutbox();
-    }), btn("Delete", async () => { await drop([x]); drawOutbox(); }));
+    }), btn("Copy", () => navigator.clipboard.writeText(x.text).then(() => notice(COPIED), () => notice(COPY_FAILED))), btn("Delete", async () => {
+      if (!takeBack(x)) return;
+      await drop([x]);
+      drawOutbox();
+    }));
     b.append(t, foot);
     return b;
   }
   async function drawOutbox() {
     await outboxReady;
+    await readOfflineOn();
     const here = chatIdNow();
     const all = await outbox().catch(() => []);
     const list = all.filter((x) => x.chat === here);
@@ -1991,21 +2378,26 @@
       p.textContent = `${words} not sent: ${title} was deleted. Tap to put ${n === 1 ? "it" : "them"} in the box.`;
       p.onclick = async () => {
         const box = document.getElementById("chat-input");
-        if (!box || boxText(box) || !fillBox(box, mine.map((x) => x.text).join(JOIN))) return;
+        if (!box || boxText(box) || first.user !== tokenUser() || !fillBox(box, mine.map((x) => x.text).join(JOIN))) return;
         await drop(mine);
         drawOutbox();
       };
     } else {
       p.href = "/c/" + first.chat;   // a same-origin link: SvelteKit opens it without a load
       p.onclick = null;
-      p.textContent = `${words} waiting in ${title}`;
+      p.textContent = first.reason || !goes(first) ? `${words} not sent in ${title}` : `${words} waiting in ${title}`;
     }
     if (!p.isConnected) document.body.appendChild(p);
   }
-  const outboxNow = () => { drawOutbox().then(flush); };
-  addEventListener("online", outboxNow);
+  const outboxNow = () => { drawOutbox().then(flush).then(claim); };
+  addEventListener("online", again);
   addEventListener("offline", outboxNow);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === VISIBLE) outboxNow(); });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === VISIBLE) again(); });
+  function boxWritten() {   // by the person. The box emptied by hand: what waited for that goes
+    strokes += 1;
+    const box = messageBox();
+    if ((waitingHere || reloadDue) && box && !boxText(box)) outboxNow();
+  }
   window.ocOutbox = { flush, entries: outbox };   // for tests and tools, like ocPushState
 
   window.ocPushEnable = enable;
@@ -2143,8 +2535,7 @@
     waiting.add(done);
     cancel?.addEventListener?.("abort", stop);
   });
-  const original = window.fetch;
-  window.fetch = function (input, init) {
+  window.ocFetchLayer((original) => function (input, init) {
     if (!startRead(input, init)) return original.call(this, input, init);
     // A Request's body is used once: the second attempt gets a fresh copy.
     const again = input instanceof Request ? input.clone() : input;
@@ -2161,5 +2552,5 @@
       }
       return original.call(this, again, init);
     });
-  };
+  });
 })();

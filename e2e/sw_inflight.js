@@ -45,6 +45,9 @@ self.addEventListener("message", (e) => {
   if (e.data && e.data.type === "oc-e2e-fetch-go" && ocE2eFetchGo) ocE2eFetchGo();
   if (e.data && e.data.type === "oc-e2e-inflight")
     e.source.postMessage({ type: "oc-e2e-inflight", list: [...ocE2eInflight.values()] });
-  // A waiting worker asked to skip waiting again: does it take over with the page still open?
-  if (e.data && e.data.type === "oc-e2e-skip") e.waitUntil(self.skipWaiting());
 });
+// A test keeps a new worker waiting, as Chrome sometimes does with a page open (ELI-713): its skipWaiting does nothing while a
+// cache of that name is there.
+const OC_E2E_NEVER_SKIP = "oc-e2e-never-skip";
+const ocE2eSkip = self.skipWaiting.bind(self);
+self.skipWaiting = () => caches.has(OC_E2E_NEVER_SKIP).then((never) => (never ? undefined : ocE2eSkip()));

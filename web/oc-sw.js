@@ -3,7 +3,13 @@
 // below) it also keeps the app and the chats read last, so Open WebUI opens
 // on a slow network or none; with it off it never caches or intercepts a request.
 self.addEventListener("install", () => self.skipWaiting());
+// Turning OFFLINE off reaches a device by this. Chrome sometimes leaves the new worker waiting all the same, and the old one
+// answers on: at the latest until the app is closed (ELI-382).
+const SWITCHED_OFF = "oc-switched-off";   // a cache by that name: OFFLINE was on here and was turned off
 self.addEventListener("activate", (e) => e.waitUntil((async () => {
+  // Turned off, not just never on: marked for the page, which then starts nothing by itself (oc-push.js).
+  if (OFFLINE) await caches.delete(SWITCHED_OFF);
+  else if (await caches.has(SHELL)) await caches.open(SWITCHED_OFF);
   if (!OFFLINE) await dropCaches(() => true);   // turned off: nothing of it stays on the device
   await caches.delete(OWN_ICON);   // Open WebUI's icon is read again
   if (OFFLINE) await purgeOldPrivate();
@@ -103,7 +109,7 @@ async function ownIcon() {
     } catch (_) {}   // no manifest, or a sign-in page instead: Open WebUI's favicon
     const res = await fetch(src, { signal });
     const type = res.headers.get("content-type") || "";
-    if (!res.ok || res.type !== SAME_ORIGIN || !type.startsWith("image/")) return undefined;
+    if (!res.ok || res.type !== SAME_ORIGIN || !type.startsWith("image/")) return unused(res);
     const bytes = new Uint8Array(await res.arrayBuffer());
     let bin = "";
     for (let i = 0; i < bytes.length; i += BYTES_PER_CALL) bin += String.fromCharCode(...bytes.subarray(i, i + BYTES_PER_CALL));
@@ -185,13 +191,17 @@ self.addEventListener("push", (e) => {
 
 // Open WebUI's own API with the session cookie (same origin; Open WebUI reads
 // its `token` cookie when there is no Authorization header).
+const unused = (res) => { res?.body?.cancel().catch(() => {}); };   // an answer nobody reads stays an open request
 async function api(path, body, signal) {
   const r = await fetch(path, {
     method: body ? "POST" : "GET", credentials: "same-origin", redirect: "error", signal,
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!r.ok) throw new Error(path + " " + r.status);
+  if (!r.ok) {
+    unused(r);
+    throw new Error(path + " " + r.status);
+  }
   return r.json();
 }
 
@@ -767,6 +777,7 @@ async function chatLayout(req, original) {
   }
   try {
     const version = await fetch(VERSION_PATH, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(LIE_FI_MS) });
+    if (!version.ok) unused(version);
     if (!version.ok || (await version.json()).version !== CHAT_LAYOUT_VERSION) return fallback("version mismatch");
     const bytes = await original.clone().arrayBuffer();
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
@@ -963,10 +974,29 @@ async function principal(req) {
     if (err.name === ABORT || req.signal?.aborted) throw err;
     return undefined;
   }
-  if (down(response)) return undefined;
-  if (!keepable(response)) return null;
+  if (down(response) || !keepable(response)) {
+    unused(response);
+    return down(response) ? undefined : null;
+  }
   const user = await response.json().catch(() => null);
   return typeof user?.id === ID_TYPE && user.id ? user.id : null;
+}
+
+// Open WebUI's own check of who is signed in. Its answer opens the app or the sign-in page, so it is never failed because the
+// kept chats were dropped while it was on its way (a sign-in or -out, but also a chat that is gone, ELI-713): what was
+// answered before that is of no use, and it is asked again.
+const ACCOUNT_CHECKS = 3;
+async function accountCheck(req) {
+  for (let i = 0; i < ACCOUNT_CHECKS; i++) {
+    const epoch = chatEpoch;
+    const res = await fetch(req, { cache: NO_STORE });
+    if (down(res)) return res;
+    const user = keepable(res) && await res.clone().json().catch(() => null);
+    if (epoch !== chatEpoch) { unused(res); continue; }
+    if (!user?.id || (activeChatSession && activeChatSession.id !== user.id)) await invalidateChats();
+    return res;
+  }
+  return Response.error();
 }
 
 async function verifiedChatSession(e) {
@@ -996,6 +1026,9 @@ async function verifiedChatSession(e) {
       droppedChats.add(tokenChats(auth));
       await caches.delete(tokenChats(auth));
     }
+    // A bad login that is not the session's says nothing about the session's account (ELI-713).
+    if (auth && previous && previous.auth !== auth) return null;
+    denied.add(e);
     await invalidateChats();
     return null;
   }
@@ -1016,12 +1049,23 @@ async function verifiedChatSession(e) {
 
 // Reads refused because the account could not be checked (no network): the page says the chat needs a connection.
 const unverified = new WeakSet();
+// Reads whose own login the server refused: it may only have run out, and Open WebUI renews it on the server's 401.
+const denied = new WeakSet();
 
 // No global URL-based sharing for private data. Work already in flight belongs
 // to its old session object, even if the same account immediately signs back in.
+// The server refused a chat: gone, or not this account's. That says nothing about the login, so the login is asked; while it
+// is the same account's, only this chat's copy goes.
+async function refusedChat(req, session, cache) {
+  const id = await principal(req).catch(() => undefined);
+  if (session !== activeChatSession) return;
+  if (id === undefined || id === session.id) await cache.delete(req.url);
+  else await invalidateChats();
+}
 async function privateRead(e) {
   const req = e.request;
   const session = await verifiedChatSession(e);
+  if (!session && denied.has(e)) return fetch(req, { cache: NO_STORE });
   if (!session) return notSaved(undefined, unverified.has(e) ? NEEDS_CONNECTION : ON);
   if (!live(session, req)) return notSaved();
   const cache = await caches.open(session.name);
@@ -1043,7 +1087,7 @@ async function privateRead(e) {
   if (!live(session, req)) return notSaved();
   if (!down(res)) {
     if (!res.ok || res.redirected) {
-      e.waitUntil(invalidateChats());
+      e.waitUntil(refusedChat(req, session, cache));
     }
     return res.clone();
   }
@@ -1155,14 +1199,7 @@ self.addEventListener("fetch", (e) => {
   // A page can discover a cookie switch or a denial between chat opens.
   // Never use the public shell or a previous user response for this check.
   if (path === WHO && !req.headers.has("authorization")) {
-    const epoch = chatEpoch;
-    e.respondWith(fetch(req, {cache:NO_STORE}).then(async res => {
-      if (down(res)) return res;
-      const user = keepable(res) && await res.clone().json().catch(() => null);
-      if (epoch !== chatEpoch) return Response.error();
-      if (!user?.id || (activeChatSession && activeChatSession.id !== user.id)) await invalidateChats();
-      return res;
-    }));
+    e.respondWith(accountCheck(req));
     return;
   }
   const bearer = req.headers.get("authorization");

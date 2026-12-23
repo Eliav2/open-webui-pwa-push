@@ -40,7 +40,7 @@ Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock
 
 ## Requirements
 
-- **Open WebUI 0.13.0 to 0.13.5.** The menu items, the bell and the notification's Reply use Open WebUI 0.13's pages and API; `e2e/` checks them against 0.13.5. A different version may draw its menus differently: then our items are left out and the browser console says so once; the rest keeps working.
+- **Open WebUI 0.13.0 to 0.14.3.** The menu items, the bell and the notification's Reply use Open WebUI's own pages and API; `e2e/` checks them against 0.14.3. A different version may draw its menus differently: then our items are left out and the browser console says so once; the rest keeps working.
   The Event function also accepts the event names Open WebUI 0.14.0 gave them, `chat.response_completed` and `channel.message_posted`, so it keeps notifying across that upgrade; the notification's `kind` stays `chat.finished` / `channel.message`.
 - **HTTPS.** Browsers allow service workers only on HTTPS (or `localhost`).
 - **A proxy at the root of the Open WebUI hostname** where you can serve two paths, `/oc-sw.js` and `/static/loader.js`: the [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) in this repo, or [nginx](#serve-the-scripts-with-nginx). Open WebUI served under a sub-path (`example.com/openwebui/`) is not supported.
@@ -100,7 +100,7 @@ Open Open WebUI and click **Enable notifications** ([below](#enable-notification
 
 ### Serve the scripts with a Cloudflare Worker
 
-[`examples/cloudflare-worker`](./examples/cloudflare-worker) is a Worker for three routes of your Open WebUI hostname: `/oc-sw.js`, which it serves itself, and `/static/loader.js`, which it fetches from Open WebUI and appends the page script to. For cookie sessions add `/oc-push-state` on that same host, behind the same access controls. The Worker checks the requested account against Open WebUI using the same incoming cookie for authentication and settings access. Without this route, cookie-based push settings are unavailable; there is no fallback to unbound writes. The static nginx example alone is not sufficient for cookie sessions. It never runs on `/api`, `/ws` or `/_app`.
+[`examples/cloudflare-worker`](./examples/cloudflare-worker) is a Worker for three routes of your Open WebUI hostname: `/oc-sw.js`, which it serves itself, and `/static/loader.js`, which it fetches from Open WebUI and appends the page script to. For cookie sessions add `/oc-push-state` on that same host, behind the same access controls. The Worker checks the requested account against Open WebUI using the same incoming cookie for authentication and settings access. A message sent offline goes through it too once the network is back: the Worker checks that the account signed in is the one that wrote it and sends it with that same cookie, or does not send it. Without this route, cookie-based push settings are unavailable and messages sent offline stay on the device; there is no fallback to unbound writes. The static nginx example alone is not sufficient for cookie sessions. It never runs on `/api`, `/ws` or `/_app`.
 
 Its settings (`vars`):
 
@@ -246,12 +246,14 @@ With `OFFLINE` on, the service worker keeps Open WebUI itself and the chats you 
 
 ### Sending offline
 
-With `OFFLINE` on, the message box stays open with no network. A message you send then waits on the device, above the box ("Waiting for the network", with Edit and Delete), and survives closing the app. Several wait in order. Once the network is back and the chat is open, they go as one message, joined with a blank line (as Open WebUI joins its own queued messages), and the waiting ones disappear once the server has it. The same happens when the device says it is online but nothing gets through and Open WebUI's send fails on the network: the page loads again and that load sends what waits. If that send fails on the network too, the messages wait until the app is loaded again (opened, or reloaded); it is not reloaded by itself again.
+With `OFFLINE` on, the message box stays open with no network. A message you send then waits on the device, above the box ("Waiting for the network", with Edit, Copy and Delete), and survives closing the app. Several wait in order. Once the network is back and the chat is open, they go as one message, joined with a blank line (as Open WebUI joins its own queued messages), and the waiting ones disappear once the server has it. The same happens when the device says it is online but nothing gets through and Open WebUI's send fails on the network: the page loads again and that load sends what waits. If that send fails too, there is one more try each time something changes: the network or Open WebUI's connection comes back, the app comes to the front, or the chat is opened. There is no timer, and the line under the message says what it waits for.
 
-- Each waiting message keeps the chat and the point in the chat it was written at. It is never sent anywhere else: if the chat was deleted or its model is gone, it stays with the reason.
-- Before sending, the chat is read from the server: a message that already got there (from another tab, or before a lost answer) is not sent again. Two tabs never send it twice.
+- Each waiting message keeps the chat and the point in the chat it was written at. It is never sent anywhere else: if the chat was deleted, its model is gone or the server refuses it, it is not tried again and stays with the reason, to edit, copy or delete.
+- Before sending, the chat is read from the server: a message that already got there (from another tab, or before a lost answer, known by the id it was sent with) is not sent again. Two tabs never send it twice.
 - Messages waiting in a chat that is not open: a pill says how many wait and where, and opens that chat.
+- Messages an earlier version left on the device are never sent by themselves: they show in their chat with Send, Edit, Copy and Delete. Those it kept without an account (Open WebUI 0.14.2 and later) show only to the owner of their chat, and only if no other account wrote in it; otherwise they stay on the device, hidden.
 - Not kept offline: a new chat (it has no address yet), a chat not saved on this device, and a message with files. Each says so, and your text stays in the box.
+- With `OFFLINE` turned off again, nothing is sent, kept or registered by itself from a device's next open on, at the latest once the app was closed. What still waited stays on the device and shows with Send. Notifications that are on stay on.
 - A browser that can't keep anything (private mode, no storage) sends as Open WebUI does, and the offline pill says the send will fail.
 
 ### Network-first chat open
@@ -313,7 +315,8 @@ The function has no user valves. Each user's devices, mutes and the like (`subsc
 - **A new service worker** takes over by itself, on the next page load or when an app left open comes back to the front. Nothing to clear or reinstall.
 - **After an Open WebUI update**, Open WebUI removes every service worker. The next time you open it on a device, it registers again with a new subscription, which replaces the old one. Replies that finish before that are not notified on that device.
 - **Another user on the same device:** when someone else signs in, the page script drops the old subscription and makes a new one for them. Signing out alone does not.
-- **Gone subscriptions:** a device whose push service answers 404 or 410 is removed from the user's list, and on cookie sessions the next explicit enable replaces a retired endpoint. Signing out revokes the local subscription, clears shown notifications and blocks background renewal. Tap the bell after signing back in to re-enable this device. A subscription less than 10 minutes old is kept instead: Chrome's push service (FCM) refuses a brand-new one for a few seconds.
+- **Gone subscriptions:** a device whose push service answers 404 or 410 is removed from the user's list, and the next open replaces a retired endpoint. Signing out revokes the local subscription, clears shown notifications and blocks background renewal. Tap the bell after signing back in to re-enable this device. A subscription less than 10 minutes old is kept instead: Chrome's push service (FCM) refuses a brand-new one for a few seconds.
+- **A lost device comes back by itself:** once you have turned notifications on, a device whose push address went missing registers again when Open WebUI is opened, as long as the browser still allows notifications and the same account is signed in. A sign-out, another account, or taking the browser's permission back ends that; then "Enable notifications" shows again.
 - **A brand-new device may get its first notification about 30 s late:** that's FCM taking the new subscription; the function sends a notification it refused once more when the subscription is 30 s old.
 - **Tap to open:** a tap focuses an open Open WebUI window and opens the chat inside it, as a click in the sidebar does (no reload), or opens a new window when none is open.
 - **The log:** what the function did is in Open WebUI's log, each line ending with the chat's id (`web push: sent to fcm.googleapis.com chat_id=…`, `web push: chat is muted, nothing sent chat_id=…`); for a channel the id reads `channel:<id>`.
@@ -337,7 +340,7 @@ Only `GET` requests to your own Open WebUI; everything else goes straight to the
 - **Worker eviction while offline:** even if the tab stays open, the browser may stop and later restart its service worker. With a bearer token the restarted worker opens that token's saved chats. With a session cookie it cannot verify that the login still owns the saved chat: with authentication unreachable, a chat read is refused (503, never the saved text and never another account's), and the page says the chat needs a connection to open. Reconnect and reopen the chat online to verify and save a fresh copy. This differs from an offline document reload redirecting to sign-in.
 - **Upgrade:** activation removes private API entries from the old shared shell cache and discards old API caches. Public shell files stay. Open chats online once to repopulate their offline copies.
 - **Sizes:** at most 400 app files and 300 API answers per user. A chat bigger than 32 MB is not kept; all the kept chats of a user stay under 128 MB, the one opened longest ago going first.
-- **Turning it off** (`OFFLINE` not `"1"`): the next service worker a device loads deletes everything it kept.
+- **Turning it off** (`OFFLINE` not `"1"`): the next service worker a device loads deletes everything it kept. Chrome sometimes keeps the old one running while the app is open; it is off at the latest once the app is closed.
 
 ## Known limits
 
@@ -360,7 +363,7 @@ Each part is separate:
 
 - `tests/` (pytest): the function's payload (never the reply or the message text), which events are sent (chat replies, channel messages), and a real encrypted send to a local push service. `uv run --with-requirements requirements-dev.txt pytest -q tests`
 - `web/*.test.js`, `examples/cloudflare-worker/*.test.js` (`node --test`): the service worker, the page script and the Worker, in sandboxes.
-- `e2e/`: Google Chrome against the real push service (FCM), the Worker example under `wrangler dev` and a throwaway Open WebUI 0.13.5 (`OWUI_IMAGE` sets another). CI runs it on every pull request (the `e2e` job, a GitHub-hosted runner). It needs Google Chrome (Chromium has no push service), Docker, `bunx` and outbound internet, and an `openclaw_pipe.py` build for the OpenClaw case ([the Pipe repo](https://github.com/Eliav2/openclaw-openwebui-integration)):
+- `e2e/`: Google Chrome against the real push service (FCM), the Worker example under `wrangler dev` and a throwaway Open WebUI 0.14.3 (`OWUI_IMAGE` sets another). CI runs it on every pull request (the `e2e` job, a GitHub-hosted runner). It needs Google Chrome (Chromium has no push service), Docker, `bunx` and outbound internet, and an `openclaw_pipe.py` build for the OpenClaw case ([the Pipe repo](https://github.com/Eliav2/openclaw-openwebui-integration)):
 
   ```bash
   e2e/stack.sh up /tmp/web-push-e2e openclaw_pipe.py

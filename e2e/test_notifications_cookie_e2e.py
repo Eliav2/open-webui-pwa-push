@@ -1,11 +1,9 @@
 """Notifications with Open WebUI's cookie sign-in (0.14.2+): real Google Chrome, the real push service, the Cloudflare
 Worker example under `wrangler dev`, a throwaway Open WebUI 0.14.3, signed in with its own form.
 
-    E2E_COOKIE_LOGIN=1 e2e/stack.sh up <run_dir> <openclaw_pipe.py build>
+    e2e/stack.sh up <run_dir> <openclaw_pipe.py build>
     E2E_RUN=<run_dir> WEB_PUSH_E2E=1 xvfb-run -a uv run --with playwright==1.64.0 --with pytest pytest -q e2e/test_notifications_cookie_e2e.py
     e2e/stack.sh down <run_dir>
-
-test_web_push_e2e.py still runs on 0.13.5 with a token in the page (its move to the cookie sign-in: ELI-713, #38).
 """
 import collections
 import contextlib
@@ -21,6 +19,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+import past_this_script
 import pytest
 
 if not os.environ.get("WEB_PUSH_E2E"):
@@ -472,12 +471,10 @@ def test_another_account_signed_in_ends_the_first_ones_notifications_here(owui, 
 
 
 # --- This script arrives while Open WebUI waits for its renewal: Open WebUI has remembered the browser's fetch by then, and
-# puts its own over this script's once the renewal is answered. This script sees none of the page's requests from then on.
+# puts its own over this script's once the renewal is answered. The renewal itself this script's fetch never sees; it is
+# back on top for the requests after it (oc-push.js, the first part).
 
-RENEWAL = "**/api/v1/auths/sessions/refresh/browser"
-LOADER = "**/static/loader.js"
 OWN_CHECK = "/api/v1/auths/"
-APP_FILE_FAILED, LOADS_MAX = "Failed to fetch dynamically imported module", 3
 # This script's own check of the login at load gets its answer only after Open WebUI's renewal has been answered.
 CHECK_AFTER_RENEWAL = """(() => { const f = window.fetch; let go; const renewed = new Promise((ok) => { go = ok; });
     window.fetch = function (input, init) {
@@ -488,51 +485,16 @@ CHECK_AFTER_RENEWAL = """(() => { const f = window.fetch; let go; const renewed 
 
 
 def load_past_this_script(ctx, page, answer=None):
-    """The app opened so, on "/". `answer(route)`: what every renewal gets from then on, instead of the server's."""
-    loader, renewal = [], []
-    reply = answer or (lambda r: r.fallback())
-    held = [True]
-    ctx.route(LOADER, lambda r: loader.append(r) if held else r.fallback())
-    ctx.route(RENEWAL, lambda r: renewal.append(r) if held else reply(r))
-    # wrangler dev at times loses its connection to Open WebUI and answers 500 for a file of the app, which then does not start.
-    # This script loads the page again in that case, and it is held here: so the test does.
-    broken = []
-    page.on("pageerror", lambda e: broken.append(str(e)) if APP_FILE_FAILED in str(e) else None)
-    for _ in range(LOADS_MAX):
-        broken.clear()
-        loader.clear()
-        page.goto(BASE + "/", wait_until="commit")
-        end = time.time() + WAIT_MS / 1000
-        while not (renewal and loader) and not broken:
-            assert time.time() < end, (len(renewal), len(loader))
-            page.wait_for_timeout(100)
-        if not broken:
-            break
-    assert renewal and loader, broken
-    for r in loader:
-        r.fallback()
-    page.wait_for_function("() => !!window.ocPushReady", timeout=WAIT_MS)
-    page.evaluate("() => { window.ocE2eOurs = window.fetch; window.ocE2eSamePage = true; }")
-    held.clear()
-    for r in renewal:
-        reply(r)
-    page.wait_for_function("() => window.fetch !== window.ocE2eOurs", timeout=WAIT_MS)
-
-
-def leave(page):
-    """Away from the app, and no kept page: the next load gets its files from the network."""
-    page.evaluate("""() => caches.keys().then((ks) => Promise.all(
-        ks.filter((k) => k.startsWith('oc-shell-')).map((k) => caches.delete(k)))).then(() => true)""")
-    page.goto("about:blank")
+    past_this_script.load(ctx, page, BASE + "/", answer)
 
 
 def session_over(ctx, page):
-    leave(page)
+    past_this_script.leave(page)
     ctx.clear_cookies()
 
 
 def login_to_renew(ctx, page):
-    leave(page)
+    past_this_script.leave(page)
     ctx.clear_cookies(name="token")
 
 

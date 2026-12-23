@@ -86,6 +86,7 @@ function pageGuard({hang=false, mutes={mutes:{direct:0,expired:1},folder_mutes:{
     if (mv) return Response.json({id:mv[1], folder_id:JSON.parse(init.body).folder_id});
     return new Response("{}");
   } };
+  context.window.ocFetchLayer = (layer) => { context.window.fetch = layer(context.window.fetch); };
   vm.runInNewContext(
     "let mutes = null, folders = {}, chatFolder = {chat:'',folder:null};" +
     pick("const muteDeadline","// Open WebUI navigates") + pick("async function loadFolder(","// Is `chat` in `folder` now?") +

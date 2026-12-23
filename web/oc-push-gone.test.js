@@ -25,7 +25,7 @@ function page(state, legacy = null, opts = {}) {
   if (opts.dismissed) local.set("ocPushOffer", "dismissed");
   if (opts.previous) local.set("ocPushUser", opts.previous);
   if (opts.wanted) local.set("ocPushWanted", opts.wanted);
-  const writes = [], unsubscribed = [];
+  const writes = [], unsubscribed = [], refused = [];
   let user = "u1", reads = 0, checks = 0;
   async function stateRead() {
     const result = JSON.stringify(opts.cookie ? {account:user, state: settings[STATE]} : settings);
@@ -63,7 +63,10 @@ function page(state, legacy = null, opts = {}) {
     if (u.endsWith("/sessions/refresh/browser")) return new Response(...opts.renewal);
     if (u.endsWith("/api/v1/auths/")) checks += 1;
     if (u.endsWith("/api/v1/auths/") && opts.authStatus === NO_ANSWER) throw new TypeError("Failed to fetch");
-    if (u.endsWith("/api/v1/auths/") && opts.authStatus) return new Response("", {status:opts.authStatus});
+    if (u.endsWith("/api/v1/auths/") && opts.authStatus) {
+      refused.push(new Response("{}", {status:opts.authStatus}));
+      return refused.at(-1);
+    }
     if (u.endsWith("/api/v1/auths/")) return new Response(JSON.stringify({ id: user }));
     return new Response("{}");
   };
@@ -90,7 +93,7 @@ function page(state, legacy = null, opts = {}) {
     },
     history: { state: null, pushState() {}, replaceState() {} },
     location: { pathname: "/", search: "", hash: "", origin: "https://chat.example", href: "https://chat.example/" },
-    fetch, caches: { has: async () => false, open: async name => name === "oc-push-signed-out" ? { keys: async () => [...markers], put: async k => markers.add(k), delete: async k => markers.delete(k) } : ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
+    fetch, caches: { has: async (name) => !!opts.switchedOff && name === "oc-switched-off", open: async name => name === "oc-push-signed-out" ? { keys: async () => [...markers], put: async k => markers.add(k), delete: async k => markers.delete(k) } : ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
     MutationObserver: class { observe() {} disconnect() {} },
     WebSocket: class {}, addEventListener() {},
     BroadcastChannel: class { constructor(name) { channels[name] = this; } postMessage() {} },
@@ -112,7 +115,7 @@ function page(state, legacy = null, opts = {}) {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", VAPID).replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
-  return { sandbox, markers, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; }, get checks() { return checks; } };
+  return { sandbox, markers, refused, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; }, get checks() { return checks; } };
 }
 
 const saved = (writes) => JSON.parse(writes.at(-1)?.subscriptions || "[]").map((s) => s.endpoint);
@@ -282,6 +285,13 @@ test("one refused login check is never a sign-out: the address stays (ELI-713)",
   }
 });
 
+test("a refused answer is read to its end: unread it stays an open request of the page", async () => {
+  const p = page({}, null, { cookie:true, authStatus:401 });
+  await p.sandbox.ocPushReady;
+  await until("a refused check", () => p.refused.length);
+  assert.ok(p.refused.every((r) => r.bodyUsed));
+});
+
 const RENEW = "/api/v1/auths/sessions/refresh/browser";
 for (const [name, renewal, authStatus, ended] of [
   ["refused, and the login check too", ["", {status:401}], 401, true],
@@ -331,8 +341,8 @@ test("a device that was on before the wish was kept is wanted from its next chat
   assert.equal(p.sandbox.localStorage.getItem("ocPushWanted"), "u1");
 });
 
-test("not made again: never turned on, another account's wish, the browser's permission taken back", async () => {
-  for (const opts of [{}, {wanted:"u2"}, {wanted:"u1", permission:"denied"}, {wanted:"u1", permission:"default"}]) {
+test("not made again: never turned on, another account's wish, the browser's permission taken back, OFFLINE switched off", async () => {
+  for (const opts of [{}, {wanted:"u2"}, {wanted:"u1", permission:"denied"}, {wanted:"u1", permission:"default"}, {wanted:"u1", switchedOff:true}]) {
     const p = page({subscriptions:"[]"}, null, {cookie:true, empty:true, ...opts});
     await p.sandbox.ocPushReady;
     await settle();
@@ -366,6 +376,25 @@ test("signed in on the form: the same person stays on, another account ends it, 
     await settle();
     assert.deepEqual(p.unsubscribed, address);
     assert.equal(p.subscribes, 0);
+  }
+});
+
+test("signed in again as the same person: the state is never lost, whatever the check answers", async () => {
+  for (const authStatus of [0, 401, 503, NO_ANSWER]) {
+    const opts = {cookie:true, wanted:"u1"};
+    const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, opts);
+    assert.equal(await p.sandbox.ocPushReady, "kept");
+    await until("the page's first reads, the bell after them", () => p.bell);
+    const seen = [];
+    let state = p.sandbox.ocPushState;
+    Object.defineProperty(p.sandbox, "ocPushState", { get: () => state, set: (v) => { seen.push(v); state = v; } });
+    opts.authStatus = authStatus;
+    const before = p.checks;
+    p.hear("login");
+    await until("the login check", () => p.checks > before);
+    await settle();
+    assert.deepEqual(seen, []);
+    assert.deepEqual(p.unsubscribed, []);
   }
 });
 
