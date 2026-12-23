@@ -68,7 +68,7 @@ function page(state, legacy = null, opts = {}) {
     style: {}, dataset: {}, children: [], setAttribute() {}, addEventListener() {}, appendChild(c) { return c; },
     prepend() {}, remove() {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null,
   });
-  const markers = new Set();
+  const markers = new Set(opts.markers), channels = {};
   const sandbox = {
     navigator: {
       userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", onLine: true, maxTouchPoints: 5,
@@ -90,6 +90,7 @@ function page(state, legacy = null, opts = {}) {
     fetch, caches: { has: async () => false, open: async name => name === "oc-push-signed-out" ? { keys: async () => [...markers], put: async k => markers.add(k), delete: async k => markers.delete(k) } : ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
     MutationObserver: class { observe() {} disconnect() {} },
     WebSocket: class {}, addEventListener() {},
+    BroadcastChannel: class { constructor(name) { channels[name] = this; } postMessage() {} },
     setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); return t; }, clearTimeout,
     URL, URLSearchParams, Headers, Request: class {}, Response, crypto: globalThis.crypto, TextEncoder,
     atob, queueMicrotask, console,
@@ -108,7 +109,7 @@ function page(state, legacy = null, opts = {}) {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", VAPID).replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
-  return { sandbox, markers, get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; } };
+  return { sandbox, markers, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; } };
 }
 
 const saved = (writes) => JSON.parse(writes.at(-1)?.subscriptions || "[]").map((s) => s.endpoint);
@@ -275,7 +276,7 @@ for (const [name, renewal, authStatus, ended] of [
   ["refused, but the login check answers", ["", {status:401}], 0, false],
   ["too many requests", ["", {status:429}], 401, false],
   ["the server down", ["", {status:503}], 401, false],
-  ["renewed", ['{"expires_at":1}'], 401, false],
+  ["renewed", ['{"expires_at":1}'], 0, false],
   ["the browser's proof asked for", ["{}", {status:428}], 401, false],
 ]) {
   test("the renewal " + name + ": " + (ended ? "signed out, the address goes" : "the address stays"), async () => {
@@ -332,6 +333,36 @@ test("refused at load, then Open WebUI renews the login: the address is looked a
   await settle();
   assert.equal(p.sandbox.ocPushState, "saved");
   assert.deepEqual(saved(p.writes), [NEW]);
+});
+
+test("signed in on the form: the same person stays on, another account ends it, no answer changes nothing", async () => {
+  for (const [authStatus, owner, state, address] of [[0, "u1", "kept", []], [0, "u2", "needs-enable", [OLD]], [503, "u2", "no-token", []]]) {
+    const opts = {cookie:true, wanted:owner, previous:owner, authStatus:401};
+    const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, opts);
+    await p.sandbox.ocPushReady;
+    opts.authStatus = authStatus;
+    p.hear("login");
+    await settle();
+    assert.equal(p.sandbox.ocPushState, state);
+    assert.deepEqual(p.unsubscribed, address);
+    assert.equal(p.subscribes, 0);
+  }
+});
+
+test("Open WebUI's \"logout\" message alone changes nothing: it asks for a new sign-in with a valid session too", async () => {
+  const opts = {cookie:true, wanted:"u1"};
+  const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, opts);
+  await p.sandbox.ocPushReady;
+  opts.authStatus = 401;
+  p.hear("logout");
+  await settle();
+  assert.deepEqual(p.unsubscribed, []);
+});
+
+test("signed out by the service worker alone, signed in again: not turned on by itself", async () => {
+  const p = page({subscriptions:"[]"}, null, {cookie:true, empty:true, wanted:"u1", markers:["/logout/x"]});
+  assert.equal(await p.sandbox.ocPushReady, "needs-enable");
+  assert.equal(p.subscribes, 0);
 });
 
 test("a sign-out ends the wish", async () => {

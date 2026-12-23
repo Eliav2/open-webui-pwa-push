@@ -8,6 +8,7 @@ Worker example under `wrangler dev`, a throwaway Open WebUI 0.14.3, signed in wi
 test_web_push_e2e.py still runs on 0.13.5 with a token in the page (its move to the cookie sign-in: ELI-713, #38).
 """
 import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -389,11 +390,14 @@ def test_notifications_stay_on_when_the_app_opens_with_a_login_to_renew(owui, pw
         ctx.close()
 
 
-def test_notifications_go_off_when_the_session_has_ended(owui, pw):
+@pytest.mark.parametrize("recorded", [True, False], ids=["answers_recorded", "as_safari"])
+def test_notifications_go_off_when_the_session_has_ended(owui, pw, recorded):
     """The session is over without a sign-out in the app (ended on the server, or its cookies gone): the app opens on the
-    sign-in page, and this device's push address goes."""
+    sign-in page, and this device's push address goes. Also where the browser's record has no status of an answer."""
     ctx, page, endpoint = notified_device(pw, owui)
     try:
+        if not recorded:
+            ctx.add_init_script("delete PerformanceResourceTiming.prototype.responseStatus")
         page.goto("about:blank")
         ctx.clear_cookies()
         page.goto(BASE + "/")
@@ -464,4 +468,241 @@ def test_another_account_signed_in_ends_the_first_ones_notifications_here(owui, 
         assert json.loads(state(token).get("subscriptions") or "[]") == []
     finally:
         other.close()
+        ctx.close()
+
+
+# --- This script arrives while Open WebUI waits for its renewal: Open WebUI has remembered the browser's fetch by then, and
+# puts its own over this script's once the renewal is answered. This script sees none of the page's requests from then on.
+
+RENEWAL = "**/api/v1/auths/sessions/refresh/browser"
+LOADER = "**/static/loader.js"
+OWN_CHECK = "/api/v1/auths/"
+APP_FILE_FAILED, LOADS_MAX = "Failed to fetch dynamically imported module", 3
+# This script's own check of the login at load gets its answer only after Open WebUI's renewal has been answered.
+CHECK_AFTER_RENEWAL = """(() => { const f = window.fetch; let go; const renewed = new Promise((ok) => { go = ok; });
+    window.fetch = function (input, init) {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+        if (url.endsWith('/sessions/refresh/browser')) return f.call(this, input, init).finally(() => setTimeout(go, 500));
+        if (url === '/api/v1/auths/' && new Headers(init?.headers).has('x-oc-own')) return renewed.then(() => f.call(this, input, init));
+        return f.call(this, input, init); }; })()"""
+
+
+def load_past_this_script(ctx, page, answer=None):
+    """The app opened so, on "/". `answer(route)`: what every renewal gets from then on, instead of the server's."""
+    loader, renewal = [], []
+    reply = answer or (lambda r: r.fallback())
+    held = [True]
+    ctx.route(LOADER, lambda r: loader.append(r) if held else r.fallback())
+    ctx.route(RENEWAL, lambda r: renewal.append(r) if held else reply(r))
+    # wrangler dev at times loses its connection to Open WebUI and answers 500 for a file of the app, which then does not start.
+    # This script loads the page again in that case, and it is held here: so the test does.
+    broken = []
+    page.on("pageerror", lambda e: broken.append(str(e)) if APP_FILE_FAILED in str(e) else None)
+    for _ in range(LOADS_MAX):
+        broken.clear()
+        loader.clear()
+        page.goto(BASE + "/", wait_until="commit")
+        end = time.time() + WAIT_MS / 1000
+        while not (renewal and loader) and not broken:
+            assert time.time() < end, (len(renewal), len(loader))
+            page.wait_for_timeout(100)
+        if not broken:
+            break
+    assert renewal and loader, broken
+    for r in loader:
+        r.fallback()
+    page.wait_for_function("() => !!window.ocPushReady", timeout=WAIT_MS)
+    page.evaluate("() => { window.ocE2eOurs = window.fetch; window.ocE2eSamePage = true; }")
+    held.clear()
+    for r in renewal:
+        reply(r)
+    page.wait_for_function("() => window.fetch !== window.ocE2eOurs", timeout=WAIT_MS)
+
+
+def leave(page):
+    """Away from the app, and no kept page: the next load gets its files from the network."""
+    page.evaluate("""() => caches.keys().then((ks) => Promise.all(
+        ks.filter((k) => k.startsWith('oc-shell-')).map((k) => caches.delete(k)))).then(() => true)""")
+    page.goto("about:blank")
+
+
+def session_over(ctx, page):
+    leave(page)
+    ctx.clear_cookies()
+
+
+def login_to_renew(ctx, page):
+    leave(page)
+    ctx.clear_cookies(name="token")
+
+
+def form(page, cred, password=None):
+    page.locator("#email").fill(cred["email"])
+    page.locator("#password").fill(password or cred["password"])
+    before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
+    page.locator("button[type=submit]").first.click()
+
+
+def sign_out(page):
+    page.set_viewport_size({"width": 1280, "height": 844})   # the menu's button is on the rail beside the app there
+    page.get_by_role("button", name="User menu").click()
+    page.get_by_role("menuitem", name="Sign Out").click()
+    page.wait_for_url("**/auth?state=logout*", timeout=WAIT_MS)
+    page.locator("#email").wait_for(timeout=WAIT_MS)
+
+
+def gone(page):
+    end = time.time() + WAIT_MS / 1000
+    while page.evaluate(ENDPOINT):
+        assert time.time() < end, "still subscribed"
+        page.wait_for_timeout(200)
+
+
+def stays(page, endpoint):
+    page.wait_for_timeout(NOTHING_SENT_S * 1000)
+    assert page.evaluate(ENDPOINT) == endpoint
+
+
+def same_page(page):
+    return page.evaluate("() => window.ocE2eSamePage") is True
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["own_check_first", "own_check_last"])
+def test_past_this_script_the_session_ended_before_the_open(owui, pw, last):
+    """The address goes on the sign-in page, without another load."""
+    ctx, page, _ = notified_device(pw, owui)
+    try:
+        if last:
+            ctx.add_init_script(CHECK_AFTER_RENEWAL)
+        session_over(ctx, page)
+        load_past_this_script(ctx, page)
+        page.locator("#email").wait_for(timeout=WAIT_MS)
+        gone(page)
+        assert same_page(page)
+    finally:
+        ctx.close()
+
+
+def test_past_this_script_another_account_signs_in_on_the_form(owui, pw):
+    """The renewal got no answer, so the address is still there. Another account signs in: it goes without another load, and
+    nothing is turned on for the new account."""
+    ctx, page, endpoint = notified_device(pw, owui)
+    try:
+        token, _ = plain_account()
+        session_over(ctx, page)
+        load_past_this_script(ctx, page, lambda r: r.abort())
+        page.locator("#email").wait_for(timeout=WAIT_MS)
+        stays(page, endpoint)
+        form(page, SIGNED_IN[token]["cred"])
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        gone(page)
+        stays(page, None)
+        assert same_page(page)
+        assert json.loads(state(token).get("subscriptions") or "[]") == []
+    finally:
+        ctx.close()
+
+
+def test_past_this_script_the_same_person_signs_in_on_the_form(owui, pw):
+    """A wrong password first: nothing changes, and no loop of checks. Then signed in: still on, without a tap."""
+    ctx, page, endpoint = notified_device(pw, owui)
+    checks = []
+    ctx.on("request", lambda r: checks.append(r.url) if r.url.endswith(OWN_CHECK) and r.headers.get("x-oc-own") else None)
+    try:
+        mine = SIGNED_IN[owui]["cred"]
+        session_over(ctx, page)
+        load_past_this_script(ctx, page, lambda r: r.abort())
+        page.locator("#email").wait_for(timeout=WAIT_MS)
+        stays(page, endpoint)
+        checks.clear()
+        form(page, mine, "not-the-password")
+        stays(page, endpoint)
+        assert not checks and page.locator("#email").is_visible(), checks
+        form(page, mine)
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        page.wait_for_function("() => window.ocPushState === 'kept'", timeout=WAIT_MS)
+        stays(page, endpoint)
+        assert same_page(page) and device_on(page)
+        assert not page.locator("#oc-push-offer").is_visible()
+    finally:
+        ctx.close()
+
+
+def test_past_this_script_a_sign_out_by_the_menu(owui, pw):
+    """The address goes. Signed in again: off, and offered."""
+    ctx, page, _ = notified_device(pw, owui)
+    try:
+        login_to_renew(ctx, page)
+        load_past_this_script(ctx, page)
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        sign_out(page)
+        gone(page)
+        form(page, SIGNED_IN[owui]["cred"])
+        page.locator("#oc-push-offer").wait_for(timeout=WAIT_MS)
+        assert page.evaluate(ENDPOINT) is None
+    finally:
+        ctx.close()
+
+
+def test_past_this_script_the_session_ends_while_the_app_is_open(owui, pw):
+    """Open WebUI finds out on its next request."""
+    ctx, page, _ = notified_device(pw, owui)
+    try:
+        login_to_renew(ctx, page)
+        load_past_this_script(ctx, page)
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        ctx.clear_cookies()
+        page.evaluate("() => window.fetch('/api/v1/chats/?page=1').then((r) => r.status, () => 0)")
+        page.locator("#email").wait_for(timeout=WAIT_MS)
+        gone(page)
+    finally:
+        ctx.close()
+
+
+def test_past_this_script_the_login_is_renewed(owui, pw):
+    """Only the 15-minute cookie is gone. Looked after without another load, at the open and while it is open."""
+    ctx, page, endpoint = notified_device(pw, owui)
+    try:
+        login_to_renew(ctx, page)
+        load_past_this_script(ctx, page)
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        page.wait_for_function("() => window.ocPushState === 'kept'", timeout=WAIT_MS)
+        ctx.clear_cookies(name="token")
+        assert page.evaluate("() => window.fetch('/api/v1/chats/?page=1').then((r) => r.status)") == 200
+        stays(page, endpoint)
+        assert same_page(page) and device_on(page)
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize("to_renew", [False, True], ids=["login_valid", "login_to_renew"])
+def test_the_signed_out_page_opened_with_a_session(owui, pw, to_renew):
+    """Open WebUI sends people there to confirm who they are, too, and renews nothing there: no sign-out."""
+    ctx, page, endpoint = notified_device(pw, owui)
+    try:
+        page.goto("about:blank")
+        if to_renew:
+            ctx.clear_cookies(name="token")
+        page.goto(BASE + "/auth?state=logout&form=signin")
+        page.locator("#email").wait_for(timeout=WAIT_MS)
+        stays(page, endpoint)
+        page.goto(BASE + "/")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        stays(page, endpoint)
+        assert device_on(page)
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize("answer", [lambda r: r.fulfill(status=429, json={"detail": "Too many requests"}), lambda r: r.abort()],
+                         ids=["429", "no_answer"])
+def test_past_this_script_the_renewal_says_nothing(owui, pw, answer):
+    """The login has to be renewed, and the renewal is refused for now or gets no answer."""
+    ctx, page, endpoint = notified_device(pw, owui)
+    try:
+        login_to_renew(ctx, page)
+        load_past_this_script(ctx, page, answer)
+        page.locator("#email").wait_for(timeout=WAIT_MS)
+        stays(page, endpoint)
+    finally:
         ctx.close()

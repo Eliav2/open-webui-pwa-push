@@ -235,13 +235,13 @@
     const markers = await block.keys();
     // Permission alone isn't consent: only an account that turned them on here gets its device back.
     if (cookie && !explicit) {
-      if (store.get(WANTED) !== user) {
+      if (store.get(WANTED) !== user || markers.length) {   // a mark: signed out here, maybe seen by the service worker alone
         if (!sub || markers.length) offer();
         return NEEDS_ENABLE;
       }
       const list = parse((await loadState(OWN_FRESH, a)).subscriptions, "[]");
       check(a);
-      if (sub && !markers.length && list.some((x) => x.endpoint === sub.endpoint)) return KEPT_DEVICE;
+      if (sub && list.some((x) => x.endpoint === sub.endpoint)) return KEPT_DEVICE;
     }
     if (!explicit && markers.length) return NEEDS_ENABLE;
     const subscribe = async () => {
@@ -273,24 +273,41 @@
     return result;
   }
 
-  // Open WebUI asked to renew the login. There is none any more: signed out, here or on the server. Only this ends this
-  // device's notifications without a sign-out in the app; one refused read at load did, and a phone opened after 15 minutes
-  // lost them (ELI-713). No answer, or too many requests, says nothing. Renewed: the check refused at load is made again.
-  const RENEWAL = "/api/v1/auths/sessions/refresh/browser";
-  async function renewalAnswered(res) {
-    if (store.get("token")) return;
-    if (res.status !== UNAUTHORIZED && !res.ok) return;
-    const ended = !res.ok || (await res.clone().json().catch(() => undefined)) === null;
-    if (!ended) {
-      await running;
-      if (!cookieUser) run();
-      return;
-    }
+  // The login changes while the app is open, or after this script's check at load was refused. Two signs, and after each one
+  // this script's own check decides (ELI-713); no answer to it changes nothing.
+  // 1. Open WebUI's renewal was answered. A 200 can be "no session" too. Only a check refused after that ends this device's
+  //    notifications: a check refused alone can be the login's 15 minutes over, as can one after Open WebUI's "logout"
+  //    message or on its signed-out page, where it renews nothing. No answer, 428, 429, 5xx: nothing.
+  // 2. Someone signed in: Open WebUI tells its other tabs, and this script.
+  // Its sign-out needs neither: the service worker sees it (oc-sw.js signedOut).
+  async function lookAgain() {
+    while (running) await running;   // a check on its way would undo or outdate this one
+    invalidate();
+    return run();
+  }
+  const RENEWAL = "/api/v1/auths/sessions/refresh/browser", OK = 200;
+  async function renewalAnswered(answer) {
+    if (store.get("token") || (answer !== OK && answer !== UNAUTHORIZED)) return;
+    while (running) await running;
     const before = identity();
-    const status = await session().then(() => 0, (e) => e.status);
-    if (status !== UNAUTHORIZED || !current(before) || !store.get("ocPushUser")) return;
+    const [id, status] = await session().then((u) => [u?.id, OK], (e) => ["", e.status]);
+    if (!current(before) || (id && id === cookieUser)) return;
+    if (id) return lookAgain();
+    if (status !== UNAUTHORIZED || !store.get("ocPushUser")) return;
     invalidate();
     await revokePush();
+  }
+  // From the browser's record of the answers: Open WebUI 0.14 puts its own fetch over this script's when the script arrives
+  // during the renewal. A browser whose record has no status (Safari): from this script's fetch, below.
+  const answersRecorded = "responseStatus" in (window.PerformanceResourceTiming?.prototype || {});
+  if (PUSH && answersRecorded) {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) if (e.name === location.origin + RENEWAL) renewalAnswered(e.responseStatus).catch(() => {});
+    }).observe({ type: "resource", buffered: true });
+  }
+  const SIGNED_IN = "login";
+  if (PUSH && window.BroadcastChannel) {
+    new BroadcastChannel("webui-session").onmessage = ({ data }) => { if (data === SIGNED_IN && !store.get("token")) lookAgain(); };
   }
 
   // The permission prompt needs a click (iOS requires one).
@@ -1614,7 +1631,7 @@
       }
     }
     const p = draftFetch.call(this, input, init);
-    if (url.origin === location.origin && url.pathname === RENEWAL) p.then(renewalAnswered).catch(() => {});
+    if (PUSH && !answersRecorded && url.origin === location.origin && url.pathname === RENEWAL) p.then((r) => renewalAnswered(r.status)).catch(() => {});
     return p;
   };
   // Open WebUI answers a chat that is not there with 401 (get_chat_by_id), as it does a
