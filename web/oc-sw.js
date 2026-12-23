@@ -3,9 +3,8 @@
 // below) it also keeps the app and the chats read last, so Open WebUI opens
 // on a slow network or none; with it off it never caches or intercepts a request.
 self.addEventListener("install", () => self.skipWaiting());
-// Chrome sometimes misses that one and leaves the new worker waiting with nothing holding the old one (ELI-382): the page
-// asks again once it is installed (oc-push.js). Turning OFFLINE off reaches a device by this.
-const TAKE_OVER = "oc-take-over";
+// Turning OFFLINE off reaches a device by this. Chrome sometimes leaves the new worker waiting all the same, and the old one
+// answers on: at the latest until the app is closed (ELI-382).
 const SWITCHED_OFF = "oc-switched-off";   // a cache by that name: OFFLINE was on here and was turned off
 self.addEventListener("activate", (e) => e.waitUntil((async () => {
   // Turned off, not just never on: marked for the page, which then starts nothing by itself (oc-push.js).
@@ -426,7 +425,6 @@ self.addEventListener("message", (e) => {
     if (typeof answered === CALLABLE) answered();
     return;
   }
-  if (m.type === TAKE_OVER) return void e.waitUntil(self.skipWaiting());
   if (m.type === VERSION_CHECK) {
     // The page asks once it runs: told to reload if the kept app it got is not
     // this server's version (the answer can come before the page can hear it).

@@ -1016,3 +1016,14 @@ test("ELI-713: the session's cookie is refused (it ran out): the page gets the s
   assert.equal(res.status, 401);
   await noPrivate(res);
 });
+
+test("OFFLINE on again: the worker that takes over keeps chats again", async () => {
+  const storage = cacheStorage();
+  await storage.open("oc-switched-off");
+  const w = worker({ storage });
+  w.activate();
+  await w.settled();
+  assert.ok(!storage.stores.has("oc-switched-off"));
+  await opened(w, CHAT, chat(CHAT, "kept"));
+  assert.ok([...storage.stores.keys()].some((k) => k.startsWith("oc-api-")));
+});

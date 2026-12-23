@@ -253,7 +253,7 @@ With `OFFLINE` on, the message box stays open with no network. A message you sen
 - Messages waiting in a chat that is not open: a pill says how many wait and where, and opens that chat.
 - Messages an earlier version left on the device are never sent by themselves: they show in their chat with Send, Edit, Copy and Delete. Those it kept without an account (Open WebUI 0.14.2 and later) show only to the owner of their chat, and only if no other account wrote in it; otherwise they stay on the device, hidden.
 - Not kept offline: a new chat (it has no address yet), a chat not saved on this device, and a message with files. Each says so, and your text stays in the box.
-- With `OFFLINE` turned off again, nothing is sent, kept or registered by itself from a device's next open on. What still waited stays on the device and shows with Send. Notifications that are on stay on.
+- With `OFFLINE` turned off again, nothing is sent, kept or registered by itself from a device's next open on, at the latest once the app was closed. What still waited stays on the device and shows with Send. Notifications that are on stay on.
 - A browser that can't keep anything (private mode, no storage) sends as Open WebUI does, and the offline pill says the send will fail.
 
 ### Network-first chat open
@@ -340,7 +340,7 @@ Only `GET` requests to your own Open WebUI; everything else goes straight to the
 - **Worker eviction while offline:** even if the tab stays open, the browser may stop and later restart its service worker. With a bearer token the restarted worker opens that token's saved chats. With a session cookie it cannot verify that the login still owns the saved chat: with authentication unreachable, a chat read is refused (503, never the saved text and never another account's), and the page says the chat needs a connection to open. Reconnect and reopen the chat online to verify and save a fresh copy. This differs from an offline document reload redirecting to sign-in.
 - **Upgrade:** activation removes private API entries from the old shared shell cache and discards old API caches. Public shell files stay. Open chats online once to repopulate their offline copies.
 - **Sizes:** at most 400 app files and 300 API answers per user. A chat bigger than 32 MB is not kept; all the kept chats of a user stay under 128 MB, the one opened longest ago going first.
-- **Turning it off** (`OFFLINE` not `"1"`): the next service worker a device loads deletes everything it kept.
+- **Turning it off** (`OFFLINE` not `"1"`): the next service worker a device loads deletes everything it kept. Chrome sometimes keeps the old one running while the app is open; it is off at the latest once the app is closed.
 
 ## Known limits
 

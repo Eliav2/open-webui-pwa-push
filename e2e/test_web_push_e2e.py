@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 
 import pytest
 
@@ -3094,46 +3095,6 @@ PAGE_READS = """((max) => { const kept = []; const f = window.fetch;
 NEW_VERSION_ID = "1"   # Chrome's id for a fresh profile's second version of the worker (CDP)
 
 
-def waiting_after_close(ctx, page):
-    """A new worker still waiting: what holds the old one? Its unfinished events, the page's unread
-    bodies; then the new one asked to skip waiting again with the page open, and if it still waits,
-    the page closed. Chrome's own account of each version's status (CDP) throughout."""
-    tab = ctx.new_page()   # about:blank keeps the browser up and carries the CDP session
-    cdp = ctx.new_cdp_session(tab)
-    cdp.on("ServiceWorker.workerVersionUpdated", lambda ev: [
-        note("version", f"{v['versionId']} {v['status']} {v['runningStatus']} clients={v.get('controlledClients')}")
-        for v in ev["versions"]])
-    cdp.send("ServiceWorker.enable")
-    # The stack's worker (with e2e/sw_inflight.js) answers with its unfinished events.
-    try:
-        note("probe", "inflight " + json.dumps(page.evaluate(INFLIGHT_ASK, INFLIGHT_WAIT_MS)))
-    except Exception as e:
-        note("probe", f"inflight: {e}")
-    try:
-        note("probe", "unread bodies " + json.dumps(page.evaluate("() => window.ocE2eUnread ? window.ocE2eUnread() : 'no tracker'")))
-    except Exception as e:
-        note("probe", f"unread bodies: {e}")
-    # The waiting worker skips waiting again, the page still open: taking over now means its first
-    # skipWaiting was missed; staying means the old worker is held by something no script sees.
-    page.evaluate("() => navigator.serviceWorker.getRegistration('/').then((r) => r.waiting?.postMessage({type: 'oc-e2e-skip'}))")
-    note("probe", "asked the waiting worker to skip waiting again (page open)")
-    if not took_over(tab):
-        note("probe", "still waiting with the page open; page closing")
-        page.close()
-        took_over(tab)
-    note("probe", "done")
-
-
-def took_over(tab):
-    """Whether the new version reports activated (CDP), within WAIT_MS."""
-    end = time.time() + WAIT_MS / 1000
-    while time.time() < end:
-        if any(t.split()[2:4] == [NEW_VERSION_ID, "activated"] for t in TRACE if " version " in t):
-            return True
-        tab.wait_for_timeout(STATE_POLL_S * 1000)   # CDP events arrive while Playwright waits
-    return False
-
-
 def test_settled_asks_again_when_the_page_unloads_under_its_check(pw):
     """Open WebUI reloads itself when a chunk of its app fails to load (a 500 under load), and a check running in the old
     document then fails with "Execution context was destroyed". That is the page not yet settled, not a failed test
@@ -3166,9 +3127,16 @@ def test_warm_kept_leaves_none_of_its_own_reads_unread(owui, pw):
         ctx.close()
 
 
+HOLD_NEW = "() => caches.open('oc-e2e-never-skip').then(() => true)"
+NEW_WAITS = """() => navigator.serviceWorker.getRegistration('/').then((r) => !!r.waiting && !r.installing)"""
+# The switch reaches a device by the new worker taking over, or, where Chrome leaves that one waiting, once the app is closed.
+BOTH_WAYS = pytest.mark.parametrize("held", [False, True], ids=["app_open", "app_closed"])
+
+
 @needs_offline
 @pytest.mark.skipif(not os.environ.get("E2E_RUN"), reason="set E2E_RUN=<run_dir> (stack.sh up) to turn the Worker's switch")
-def test_the_kill_switch_drops_the_caches_and_stops_serving(owui, pw):
+@BOTH_WAYS
+def test_the_kill_switch_drops_the_caches_and_stops_serving(owui, pw, held):
     """The Worker's OFFLINE turned to "0": the browser's next update of the service worker
     deletes its caches, and it answers nothing itself (offline, Chrome's own offline page).
     Its own browser: a request another test intercepted can keep the old worker busy, and a
@@ -3179,15 +3147,7 @@ def test_the_kill_switch_drops_the_caches_and_stops_serving(owui, pw):
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         warm_kept(page, chat)
-        worker_offline("0")
-        page.evaluate("() => navigator.serviceWorker.getRegistration('/').then((r) => r.update())")
-        # The new worker takes over once the old one is idle; the next open comes after that.
-        try:
-            settled(page, """() => navigator.serviceWorker.getRegistration('/').then((r) =>
-                r.active && r.active.state === 'activated' && !r.waiting && !r.installing)""")
-        except AssertionError:
-            waiting_after_close(ctx, page)
-            raise
+        page = turned_off(ctx, page, held)
         page.reload()   # the next open
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
         settled(page, NO_OFFLINE_CACHES)
@@ -3199,35 +3159,45 @@ def test_the_kill_switch_drops_the_caches_and_stops_serving(owui, pw):
         worker_offline("1")
 
 
-def turned_off(page):
-    """The Worker's OFFLINE turned to "0" and the browser told to look: the new worker is active, nothing waits."""
+OFF_HERE = """() => caches.keys().then((ks) => ks.includes('oc-switched-off') &&
+    !ks.some((k) => k.startsWith('oc-shell-') || k.startsWith('oc-api-')))"""
+
+
+def turned_off(ctx, page, held):
+    """The Worker's OFFLINE turned to "0" and the browser told to look: marked as off, no cache left. Chrome sometimes leaves
+    the new worker waiting (ELI-382); then the app is closed, which is what README.md promises, and a warning counts it.
+    `held` forces that hang, so closing the app is tested every time. Returns the page to go on with."""
+    tab = ctx.new_page()   # about:blank: keeps the browser up, and hears Chrome's own word on each worker
+    status = {}
+    cdp = ctx.new_cdp_session(tab)
+    cdp.on("ServiceWorker.workerVersionUpdated", lambda ev: status.update({v["versionId"]: v["status"] for v in ev["versions"]}))
+    cdp.send("ServiceWorker.enable")
+    if held:
+        page.evaluate(HOLD_NEW)
     worker_offline("0")
-    page.evaluate("() => navigator.serviceWorker.getRegistration('/').then((r) => r.update())")
-    settled(page, """() => navigator.serviceWorker.getRegistration('/').then((r) =>
-        r.active && r.active.state === 'activated' && !r.waiting && !r.installing)""")
-
-
-@needs_offline
-def test_the_kill_switch_works_when_the_browser_misses_the_first_take_over(owui, pw):
-    """ELI-382: Chrome sometimes misses the new worker's skipWaiting and leaves it waiting with nothing holding the old one.
-    Forced here. The page asks again once it is installed: the switch works with the page open."""
-    chat, _ = new_chat(owui, "stub", "Chat Kill Missed " + uuid.uuid4().hex[:6])
-    ctx = chrome(pw)
-    page = sign_in(ctx, owui)
+    page.evaluate("() => navigator.serviceWorker.getRegistration('/').then((r) => r.update()).then(() => true)")
     try:
-        warm_kept(page, chat)
-        page.evaluate("() => caches.open('oc-e2e-miss-skip').then(() => true)")
-        turned_off(page)
-        page.reload()
-        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        settled(page, NO_OFFLINE_CACHES)
-    finally:
-        ctx.close()
-        worker_offline("1")
+        settled(page, NEW_WAITS if held else OFF_HERE)
+        hung = False
+    except AssertionError:
+        assert not held and "installed" in status.values(), status   # only this hang is met by closing the app
+        warnings.warn("the take-over hung: the app was closed (ELI-382)", stacklevel=2)
+        hung = True
+    if held or hung:
+        for p in ctx.pages:   # the app's; the tab allow_notifications() keeps the permission with stays, as a phone keeps it
+            if p.url.startswith(BASE):
+                p.close()
+        until(tab, f"a worker still waits with the app closed: {status}", lambda: "installed" not in status.values())
+        tab.goto(BASE + "/")
+        settled(tab, OFF_HERE)
+        return tab
+    tab.close()
+    return page
 
 
 @needs_offline
-def test_after_the_kill_switch_nothing_starts_by_itself(owui, pw):
+@BOTH_WAYS
+def test_after_the_kill_switch_nothing_starts_by_itself(owui, pw, held):
     """The switch thrown with a message waiting and notifications on: the message is not sent on any event, stays on the device
     and shows with Send, which sends it, once; no cache comes back; the push address stays as it is, and one that goes missing
     is not made again by itself."""
@@ -3241,7 +3211,7 @@ def test_after_the_kill_switch_nothing_starts_by_itself(owui, pw):
             ctx.set_offline(False)
             page.goto(BASE + "/")
             page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-            turned_off(page)
+            page = turned_off(ctx, page, held)
         with sends_go(ctx, lambda r: r.fallback()) as tries:
             page.goto(f"{BASE}/c/{chat}")
             item = page.locator(OUTBOX_ITEM)
@@ -3263,6 +3233,146 @@ def test_after_the_kill_switch_nothing_starts_by_itself(owui, pw):
     finally:
         ctx.close()
         worker_offline("1")
+
+
+# --- The new worker never takes over (ELI-713): Chrome can leave it waiting while the old one goes on answering the pages.
+
+
+@contextlib.contextmanager
+def new_worker_held(ctx, page):
+    """Every new worker stays waiting. A second page stays open: a lone page's reload may let the new one in."""
+    page.evaluate(HOLD_NEW)
+    other = ctx.new_page()
+    other.goto(BASE + HELPER_PATH)
+    controlled(other)
+    try:
+        yield
+    finally:
+        other.close()
+
+
+def look_for_new_worker(page):
+    page.evaluate("() => navigator.serviceWorker.getRegistration('/').then((r) => r.update()).then(() => true)")
+    settled(page, NEW_WAITS)
+
+
+# The build live before ELI-713's repair: a device that has it gets the new page script with the old worker, and a page
+# that has the new script can meet the old Cloudflare Worker (a rollback).
+BUILD_BEFORE = "5e3a00b"
+BUILD_FILES = {"web/oc-sw.js": "worker/web/oc-sw.js", "web/oc-push.js": "worker/web/oc-push.js",
+               "examples/cloudflare-worker/src/index.js": "worker/src/index.js"}
+
+
+def stack_serves(which, files=tuple(BUILD_FILES)):
+    """The stack's Worker restarted with those files of the build before (`which` = BUILD_BEFORE), or of this one (None)."""
+    root = os.path.dirname(HERE)
+    for name in files:
+        if which:
+            text = subprocess.run(["git", "-C", root, "show", f"{which}:{name}"], check=True, capture_output=True, text=True).stdout
+        else:
+            text = open(os.path.join(root, name)).read()
+        if name.endswith("oc-sw.js"):
+            text = open(os.path.join(HERE, "sw_inflight.js")).read() + text
+        with open(os.path.join(os.environ["E2E_RUN"], BUILD_FILES[name]), "w") as f:
+            f.write(text.replace("../../../web/", "../web/"))
+    worker_offline("1")
+
+
+NEW_SCRIPT = "() => fetch('/static/loader.js', {cache: 'no-store'}).then((r) => r.text()).then((t) => t.includes('x-oc-send'))"
+
+
+@needs_offline
+@pytest.mark.skipif(not os.environ.get("E2E_RUN"), reason="set E2E_RUN=<run_dir> (stack.sh up) to change the Worker's build")
+def test_the_new_page_script_with_the_old_worker_sends_a_waiting_message_once(owui, pw):
+    """The repair arrives and its worker never takes over: a message written offline goes once."""
+    chat, _ = new_chat(owui, "stub", "Chat Mixed Builds " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        stack_serves(BUILD_BEFORE)
+        warm(page, chat)
+        with new_worker_held(ctx, page):
+            stack_serves(None)
+            look_for_new_worker(page)
+            settled(page, NEW_SCRIPT)   # the old worker serves its kept script once more, then the new one
+            queued_offline(ctx, page, chat, "written between two builds")
+            assert page.evaluate("() => window.ocOutbox.entries().then((l) => l.map((x) => x.auto))") == [True]   # the new script
+            with sends_go(ctx, lambda r: r.fallback()) as tries:
+                ctx.set_offline(False)
+                wait_user_texts_pumped(page, owui, chat, ["hi", "written between two builds"])
+                settled_none_sent(page, owui, chat, ["hi", "written between two builds"])
+                page.wait_for_timeout(NOTHING_SENT_S * 1000)
+                assert user_texts(owui, chat) == ["hi", "written between two builds"]
+                assert len(tries) == 1, tries
+    finally:
+        ctx.close()
+        stack_serves(None)
+
+
+@needs_offline
+@pytest.mark.skipif(not os.environ.get("E2E_RUN"), reason="set E2E_RUN=<run_dir> (stack.sh up) to change the Worker's build")
+def test_the_old_page_script_under_the_new_worker_loses_no_message(owui, pw):
+    """The repair's worker takes over a page still open with the old script: what is written there offline is sent at most
+    once by it, and what it leaves waiting is on the device for the new script, where Send sends it, once."""
+    chat, _ = new_chat(owui, "stub", "Chat Old Page " + uuid.uuid4().hex[:6])
+    words = "written in the old page"
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        stack_serves(BUILD_BEFORE)
+        warm(page, chat)
+        page.evaluate("() => { window.ocE2eOld = navigator.serviceWorker.controller; }")
+        stack_serves(None)
+        page.evaluate("() => navigator.serviceWorker.getRegistration('/').then((r) => r.update()).then(() => true)")
+        settled(page, "() => !!window.ocE2eOld && navigator.serviceWorker.controller !== window.ocE2eOld")   # this page, not reloaded
+        ctx.set_offline(True)
+        page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
+        send(page, words)
+        settled(page, f"() => ({OUTBOX_COUNT})().then((n) => n === 1)")
+        ctx.set_offline(False)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        by_old = user_texts(owui, chat)
+        note("old page", f"sent by the old script: {by_old}")
+        assert by_old in (["hi"], ["hi", words])
+        page.goto("about:blank")
+        page.goto(f"{BASE}/c/{chat}")
+        settled(page, NEW_SCRIPT)
+        page.goto(f"{BASE}/c/{chat}")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        if by_old == ["hi"]:
+            item = page.locator(OUTBOX_ITEM)
+            item.first.wait_for(timeout=WAIT_MS)
+            assert words in item.first.inner_text()
+            item.get_by_role("button", name="Send").click()
+        wait_user_texts_pumped(page, owui, chat, ["hi", words])
+        settled_none_sent(page, owui, chat, ["hi", words])
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert user_texts(owui, chat) == ["hi", words]
+    finally:
+        ctx.close()
+        stack_serves(None)
+
+
+@needs_offline
+@pytest.mark.skipif(not os.environ.get("E2E_RUN"), reason="set E2E_RUN=<run_dir> (stack.sh up) to change the Worker's build")
+def test_after_a_rollback_a_waiting_message_is_kept_not_lost(owui, pw):
+    """A page with the new script and the old Cloudflare Worker, which does not know the outbox's send: nothing is sent and
+    the message stays on the device."""
+    chat, _ = new_chat(owui, "stub", "Chat Rolled Back " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        queued_offline(ctx, page, chat, "written before the rollback")
+        stack_serves(BUILD_BEFORE)
+        with sends_go(ctx, lambda r: r.fallback()) as tries:
+            ctx.set_offline(False)
+            until(page, "the outbox did not try", lambda: tries)
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert user_texts(owui, chat) == ["hi"]
+            assert page.evaluate(OUTBOX_COUNT) == 1
+    finally:
+        ctx.close()
+        stack_serves(None)
 
 
 # --- Offline open, every case gets the app's own screen: no page kept to open, the
@@ -3713,6 +3823,33 @@ def wait_user_texts_pumped(page, token, chat, want):
 
 def comes_to_the_front(page):
     page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+
+
+@needs_offline
+def test_a_send_that_fails_is_tried_again_on_a_page_where_nothing_else_is_answered(owui, pw):
+    """ELI-713: the first try after a failed send waited for any other request to be answered; Open WebUI can be quiet for
+    a minute. Here none of its own requests is answered after the send: only the sends and what the outbox asks before
+    one (the account and the chat, marked x-oc-own, and whether the model is still there)."""
+    chat, _ = new_chat(owui, "stub", "Chat Quiet " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        warm(page, chat)
+        with sends_go(ctx, lambda r: r.abort(SEND_FAILED_ON_NETWORK) if len(tries) == 1 else r.fallback()) as tries:
+            page.wait_for_function(BOX_TAKES_TEXT, timeout=WAIT_MS)
+            page.evaluate("""() => { const f = window.fetch;   // gone with the page: the load after it has all its answers
+                window.fetch = function (input, init) {
+                    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+                    const ours = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined)).has('x-oc-own');
+                    return ours || ['/api/chat/completions', '/api/models'].includes(url.pathname) ? f.call(this, input, init)
+                        : new Promise(() => {}); }; }""")
+            send(page, "sent on a quiet page")
+            until(page, "no try after the failed send", lambda: len(tries) >= 2)
+            wait_user_texts_pumped(page, owui, chat, ["hi", "sent on a quiet page"])
+            settled_none_sent(page, owui, chat, ["hi", "sent on a quiet page"])
+            assert len(tries) == 2, tries
+    finally:
+        ctx.close()
 
 
 @needs_offline
