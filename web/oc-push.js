@@ -1920,6 +1920,34 @@
     return p;
   };
 
+  // Messages an earlier version kept with no account (Open WebUI's cookie sign-in, ELI-713). Whose they are, only their chat
+  // can say: the account signed in now OWNS it (being able to read it is not enough), and no other account ever wrote in it
+  // (a chat shared to be continued). Then the account is saved with them, and they show like any older one, for the person to
+  // send. Anything else (not the owner, no answer, chat gone, no chat yet): not shown, not sent, not deleted.
+  // Left: someone allowed to write in that chat whose very first message there is the one that waits.
+  const judged = new Set();   // account and chat the server has answered for on this page
+  let claiming = null;
+  const onlyWriter = (server, me) => server.user_id === me &&
+    Object.values(server.chat?.history?.messages || {}).every((m) => m.role !== USER_ROLE || !m.user_id || m.user_id === me);
+  async function claimUnowned() {
+    const me = tokenUser();
+    if (!me || !outboxDb || !navigator.onLine) return;
+    const unowned = (await tx("readonly", (st) => st.getAll())).filter((x) => !x.user && x.chat && x.uuid !== PROBE_KEY);
+    const here = chatIdNow();
+    const chats = [...new Set(unowned.map((x) => x.chat))].sort((a, b) => (b === here) - (a === here));   // the one on screen first
+    for (const chat of chats) {
+      if (judged.has(me + chat)) continue;
+      const server = await fromServer(chat);
+      if (tokenUser() !== me) return;
+      if (!server) continue;   // no answer: asked again on the next event
+      judged.add(me + chat);
+      if (server === GONE_CHAT || !onlyWriter(server, me)) continue;
+      await tx("readwrite", (st) => { for (const x of unowned) if (x.chat === chat) st.put({ ...x, user: me }); });
+      drawOutbox();
+    }
+  }
+  const claim = () => claiming ||= claimUnowned().catch(() => {}).finally(() => { claiming = null; });
+
   // Going out, for the chat on screen.
   let waitingHere = 0, flushing = false;
   async function flush() {
@@ -2104,11 +2132,11 @@
     } else {
       p.href = "/c/" + first.chat;   // a same-origin link: SvelteKit opens it without a load
       p.onclick = null;
-      p.textContent = first.reason ? `${words} not sent in ${title}` : `${words} waiting in ${title}`;
+      p.textContent = first.reason || !first.auto ? `${words} not sent in ${title}` : `${words} waiting in ${title}`;
     }
     if (!p.isConnected) document.body.appendChild(p);
   }
-  const outboxNow = () => { drawOutbox().then(flush); };
+  const outboxNow = () => { drawOutbox().then(flush).then(claim); };
   addEventListener("online", again);
   addEventListener("offline", outboxNow);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === VISIBLE) again(); });

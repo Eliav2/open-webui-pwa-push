@@ -3867,7 +3867,7 @@ def test_a_waiting_message_never_brings_up_the_sign_in_page_and_goes_after_the_a
 @needs_offline
 def test_messages_from_before_wait_for_the_person_and_unowned_ones_are_not_shown(owui, pw):
     """ELI-713: what an earlier version left on the device. With this account: shown in its chat with Send, Edit, Delete, and
-    never sent by itself; Send sends it, once. With no account: not shown, not sent, not deleted."""
+    never sent by itself; Send sends it, once. With no account and its chat gone: not shown, not sent, not deleted."""
     chat, _ = new_chat(owui, "stub", "Chat Before " + uuid.uuid4().hex[:6])
     me = api("/api/v1/auths/", token=owui)["id"]
     ctx = chrome(pw)
@@ -3875,7 +3875,7 @@ def test_messages_from_before_wait_for_the_person_and_unowned_ones_are_not_shown
     try:
         warm(page, chat)
         page.evaluate(WAITING_ENTRY, [me, chat, "days old", False])
-        page.evaluate(WAITING_ENTRY, ["", chat, "nobody's", False])
+        page.evaluate(WAITING_ENTRY, ["", str(uuid.uuid4()), "nobody's", False])   # its chat is gone: nobody can say whose
         page.reload()
         item = page.locator(OUTBOX_ITEM)
         item.first.wait_for(timeout=WAIT_MS)
@@ -3887,6 +3887,141 @@ def test_messages_from_before_wait_for_the_person_and_unowned_ones_are_not_shown
         wait_user_texts(owui, chat, ["hi", "days old"])
         page.locator(OUTBOX_ITEM).first.wait_for(state="detached", timeout=WAIT_MS)
         assert page.evaluate(STORED_TEXTS) == ["nobody's"]
+    finally:
+        ctx.close()
+
+
+STORED_OWNERS = """() => new Promise((ok, no) => { const r = indexedDB.open('oc-outbox', 1); r.onerror = () => no(r.error);
+    r.onsuccess = () => { const g = r.result.transaction('entries').objectStore('entries').getAll();
+      g.onsuccess = () => { r.result.close(); ok(g.result.filter((x) => x.text).map((x) => [x.text, x.user])); }; }; })"""
+
+
+def plain_account():
+    """A new account that is no admin: (its token, its id)."""
+    cred = {"name": "E2E G", "email": f"g-{uuid.uuid4().hex[:8]}@e2e.example.com", "password": "e2e-pass-g"}
+    token = api("/api/v1/auths/signup", cred)["token"]
+    api("/api/v1/users/user/settings/update", {"ui": {"showChangelog": False}}, token)
+    return token, api("/api/v1/auths/", token=token)["id"]
+
+
+def stays_hidden(page, chat, text):
+    """In its chat and on the home page: not shown, not pointed at, and still on the device with no account."""
+    for path in (f"/c/{chat}", "/"):
+        page.goto(BASE + path)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        comes_to_the_front(page)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert page.locator(OUTBOX_ITEM).count() == 0 and page.locator("#oc-outbox-elsewhere").count() == 0, path
+        assert text not in page.locator("body").inner_text()
+    assert page.evaluate(STORED_OWNERS) == [[text, ""]]
+
+
+def chat_answers(ctx, chat, how):
+    """The outbox's own reads of that chat meet `how(route)`."""
+    def meet(route):
+        return how(route) if route.request.headers.get("x-oc-own") == "fresh" else route.fallback()
+    ctx.route(f"**/api/v1/chats/{chat}", meet)
+    return lambda: ctx.unroute(f"**/api/v1/chats/{chat}", meet)
+
+
+def authors(change):
+    """The server's own answer, with `change` made to each user message."""
+    def how(route):
+        res = route.fetch()
+        body = res.json()
+        for m in body["chat"]["history"]["messages"].values():
+            if m["role"] == "user":
+                change(m)
+        route.fulfill(response=res, json=body)
+    return how
+
+
+@needs_offline
+def test_an_unowned_message_shows_to_the_owner_of_its_chat_and_goes_only_on_a_tap(owui, pw):
+    """ELI-713: kept with no account by the version before. The account signed in owns its chat: a pill says so elsewhere, it
+    shows in the chat with Send, Edit, Copy, Delete, the account is saved with it, and it is sent by Send alone, once."""
+    chat, _ = new_chat(owui, "stub", "Chat Stuck " + uuid.uuid4().hex[:6])
+    me = api("/api/v1/auths/", token=owui)["id"]
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        page.goto(BASE + "/")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        page.evaluate(WAITING_ENTRY, ["", chat, "stuck since the cookie", False])
+        page.reload()
+        pill = page.locator("#oc-outbox-elsewhere")
+        pill.wait_for(timeout=WAIT_MS)
+        assert "1 message not sent in" in pill.inner_text()
+        page.goto(f"{BASE}/c/{chat}")
+        item = page.locator(OUTBOX_ITEM)
+        item.first.wait_for(timeout=WAIT_MS)
+        comes_to_the_front(page)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert "stuck since the cookie" in item.inner_text() and page.evaluate(OUTBOX_LINE) == "Not sent yet"
+        assert item.get_by_role("button").all_inner_texts() == ["Send", "Edit", "Copy", "Delete"]
+        assert page.evaluate(STORED_OWNERS) == [["stuck since the cookie", me]]
+        assert user_texts(owui, chat) == ["hi"]
+        item.get_by_role("button", name="Send").click()
+        wait_user_texts(owui, chat, ["hi", "stuck since the cookie"])
+        settled_none_sent(page, owui, chat, ["hi", "stuck since the cookie"])
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_an_unowned_message_is_hidden_from_another_account_and_from_one_that_can_only_read_the_chat(owui, pw):
+    """ELI-713, on one device: the chat is another account's. Signed in is an account that cannot open it, then (another chat)
+    an admin, who can read it: both see nothing. Its owner signs in after that, and sees it."""
+    owner, owner_id = plain_account()
+    stranger, _ = plain_account()
+    chat, _ = new_chat(owner, "stub", "Chat Theirs " + uuid.uuid4().hex[:6])
+    assert api(f"/api/v1/chats/{chat}", token=owui)["user_id"] == owner_id   # the admin does read it
+    ctx = chrome(pw)
+    page = sign_in(ctx, stranger)
+    try:
+        page.goto(BASE + "/")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        page.evaluate(WAITING_ENTRY, ["", chat, "not for you", False])
+        stays_hidden(page, chat, "not for you")
+        for token in (owui, owner):
+            page.goto("about:blank")
+            ctx.clear_cookies()
+            page = sign_in(ctx, token)
+            if token == owui:
+                stays_hidden(page, chat, "not for you")
+        page.goto(f"{BASE}/c/{chat}")
+        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+        assert page.evaluate(STORED_OWNERS) == [["not for you", owner_id]]
+        assert user_texts(owner, chat) == ["hi"]
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_an_unowned_message_stays_hidden_without_an_answer_or_with_another_writer_in_the_chat(owui, pw):
+    """ELI-713: the server does not answer, or its answer has a user message by another account: hidden, kept, not sent. A user
+    message with no author is no other account: it shows."""
+    chat, _ = new_chat(owui, "stub", "Chat Doubt " + uuid.uuid4().hex[:6])
+    me = api("/api/v1/auths/", token=owui)["id"]
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        page.goto(BASE + "/")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        page.evaluate(WAITING_ENTRY, ["", chat, "in doubt", False])
+        for how in (lambda r: r.abort(SEND_FAILED_ON_NETWORK), lambda r: r.fulfill(status=503, body=""),
+                    authors(lambda m: m.update(user_id=str(uuid.uuid4())))):
+            undo = chat_answers(ctx, chat, how)
+            stays_hidden(page, chat, "in doubt")
+            undo()
+        def nobody(m):
+            m.pop("user_id", None)
+            m.pop("user", None)
+        undo = chat_answers(ctx, chat, authors(nobody))
+        page.goto(f"{BASE}/c/{chat}")
+        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+        undo()
+        assert page.evaluate(STORED_OWNERS) == [["in doubt", me]] and user_texts(owui, chat) == ["hi"]
     finally:
         ctx.close()
 

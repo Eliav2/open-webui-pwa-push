@@ -251,6 +251,7 @@ With `OFFLINE` on, the message box stays open with no network. A message you sen
 - Each waiting message keeps the chat and the point in the chat it was written at. It is never sent anywhere else: if the chat was deleted, its model is gone or the server refuses it, it is not tried again and stays with the reason, to edit, copy or delete.
 - Before sending, the chat is read from the server: a message that already got there (from another tab, or before a lost answer, known by the id it was sent with) is not sent again. Two tabs never send it twice.
 - Messages waiting in a chat that is not open: a pill says how many wait and where, and opens that chat.
+- Messages an earlier version left on the device are never sent by themselves: they show in their chat with Send, Edit, Copy and Delete. Those it kept without an account (Open WebUI 0.14.2 and later) show only to the owner of their chat, and only if no other account wrote in it; otherwise they stay on the device, hidden.
 - Not kept offline: a new chat (it has no address yet), a chat not saved on this device, and a message with files. Each says so, and your text stays in the box.
 - A browser that can't keep anything (private mode, no storage) sends as Open WebUI does, and the offline pill says the send will fail.
 
