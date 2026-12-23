@@ -25,7 +25,7 @@ function page(state, legacy = null, opts = {}) {
   if (opts.dismissed) local.set("ocPushOffer", "dismissed");
   if (opts.previous) local.set("ocPushUser", opts.previous);
   if (opts.wanted) local.set("ocPushWanted", opts.wanted);
-  const writes = [], unsubscribed = [];
+  const writes = [], unsubscribed = [], refused = [];
   let user = "u1", reads = 0, checks = 0;
   async function stateRead() {
     const result = JSON.stringify(opts.cookie ? {account:user, state: settings[STATE]} : settings);
@@ -63,7 +63,10 @@ function page(state, legacy = null, opts = {}) {
     if (u.endsWith("/sessions/refresh/browser")) return new Response(...opts.renewal);
     if (u.endsWith("/api/v1/auths/")) checks += 1;
     if (u.endsWith("/api/v1/auths/") && opts.authStatus === NO_ANSWER) throw new TypeError("Failed to fetch");
-    if (u.endsWith("/api/v1/auths/") && opts.authStatus) return new Response("", {status:opts.authStatus});
+    if (u.endsWith("/api/v1/auths/") && opts.authStatus) {
+      refused.push(new Response("{}", {status:opts.authStatus}));
+      return refused.at(-1);
+    }
     if (u.endsWith("/api/v1/auths/")) return new Response(JSON.stringify({ id: user }));
     return new Response("{}");
   };
@@ -112,7 +115,7 @@ function page(state, legacy = null, opts = {}) {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", VAPID).replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
-  return { sandbox, markers, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; }, get checks() { return checks; } };
+  return { sandbox, markers, refused, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; }, get checks() { return checks; } };
 }
 
 const saved = (writes) => JSON.parse(writes.at(-1)?.subscriptions || "[]").map((s) => s.endpoint);
@@ -280,6 +283,13 @@ test("one refused login check is never a sign-out: the address stays (ELI-713)",
     assert.equal(p.markers.size, 0);
     assert.equal(p.writes.length, 0);
   }
+});
+
+test("a refused answer is read to its end: unread it stays an open request of the page", async () => {
+  const p = page({}, null, { cookie:true, authStatus:401 });
+  await p.sandbox.ocPushReady;
+  await until("a refused check", () => p.refused.length);
+  assert.ok(p.refused.every((r) => r.bodyUsed));
 });
 
 const RENEW = "/api/v1/auths/sessions/refresh/browser";

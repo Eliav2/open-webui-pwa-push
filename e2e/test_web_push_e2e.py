@@ -653,6 +653,9 @@ def test_a_fresh_sign_up_gets_the_offer_without_a_reload(owui, pw):
         ctx.close()
 
 
+# A new browser's first subscription takes a few seconds. With several of the page's requests left open Chrome held it back for
+# a minute: waited for that long, to tell late from lost.
+TAP_QUICK_S, TAP_S = 30, 90
 # From the moment the offer shows, this script's login checks wait for the test.
 CHECKS_WAIT_FOR_OFFER = """(() => { const f = window.fetch; let go; const tapped = new Promise((ok) => { go = ok; });
     window.ocE2eGo = go; window.ocE2eWaiting = 0;
@@ -664,7 +667,16 @@ CHECKS_WAIT_FOR_OFFER = """(() => { const f = window.fetch; let go; const tapped
         return tapped.then(() => f.call(this, input, init)); }; })()"""
 
 
-def test_a_tap_on_the_offer_while_the_login_is_checked_again(owui, pw):
+# What the tap came to, read with the page's own login: its state, the offer, the address here, and whether the server has it.
+TAP_CAME_TO = """async (key) => {
+    const here = (await (await navigator.serviceWorker.getRegistration('/'))?.pushManager.getSubscription())?.endpoint;
+    const settings = await fetch('/api/v1/users/user/settings').then((r) => r.json());
+    const saved = JSON.parse(settings?.[key]?.subscriptions || '[]').map((x) => x.endpoint);
+    return {on: !!here && saved.includes(here), state: window.ocPushState, here: !!here, saved: saved.length, waiting: window.ocE2eWaiting,
+        permission: Notification.permission, offer: !!document.getElementById('oc-push-offer'), states: window.ocE2eStates}; }"""
+
+
+def test_a_tap_on_the_offer_while_the_login_is_checked_again(owui, pw, push_service):
     """Signed up without a load: Open WebUI tells of the sign-in, and the login is checked once more just after the offer
     shows. A tap right then turns notifications on all the same."""
     ctx = chrome(pw)
@@ -682,11 +694,58 @@ def test_a_tap_on_the_offer_while_the_login_is_checked_again(owui, pw):
         page.get_by_role("button", name="Create Account").click()
         page.locator("#oc-push-offer").wait_for(timeout=WAIT_MS)
         page.wait_for_function("() => window.ocE2eWaiting > 0", timeout=WAIT_MS)
-        page.evaluate("() => { document.querySelector('#oc-push-offer button').click(); window.ocE2eGo(); }")
-        page.wait_for_function("() => /^(saved|error)/.test(window.ocPushState)", timeout=WAIT_MS)
+        page.evaluate("""() => {
+            let now = window.ocPushState;
+            window.ocE2eStates = [now];
+            Object.defineProperty(window, 'ocPushState', {get: () => now, set: (v) => { now = v; window.ocE2eStates.push(v); }});
+            document.querySelector('#oc-push-offer button').click();
+            window.ocE2eGo(); }""")
+        tapped = time.time()
+        end = tapped + TAP_S
+        while not (came_to := page.evaluate(TAP_CAME_TO, STATE_KEY))["on"]:
+            assert time.time() < end, json.dumps(came_to)
+            page.wait_for_timeout(500)
+        took = time.time() - tapped
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)   # the states in between do not count, only what it comes to
+        came_to = page.evaluate(TAP_CAME_TO, STATE_KEY)
+        assert came_to["on"] and came_to["state"] in ("saved", "kept") and not came_to["offer"], json.dumps(came_to)
+        assert took < TAP_QUICK_S, took
+    finally:
+        ctx.close()
+
+
+HOLD_SUBSCRIBE = """(() => { const f = PushManager.prototype.subscribe; window.ocE2eAsked = 0;
+    const go = new Promise((ok) => { window.ocE2eGo = ok; });
+    PushManager.prototype.subscribe = function (...a) { window.ocE2eAsked++; return go.then(() => f.apply(this, a)); }; })()"""
+
+
+@pytest.mark.parametrize("way", ["offer", "bell"])
+def test_turning_notifications_on_says_so_until_it_is_done(owui, pw, push_service, way):
+    """Chrome can take a while: until then "Turning on…" stays, and a second tap asks for nothing more."""
+    token, _ = plain_account()
+    chat, _ = new_chat(token, "stub", "Chat Turning On")
+    ctx = chrome(pw)
+    page = sign_in(ctx, token)
+    try:
+        allow_notifications(ctx)
+        page.bring_to_front()
+        ctx.add_init_script(HOLD_SUBSCRIBE)
+        page.goto(f"{BASE}/c/{chat}" if way == "bell" else BASE + "/")
+        page.locator("#oc-push-offer").wait_for(timeout=WAIT_MS)
+        if way == "bell":
+            page.locator("#oc-push-offer").get_by_role("button", name="Dismiss").click()
+            page.locator("#oc-push-bell").click()
+        else:
+            page.locator("#oc-push-offer").get_by_role("button", name="Enable notifications").click()
+        page.wait_for_function("() => window.ocE2eAsked === 1", timeout=WAIT_MS)
+        says = page.locator("#oc-push-notice" if way == "bell" else "#oc-push-offer")
+        assert says.inner_text().strip() == "Turning on…"
+        page.evaluate("(id) => document.querySelector(id).click()", "#oc-push-bell" if way == "bell" else "#oc-push-offer button")
         page.wait_for_timeout(NOTHING_SENT_S * 1000)
-        assert page.evaluate("() => window.ocPushState") == "saved" and page.evaluate(ENDPOINT)
-        assert page.locator("#oc-push-offer").count() == 0
+        assert says.is_visible() and page.evaluate("() => window.ocE2eAsked") == 1
+        page.evaluate("() => window.ocE2eGo()")
+        says.wait_for(state="detached", timeout=WAIT_MS)
+        assert device_on(page) and page.evaluate("() => window.ocE2eAsked") == 1
     finally:
         ctx.close()
 

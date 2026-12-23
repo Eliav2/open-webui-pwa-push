@@ -153,7 +153,7 @@
       headers: { "x-oc-account": a.user, "Content-Type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
     });
-    const result = response.ok && await response.json();
+    const result = response.ok ? await response.json() : void await finished(response);
     check(a);
     if (result?.account !== a.user) {
       // A rejected binding can mean the cookie changed while the request ran.
@@ -170,12 +170,19 @@
     return token ? { Authorization: "Bearer " + token } : {};
   };
   const session = () => call("/api/v1/auths/", undefined, OWN_FRESH);
+  // An answer nobody reads stays an open request of the page. With a few of them Chrome took the page for one that still loads,
+  // and held back its first push subscription for a minute (ELI-713).
+  const finished = (r) => r.text().catch(() => {});
   const call = (path, body, own = OWN_KEPT) => fetch(path, {
     method: body ? "POST" : "GET",
     credentials: store.get("token") ? "omit" : "same-origin",
     headers: { ...authHeaders(), "Content-Type": "application/json", [OWN_READ]: own },
     body: body ? JSON.stringify(body) : undefined,
-  }).then((r) => (r.ok ? r.json() : Promise.reject(Object.assign(new Error(path + " " + r.status), {status:r.status}))));
+  }).then(async (r) => {
+    if (r.ok) return r.json();
+    await finished(r);
+    throw Object.assign(new Error(path + " " + r.status), {status:r.status});
+  });
   // The function's state (devices, mutes) is in the user's Open WebUI settings under its own key, not in its
   // user valves (ELI-442). Open WebUI 0.13's settings update replaces only the top-level keys it is sent. What
   // 0.6.0 kept in the user valves is read under it, field by field, so it carries over on the first write. A failed
@@ -392,16 +399,35 @@
     check(a);
     return permission === GRANTED ? ensure(true) : DENIED;
   }
+  // Chrome can take a minute for a browser's first subscription: until the end the offer (or a line, from the bell) says so,
+  // and another tap does nothing.
+  const TURNING_ON = "Turning on…";
   function enableHere() {
+    if (enabling) return enabling;
     const a = identity();
-    return enabling ||= enable().then(async (state) => {
+    const bar = document.getElementById(OFFER);
+    if (bar) {
+      const [button, dismiss] = bar.children;
+      button.textContent = TURNING_ON;
+      button.setAttribute("aria-label", TURNING_ON);
+      button.disabled = true;
+      dismiss.remove();
+    } else notice(TURNING_ON, { stay: true });
+    const done = () => {
+      document.getElementById(OFFER)?.remove();
+      if (!bar) document.getElementById(NOTICE)?.remove();
+    };
+    return enabling = enable().then(async (state) => {
       check(a);
       window.ocPushState = state;
+      done();
       if (state === DENIED) return notice("Allow notifications in this site's browser settings, then tap the bell.");
       if (state !== SAVED && state !== KEPT_DEVICE) return notice("Notifications not enabled. Reload and try again.");
+      mutes = null;
       await loadMutes();
+      chatPage();
       drawBell();
-    }).catch(() => notice("Could not enable notifications. Reload and try again."))
+    }).catch(() => { done(); notice("Could not enable notifications. Reload and try again."); })
       .finally(() => { enabling = null; });
   }
 
@@ -441,24 +467,19 @@
       bar.appendChild(b);
       return b;
     };
-    btn("Enable notifications", "Enable notifications for replies").onclick = async () => {
-      bar.remove();
-      window.ocPushState = await enable().catch((e) => "error:" + e.message);
-      mutes = null;
-      chatPage();
-    };
+    btn("Enable notifications", "Enable notifications for replies").onclick = enableHere;
     btn("×", "Dismiss").onclick = () => { store.set(offerKey(), DISMISSED); bar.remove(); };
     document.body.appendChild(bar);
   }
 
   // A short line at the top of the page (a reply that was not sent, a failed mute).
   // One that must be read (nothing can be sent) stays until it is tapped.
-  const NOTICE_MS = 8000;
+  const NOTICE = "oc-push-notice", NOTICE_MS = 8000;
   const NOTICE_RADIUS_PX = 14, NOTICE_PAD_PX = 10, NOTICE_PAD_X_EXTRA_PX = 4;
   function notice(text, { stay = false } = {}) {
-    document.getElementById("oc-push-notice")?.remove();
+    document.getElementById(NOTICE)?.remove();
     const n = document.createElement("div");
-    n.id = "oc-push-notice";
+    n.id = NOTICE;
     n.setAttribute("role", "status");
     n.dir = "auto";
     // A rounded box, not the pill: a long notice wraps to several lines on a phone. Its own width
@@ -1742,7 +1763,7 @@
     const gone = (res) => res?.status === NO_CHAT && !res.headers.get(NOT_SAVED_HEADER) && !res.headers.get(KEPT_HEADER);
     const ask = (path) => fetch(path, {
       headers: { ...authHeaders(), [OWN_READ]: OWN_FRESH },
-    }).catch(() => null);
+    }).then(async (res) => { await finished(res); return res; }).catch(() => null);
     for (const k of list) {
       const chat = k.slice(own.length);
       // The chat's pinned flag answers 200 for the user's own chat and the same 401 for one that is not there, in a few bytes
