@@ -12,7 +12,6 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -20,6 +19,7 @@ import urllib.request
 import uuid
 
 import past_this_script
+import profiles
 import pytest
 
 if not os.environ.get("WEB_PUSH_E2E"):
@@ -306,7 +306,7 @@ def page_trace(request):
 def chrome(pw, profile=None):
     """Google Chrome with its own new profile (or `profile`, to open it again), as a phone-sized window."""
     ctx = pw.chromium.launch_persistent_context(
-        profile or tempfile.mkdtemp(prefix="webpush-e2e-"), executable_path=CHROME, headless=False,
+        profile or profiles.new_profile(), executable_path=CHROME, headless=False,
         args=["--no-sandbox"], viewport={"width": 390, "height": 844},
         ignore_default_args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
     ctx.set_default_navigation_timeout(WAIT_MS)   # a load waits as long as any other state here
