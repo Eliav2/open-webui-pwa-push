@@ -14,6 +14,7 @@ const JS = { "content-type": "text/javascript; charset=utf-8", "cache-control": 
 const STATE = "/oc-push-state", POST = "POST", GET = "GET", DENIED = 403, BAD_GATEWAY = 502;
 const OBJECT = "object";
 const ACCOUNT = "x-oc-account", COOKIE = "cookie", SETTINGS = "/api/v1/users/user/settings";
+const UNAUTHORIZED = 401, REFUSED = "x-oc-refused";   // on a send refused because another account is signed in
 const SEND = "x-oc-send", COMPLETIONS = "/api/chat/completions";
 
 // Both subrequests use the exact same incoming Cookie snapshot. Never forward
@@ -66,7 +67,9 @@ async function boundSend(req, url) {
   const headers = { cookie, "content-type": "application/json" };
   try {
     const who = await fetch(new URL("/api/v1/auths/", url.origin), { headers, redirect: "manual", cache: "no-store" });
-    if (!who.ok || (await who.json())?.id !== account) return deny();
+    if (who.status === UNAUTHORIZED) return new Response(null, { status: UNAUTHORIZED });   // the login ran out: it may be renewed
+    if (!who.ok) return new Response(null, { status: BAD_GATEWAY });
+    if ((await who.json())?.id !== account) return new Response(null, { status: DENIED, headers: { [REFUSED]: "account" } });
     return await fetch(new URL(COMPLETIONS, url.origin), {
       method: POST, headers: { ...headers, origin }, body: await req.text(), redirect: "manual", cache: "no-store",
     });

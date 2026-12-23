@@ -14,6 +14,7 @@ import base64
 import collections
 import hashlib
 import http.server
+import contextlib
 import json
 import os
 import re
@@ -3562,43 +3563,176 @@ def test_messages_sent_offline_wait_and_go_once_as_one_message(owui, browser):
     settled_none_sent(page, owui, chat, ["hi", "first offline\nsecond offline"])
 
 
-@needs_offline
-def test_a_send_that_fails_on_the_network_waits_and_goes_once(owui, browser):
-    """Lie-fi: the device says online, Open WebUI's send fails on the network. The message waits
-    on the device and goes once on the next load with a network, never twice."""
-    ctx, page = browser
-    page.bring_to_front()
-    chat, _ = new_chat(owui, "stub", "Chat Lie-fi " + uuid.uuid4().hex[:6])
-    warm(page, chat)
-    cut = []
-    def lie_fi(r):
-        cut.append(r.request.url)
-        r.abort(SEND_FAILED_ON_NETWORK)
-    page.route("**/api/chat/completions", lie_fi)
-    loads, stop = page_loads(page)
+SENDS = ("/api/chat/completions", "/oc-push-state")   # Open WebUI's own send, and the outbox's by the Worker
+OUTBOX_LINE = "() => document.querySelector('.oc-outbox-item [role=status]')?.textContent"
+SOCKETS = """(() => { const S = window.WebSocket; window.__sockets = [];
+    window.WebSocket = class extends S { constructor(...a) { super(...a); window.__sockets.push(this); } }; })()"""
+
+
+@contextlib.contextmanager
+def sends_go(ctx, how):
+    """Every send meets `how(route)`; yields the list of their addresses."""
+    seen = []
+    def meet(route):
+        r = route.request
+        if r.method != "POST" or (r.url.endswith(SENDS[1]) and not r.headers.get("x-oc-send")):
+            return route.fallback()
+        seen.append(r.url)
+        return how(route)
+    for path in SENDS:
+        ctx.route("**" + path, meet)
     try:
-        send(page, "sent on lie-fi")
-        # The message waits above the box. The page shows the failed send, so the network's next sign of life (an answered
-        # read) reloads it; Open WebUI may make no read of its own after the failed send, so the test makes one (a load
-        # already on its way, for a read of Open WebUI's, is the same). That load sends what waits, and fails too. Then the
-        # message waits for the next load, held: no reload again, no send again (each load's send failing reloaded it).
-        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
-        try:
-            page.evaluate(f"() => fetch({json.dumps(PINNED_PATH)}).then((r) => r.text()).then(() => 0)")
-        except PlaywrightError as e:
-            if CONTEXT_GONE not in str(e):
-                raise
-        page.wait_for_function("(c) => window.ocOutboxHeld === c", arg=chat, timeout=WAIT_MS)
-        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
-        page.locator(NOTICE).wait_for(timeout=WAIT_MS)
-        assert (len(loads), len(cut)) == (1, 2), (loads, cut)
-        assert user_texts(owui, chat) == ["hi"]
+        yield seen
     finally:
-        page.unroute("**/api/chat/completions")
-        stop()
-    page.reload()
-    wait_user_texts(owui, chat, ["hi", "sent on lie-fi"])
-    settled_none_sent(page, owui, chat, ["hi", "sent on lie-fi"])
+        for path in SENDS:
+            ctx.unroute("**" + path, meet)
+
+
+def queued_offline(ctx, page, chat, text):
+    warm(page, chat)
+    ctx.set_offline(True)
+    page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
+    send(page, text)
+    page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+    assert page.evaluate(OUTBOX_LINE) == "Waiting for the network"
+
+
+def until(page, what, fn):
+    end = time.time() + WAIT_MS / 1000
+    while not fn():
+        assert time.time() < end, what
+        page.wait_for_timeout(100)
+
+
+def comes_to_the_front(page):
+    page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+
+
+@needs_offline
+def test_a_send_that_fails_on_the_network_is_tried_once_for_each_real_event(owui, pw):
+    """Lie-fi (ELI-713): the device says online and reads get through, sends fail. After the first failure the page loads again
+    and tries once more; then nothing by itself (no loop, ELI-586), and exactly one try for each of: the network back, the
+    socket back, the app to the front, the chat opened. The line says what it waits for. The network good: it goes, once."""
+    chat, _ = new_chat(owui, "stub", "Chat Lie-fi " + uuid.uuid4().hex[:6])
+    other, _ = new_chat(owui, "stub", "Chat Beside " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    ctx.add_init_script(SOCKETS)
+    def network_back():
+        ctx.set_offline(True)
+        page.locator("#oc-offline").wait_for(timeout=WAIT_MS)
+        ctx.set_offline(False)
+    def opened_again():
+        sidebar_link(page, other).click()
+        page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=other, timeout=WAIT_MS)
+        sidebar_link(page, chat).click()
+    def socket_back():
+        page.evaluate("() => window.__sockets.filter((s) => s.url.includes('/ws/socket.io')).forEach((s) => s.close())")
+    try:
+        warm(page, chat)
+        with sends_go(ctx, lambda r: r.abort(SEND_FAILED_ON_NETWORK)) as tries:
+            send(page, "sent on lie-fi")
+            until(page, "the load after it did not try", lambda: len(tries) >= 2)
+            for n, event in enumerate((None, network_back, socket_back, lambda: comes_to_the_front(page), opened_again)):
+                if event:
+                    event()
+                until(page, f"event {n}: no try", lambda: len(tries) >= 2 + n)
+                page.wait_for_function("(c) => window.ocOutboxHeld === c", arg=chat, timeout=WAIT_MS)
+                page.wait_for_timeout(NOTHING_SENT_S * 1000)
+                assert len(tries) == 2 + n, (n, tries)
+                assert page.evaluate(OUTBOX_LINE) == "Waiting for the network"
+            assert user_texts(owui, chat) == ["hi"]
+        comes_to_the_front(page)
+        wait_user_texts(owui, chat, ["hi", "sent on lie-fi"])
+        settled_none_sent(page, owui, chat, ["hi", "sent on lie-fi"])
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_a_send_the_server_took_without_an_answer_is_never_sent_twice(owui, pw):
+    """ELI-713: the message reached the server, the answer was lost. For Open WebUI's own send and for the outbox's: the next
+    try finds it there by its id, sends nothing, and it leaves the device."""
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    def lost_answer(route):
+        route.fetch()
+        route.abort(SEND_FAILED_ON_NETWORK)
+    try:
+        for own in (False, True):
+            chat, _ = new_chat(owui, "stub", "Chat Lost Answer " + uuid.uuid4().hex[:6])
+            with sends_go(ctx, lost_answer) as tries:
+                if own:
+                    queued_offline(ctx, page, chat, "answer lost")
+                    ctx.set_offline(False)
+                else:
+                    warm(page, chat)
+                    send(page, "answer lost")
+                wait_user_texts(owui, chat, ["hi", "answer lost"])
+                page.wait_for_timeout(NOTHING_SENT_S * 1000)
+                comes_to_the_front(page)
+                settled_none_sent(page, owui, chat, ["hi", "answer lost"])
+                page.wait_for_timeout(NOTHING_SENT_S * 1000)
+                assert len(tries) == 1 and tries[0].endswith(SENDS[own]), (own, tries)
+                assert user_texts(owui, chat) == ["hi", "answer lost"]
+    finally:
+        ctx.set_offline(False)
+        ctx.close()
+
+
+@needs_offline
+def test_a_send_the_server_could_not_take_says_so_and_goes_on_the_next_event(owui, pw):
+    """ELI-713: the network is there, the server answers 503. The line does not blame the network; no try by itself; the app to
+    the front: it goes, once."""
+    chat, _ = new_chat(owui, "stub", "Chat Busy " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        with sends_go(ctx, lambda r: r.fulfill(status=503, body="")) as tries:
+            queued_offline(ctx, page, chat, "to a busy server")
+            ctx.set_offline(False)
+            page.wait_for_function(f"() => ({OUTBOX_LINE})()?.startsWith(\"The server didn't take it yet\")", timeout=WAIT_MS)
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert len(tries) == 1 and user_texts(owui, chat) == ["hi"], tries
+        comes_to_the_front(page)
+        wait_user_texts(owui, chat, ["hi", "to a busy server"])
+        settled_none_sent(page, owui, chat, ["hi", "to a busy server"])
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_a_refused_message_says_why_and_is_not_tried_again(owui, pw):
+    """ELI-713: refused by the server, or its model gone: the reason on the screen, Edit, Copy and Delete, and no further try
+    on any event. Copy copies it."""
+    refused, _ = new_chat(owui, "stub", "Chat Refused " + uuid.uuid4().hex[:6])
+    no_model, _ = new_chat(owui, "stub", "Chat No Model " + uuid.uuid4().hex[:6])
+    me = api("/api/v1/auths/", token=owui)["id"]
+    ctx = chrome(pw)
+    ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=BASE)
+    page = sign_in(ctx, owui)
+    def stays(chat, text, why, tries, count):
+        page.wait_for_function(f"(w) => ({OUTBOX_LINE})() === w", arg=why, timeout=WAIT_MS)
+        for _ in range(2):
+            comes_to_the_front(page)
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert len(tries) == count and user_texts(owui, chat) == ["hi"], tries
+        item = page.locator(OUTBOX_ITEM)
+        assert item.get_by_role("button").all_inner_texts() == ["Edit", "Copy", "Delete"]
+        item.get_by_role("button", name="Copy").click()
+        page.wait_for_function("(t) => navigator.clipboard.readText().then((x) => x === t)", arg=text, timeout=WAIT_MS)
+    try:
+        no = lambda r: r.fulfill(status=400, content_type="application/json", body=json.dumps({"detail": "Too long"}))
+        with sends_go(ctx, no) as tries:
+            queued_offline(ctx, page, refused, "not wanted")
+            ctx.set_offline(False)
+            stays(refused, "not wanted", "Not sent: the server refused it (Too long)", tries, 1)
+            warm(page, no_model)
+            page.evaluate(WAITING_ENTRY.replace("['stub']", "['gone-model']"), [me, no_model, "for a gone model", True])
+            page.reload()
+            stays(no_model, "for a gone model", "Not sent: this chat's model is no longer available", tries, 1)
+    finally:
+        ctx.close()
 
 
 @needs_offline
@@ -3870,6 +4004,9 @@ def test_an_account_that_changes_between_the_check_and_the_send_sends_nothing(ow
         page.wait_for_timeout(NOTHING_SENT_S * 1000)
         assert seen, 'the login never changed'
         assert answers == [403] and not [u for u in sends if u.endswith("/api/chat/completions")], (answers, sends)
+        comes_to_the_front(page)   # and no further try
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert answers == [403] and page.locator(OUTBOX_ITEM).count() == 0
         assert user_texts(owui, chat) == ["hi"]
         assert page.evaluate(STORED_TEXTS) == ["checked, then swapped"]
     finally:

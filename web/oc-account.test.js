@@ -108,7 +108,7 @@ async function waiting({ cookie = "A", expected = "A", source = origin, method =
   vm.runInNewContext(src, sandbox);
   const headers = { "x-oc-send": "1", authorization: "Bearer other", ...(cookie && { cookie }), ...(source && { origin: source }), ...(expected && { "x-oc-account": expected }) };
   const res = await sandbox.worker.fetch(new Request(origin + "/oc-push-state", { method, headers, ...(method === "POST" && { body: '{"chat_id":"c"}' }) }), {});
-  return { status: res.status, sent, paths };
+  return { status: res.status, why: res.headers.get("x-oc-refused"), sent, paths };
 }
 
 test("a waiting message is sent with the cookie its account was checked with, push on or off", async () => {
@@ -132,7 +132,15 @@ for (const [name, how] of Object.entries({
 })) {
   test("a waiting message is not sent: " + name, async () => {
     const r = await waiting(how);
-    assert.ok(r.status === 403 || r.status === 502, String(r.status));
+    assert.ok([401, 403, 502].includes(r.status), String(r.status));
     assert.deepEqual(r.sent, []);
   });
 }
+
+test("the page can tell why nothing was sent", async () => {
+  const is = async (how) => { const r = await waiting(how); return [r.status, r.why]; };
+  assert.deepEqual(await is({ cookie: "B" }), [403, "account"]);
+  assert.deepEqual(await is({ who: () => new Response(null, { status: 401 }) }), [401, null]);   // the login ran out
+  assert.deepEqual(await is({ who: () => new Response(null, { status: 503 }) }), [502, null]);
+  assert.deepEqual(await is({ who: () => Promise.reject(new TypeError("network")) }), [502, null]);
+});
