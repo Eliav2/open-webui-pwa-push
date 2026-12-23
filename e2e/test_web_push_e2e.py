@@ -35,7 +35,7 @@ import pytest
 # Runs only against a stack this machine started (stack.sh up); the unit job skips it.
 if not os.environ.get("WEB_PUSH_E2E"):
     pytest.skip("set WEB_PUSH_E2E=1 with e2e/stack.sh up", allow_module_level=True)
-from playwright.sync_api import Error as PlaywrightError, sync_playwright  # noqa: E402
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, sync_playwright  # noqa: E402
 
 OWUI = os.environ.get("E2E_OWUI", "http://127.0.0.1:18780")
 BASE = os.environ.get("E2E_BASE", "http://localhost:18787")   # the Worker
@@ -5256,21 +5256,32 @@ WORKER_SAID = """async () => ({decided: (window.ocPushSeen || []).map((d) => [d.
     focused: document.hasFocus(), visible: document.visibilityState})"""
 
 
+SHOWN_FOR = """([tag, n]) => (window.ocPushSeen || []).filter((d) => d.shown &&
+    (d.payload.channel_id ? 'channel-' + d.payload.channel_id : 'chat-' + d.payload.chat_id) === tag).length > n"""
+WAITED_FOR = collections.Counter()   # (page, tag) -> how many of its notifications wait_shown has returned
+
+
 def wait_shown(page, tag):
-    """Waits until a notification with this tag is showing; returns it."""
-    end = time.time() + PUSH_WAIT_MS / 1000
-    while time.time() < end:
-        found = [n for n in shown(page) if n["tag"] == tag]
-        if found:
-            return found[0]
-        time.sleep(STATE_POLL_S)
+    """Waits until the worker has shown the next notification with this tag; returns it. The list is asked for only then:
+    desktop Chrome drops a notification from its list when it is asked while that one is being shown (ELI-721)."""
+    try:
+        page.wait_for_function(SHOWN_FOR, arg=[tag, WAITED_FOR[page, tag]], timeout=PUSH_WAIT_MS, polling=STATE_POLL_S * 1000)
+        WAITED_FOR[page, tag] += 1
+        why = "shown by the worker, then missing from the list"
+    except PlaywrightTimeout:
+        why = "never shown by the worker"
+    told = time.time()
+    found = [n for n in shown(page) if n["tag"] == tag]
+    if found and why.startswith("shown"):
+        return found[0]
+    print(f"{why}; the wait for the worker ended at {told:.3f}, the list was asked for right after, answered by {time.time():.3f}")
     print("the worker's decisions here (none: it never got the push, or a sign-out mark stopped it):", json.dumps(page.evaluate(WORKER_SAID)))
     print(push_diagnostics(page))
     print("shown now:", json.dumps(shown(page)))
     for other in ALL_DEVICES:
         if other is not page:
             print("another device shows:", json.dumps(shown(other)), "| its subscription:", fingerprint(other.evaluate(ENDPOINT)))
-    raise AssertionError("no notification tagged " + tag)
+    raise AssertionError(f"no notification tagged {tag}: {why}")
 
 
 def channel_notes(page):
