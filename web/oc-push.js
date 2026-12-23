@@ -45,6 +45,23 @@
   // Whose the texts on this device are (drafts, messages waiting for the network): the account Open WebUI last confirmed on
   // this page. Not cookieUser, which an odd answer empties: only a sign-out, another account or a refused login ends it.
   let textUser = "";
+  let pageUser = "";   // the first account confirmed on this page: another one's login does not make this page's texts its own
+  let asking = null, answered = false;   // askTexts() on its way; Open WebUI has had an answer with this login
+  function confirmTexts(id) {
+    pageUser ||= id;
+    setTextUser(id === pageUser ? id : "");
+  }
+  const askTexts = () => asking ||= (async () => {
+    const before = identity();
+    try {
+      const user = await session();
+      if (current(before)) confirmTexts(user?.id || "");
+    } catch (error) {
+      if (error.status === UNAUTHORIZED && current(before)) setTextUser("");
+    } finally {
+      asking = null;
+    }
+  })();
   const PUSH_BLOCK = "oc-push-signed-out", LOGOUT_KEY = "ocPushLogout";
   async function revokePush() {
     store.set(LOGOUT_KEY, crypto.randomUUID());
@@ -184,7 +201,7 @@
     const before = identity();
     const cookie = !before.token;
     if (cookie && !PUSH) {   // the texts need the account with push off too
-      await session().then((user) => { if (current(before)) setTextUser(user?.id || ""); }, () => {});
+      await askTexts();
       return "no-token";
     }
     if (cookie) {
@@ -218,7 +235,7 @@
       }
       if (explicit && user.id !== cookieUser) throw new Error("Account changed; reload this page");
       cookieUser = user.id;
-      setTextUser(user.id);
+      confirmTexts(user.id);
     }
     // Open WebUI unregisters every service worker when it updates; this
     // registers ours again on the next page load.
@@ -1134,6 +1151,8 @@
     return running ||= (ranFor = store.get("token"), ensure())
     .catch((e) => "error:" + e.message).then((state) => {
       running = null;
+      // Refused at load, before Open WebUI had renewed the login (a phone that slept): it has had answers since.
+      if (answered && !store.get("token") && !textUser) askTexts();
       if (started !== generation) return "no-token";
       // The token changed while this run was on its way: the result is stale.
       const t = store.get("token");
@@ -1507,6 +1526,7 @@
   // keys from localStorage on each load.
   const DRAFT_COPY = "oc-draft:", LINE = "\n";
   const COMPLETIONS = "/api/chat/completions", SIGNOUT = "/api/v1/auths/signout";   // oc-sw.js SIGNOUT_PATH
+  const SIGNIN = /^\/api\/v1\/auths\/(signin|signup|ldap)$/;
   // The signed-in user: Open WebUI's token is a JWT whose payload has its id. 0.14.2+ keeps it in a cookie scripts cannot
   // read: there it is the account the server confirmed (textUser). "": not known, and nothing is kept, shown or sent.
   const tokenUser = () => {
@@ -1575,9 +1595,11 @@
     if (url.origin === location.origin && url.pathname === SIGNOUT) {
       invalidate();
       setTextUser("");
+      pageUser = "";
       draftKeys().forEach(dropKey);
       return revokePush().catch(() => {}).then(() => draftFetch.call(this, input, init));
     }
+    if (url.origin === location.origin && SIGNIN.test(url.pathname)) pageUser = "";   // Open WebUI signs in without a load
     if (url.origin === location.origin && url.pathname === COMPLETIONS && init?.body) {
       let chat = "";
       try { chat = JSON.parse(init.body).chat_id || ""; } catch (_) {}   // not JSON: not a send
@@ -1711,13 +1733,21 @@
   // the network did not answer (the worker's kept copy, or its "not saved" error).
   const GONE_CHAT = "gone";
   // Null too when the login is not (or no longer) the account whose texts these are: a 401 then says nothing about the chat.
-  const fromServer = async (chat) => (await session().catch(() => null))?.id !== tokenUser() ? null : fetch("/api/v1/chats/" + chat, {
-    headers: { ...authHeaders(), [OWN_READ]: OWN_FRESH },
-  }).then((r) => {
-    if (r.headers.has(KEPT_HEADER) || r.headers.has(NOT_SAVED_HEADER)) return null;
-    if (r.ok) return r.json();
-    return GONE_STATUS.has(r.status) ? GONE_CHAT : null;
-  }, () => null);
+  const fromServer = async (chat) => {
+    const user = (await session().catch(() => null))?.id;
+    if (!user) return null;
+    if (user !== tokenUser()) {
+      if (!store.get("token")) confirmTexts(user);   // another account is signed in now: this page's texts are not its
+      return null;
+    }
+    return fetch("/api/v1/chats/" + chat, {
+      headers: { ...authHeaders(), [OWN_READ]: OWN_FRESH },
+    }).then((r) => {
+      if (r.headers.has(KEPT_HEADER) || r.headers.has(NOT_SAVED_HEADER)) return null;
+      if (r.ok) return r.json();
+      return GONE_STATUS.has(r.status) ? GONE_CHAT : null;
+    }, () => null);
+  };
   const kept = (chat) => fetch("/api/v1/chats/" + chat, {
     headers: { ...authHeaders(), [OWN_READ]: OWN_KEPT },
   }).then((r) => (r.ok ? r.json() : null), () => null);
@@ -1782,7 +1812,7 @@
   // send failed and reloaded the page again, about once a second (ELI-586).
   let stale = "";            // a chat whose page shows a send that never reached the server
   let held = "";             // a chat whose outbox's own send failed on this load: no more tries on it
-  let sending = null;        // the outbox's own send on its way: {chat, text, done}
+  let sending = null;        // the outbox's own send on its way: {user, chat, text, done}
   const sendBody = (init) => { try { return typeof init?.body === TEXT ? JSON.parse(init.body) : null; } catch (_) { return null; } };
   async function sendFailed(body) {
     const chat = body?.chat_id, msg = body?.user_message;
@@ -1799,16 +1829,35 @@
       notice(QUEUED_LIE_FI);
     } catch (_) {}
   }
+  // The outbox's own send goes for the account that wrote it, or not at all. With the cookie the Worker checks the account
+  // and sends, with the one cookie the request came with (index.js boundSend): a check here could be overtaken by another
+  // tab's sign-in. With a token, the one this send carries is read now.
+  const BOUND_SEND = "/oc-push-state";
+  function sendBound(init) {
+    if (store.get("token")) {
+      return tokenUser() === sending.user ? null : Promise.resolve(new Response(null, { status: FORBIDDEN }));
+    }
+    return outboxFetch.call(window, BOUND_SEND, {
+      method: POST, credentials: "same-origin", cache: "no-store", redirect: "error", signal: init?.signal, body: init.body,
+      headers: { "Content-Type": "application/json", "x-oc-account": sending.user, "x-oc-send": "1" },
+    });
+  }
   const outboxFetch = window.fetch;
   window.fetch = function (input, init) {
     const req = input instanceof Request ? input : null;
     const url = new URL(req ? req.url : String(input), location.href);
-    const p = outboxFetch.call(this, input, init);
+    const isSend = url.origin === location.origin && (init?.method || req?.method || GET).toUpperCase() === POST && url.pathname === COMPLETIONS;
+    const body = isSend ? sendBody(init) : null;
+    const own = !!sending && body?.chat_id === sending.chat;
+    const p = (own && sendBound(init)) || outboxFetch.call(this, input, init);
     if (url.origin !== location.origin) return p;
-    if ((init?.method || req?.method || GET).toUpperCase() === POST && url.pathname === COMPLETIONS) {
-      const body = sendBody(init);
+    if (isSend) {
       return p.then((res) => {
-        if (sending && body?.chat_id === sending.chat && same(body?.user_message?.content, sending.text)) sending.done(res.ok);
+        if (own && !res.ok) {   // the page shows a send that failed; what waits is still there
+          stale = held = window.ocOutboxHeld = body.chat_id;
+          if (res.status === FORBIDDEN && !store.get("token")) askTexts();
+        }
+        if (sending && body?.chat_id === sending.chat && (!res.ok || same(body?.user_message?.content, sending.text))) sending.done(res.ok);
         return res;
       }, (err) => {
         if (sending && body?.chat_id === sending.chat) sending.done(false);
@@ -1816,7 +1865,14 @@
         throw err;
       });
     }
-    p.then((res) => { if (res.ok && waitingHere > 0) flush(); }, () => {});
+    p.then((res) => {
+      if (!res.ok) return;
+      if (url.pathname.startsWith("/api/v1/") && !new Headers(init?.headers).has(OWN_READ)) {
+        answered = true;
+        if (!running && !store.get("token") && !textUser && !pageUser) askTexts();
+      }
+      if (waitingHere > 0) flush();
+    }, () => {});
     return p;
   };
 
@@ -1857,7 +1913,7 @@
     if (!box || boxText(box) || text.length > FLUSH_TEXT_LIMIT) return;   // the person is writing: next time
     if (!fillBox(box, text)) return;
     if (!same(boxText(box), text)) { clearBox(box); return; }
-    const sent = new Promise((ok) => { sending = { chat, text, done: ok }; });
+    const sent = new Promise((ok) => { sending = { user: list[0].user, chat, text, done: ok }; });
     // After Open WebUI has read the box (its own update runs on the next frame).
     await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
     document.getElementById(SEND_BUTTON)?.click();

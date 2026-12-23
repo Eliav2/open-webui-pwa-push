@@ -1,6 +1,6 @@
 // Web Push for an Open WebUI behind Cloudflare (README.md).
 // Bind this Worker to three routes of your Open WebUI hostname:
-//   <host>/oc-push-state   principal-bound settings for cookie sessions
+//   <host>/oc-push-state   principal-bound settings and sends for cookie sessions
 //   <host>/oc-sw.js          the service worker, served by the Worker
 //   <host>/static/loader.js  Open WebUI's own loader.js with the page script appended
 // Open WebUI loads /static/loader.js on every page, so no HTML is rewritten,
@@ -14,6 +14,7 @@ const JS = { "content-type": "text/javascript; charset=utf-8", "cache-control": 
 const STATE = "/oc-push-state", POST = "POST", GET = "GET", DENIED = 403, BAD_GATEWAY = 502;
 const OBJECT = "object";
 const ACCOUNT = "x-oc-account", COOKIE = "cookie", SETTINGS = "/api/v1/users/user/settings";
+const SEND = "x-oc-send", COMPLETIONS = "/api/chat/completions";
 
 // Both subrequests use the exact same incoming Cookie snapshot. Never forward
 // caller-selected authorization, paths, redirects, or unrelated settings.
@@ -55,10 +56,29 @@ async function pushState(req, env, url) {
   }
 }
 
+// A message that waited on a device (ELI-713), for the account that wrote it and no other. The cookie is the browser's, not
+// the tab's: between a check made by the page and its send another account can sign in. Here both go with the one Cookie
+// this request came with, so the account checked is the account that sends. No answer to the check: nothing is sent.
+async function boundSend(req, url) {
+  const account = req.headers.get(ACCOUNT), cookie = req.headers.get(COOKIE), origin = req.headers.get("origin");
+  const deny = () => new Response(null, { status: DENIED });
+  if (!account || !cookie || req.method !== POST || origin !== url.origin) return deny();
+  const headers = { cookie, "content-type": "application/json" };
+  try {
+    const who = await fetch(new URL("/api/v1/auths/", url.origin), { headers, redirect: "manual", cache: "no-store" });
+    if (!who.ok || (await who.json())?.id !== account) return deny();
+    return await fetch(new URL(COMPLETIONS, url.origin), {
+      method: POST, headers: { ...headers, origin }, body: await req.text(), redirect: "manual", cache: "no-store",
+    });
+  } catch {
+    return new Response(null, { status: BAD_GATEWAY });
+  }
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (url.pathname === STATE) return pushState(req, env, url);
+    if (url.pathname === STATE) return req.headers.has(SEND) ? boundSend(req, url) : pushState(req, env, url);
     if (url.pathname === "/oc-sw.js") {
       // OFFLINE = "1" turns on offline open (README.md); unset, it is off.
       // CHAT_CACHE = "1" (with OFFLINE on) opens a chat opened before from its kept copy; unset, off.
