@@ -87,7 +87,7 @@ function page(state, legacy = null, opts = {}) {
     },
     history: { state: null, pushState() {}, replaceState() {} },
     location: { pathname: "/", search: "", hash: "", origin: "https://chat.example", href: "https://chat.example/" },
-    fetch, caches: { has: async () => false, open: async name => name === "oc-push-signed-out" ? { keys: async () => [...markers], put: async k => markers.add(k), delete: async k => markers.delete(k) } : ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
+    fetch, caches: { has: async (name) => !!opts.switchedOff && name === "oc-switched-off", open: async name => name === "oc-push-signed-out" ? { keys: async () => [...markers], put: async k => markers.add(k), delete: async k => markers.delete(k) } : ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
     MutationObserver: class { observe() {} disconnect() {} },
     WebSocket: class {}, addEventListener() {},
     setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); return t; }, clearTimeout,
@@ -311,8 +311,8 @@ test("a device that was on before the wish was kept is wanted from its next chat
   assert.equal(p.sandbox.localStorage.getItem("ocPushWanted"), "u1");
 });
 
-test("not made again: never turned on, another account's wish, the browser's permission taken back", async () => {
-  for (const opts of [{}, {wanted:"u2"}, {wanted:"u1", permission:"denied"}, {wanted:"u1", permission:"default"}]) {
+test("not made again: never turned on, another account's wish, the browser's permission taken back, OFFLINE switched off", async () => {
+  for (const opts of [{}, {wanted:"u2"}, {wanted:"u1", permission:"denied"}, {wanted:"u1", permission:"default"}, {wanted:"u1", switchedOff:true}]) {
     const p = page({subscriptions:"[]"}, null, {cookie:true, empty:true, ...opts});
     await p.sandbox.ocPushReady;
     await settle();

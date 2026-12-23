@@ -48,3 +48,12 @@ self.addEventListener("message", (e) => {
   // A waiting worker asked to skip waiting again: does it take over with the page still open?
   if (e.data && e.data.type === "oc-e2e-skip") e.waitUntil(self.skipWaiting());
 });
+// A test makes this worker miss its own first skipWaiting, as Chrome sometimes does (ELI-382): a cache of that name.
+const OC_E2E_MISS_SKIP = "oc-e2e-miss-skip";
+const ocE2eSkip = self.skipWaiting.bind(self);
+let ocE2eInstalled = false;
+self.addEventListener("install", (e) => e.waitUntil(caches.has(OC_E2E_MISS_SKIP).then((miss) => {
+  ocE2eInstalled = true;
+  return miss ? undefined : ocE2eSkip();
+})));
+self.skipWaiting = () => (ocE2eInstalled ? ocE2eSkip() : Promise.resolve());

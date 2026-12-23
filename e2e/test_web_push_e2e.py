@@ -3179,6 +3179,72 @@ def test_the_kill_switch_drops_the_caches_and_stops_serving(owui, pw):
         worker_offline("1")
 
 
+def turned_off(page):
+    """The Worker's OFFLINE turned to "0" and the browser told to look: the new worker is active, nothing waits."""
+    worker_offline("0")
+    page.evaluate("() => navigator.serviceWorker.getRegistration('/').then((r) => r.update())")
+    settled(page, """() => navigator.serviceWorker.getRegistration('/').then((r) =>
+        r.active && r.active.state === 'activated' && !r.waiting && !r.installing)""")
+
+
+@needs_offline
+def test_the_kill_switch_works_when_the_browser_misses_the_first_take_over(owui, pw):
+    """ELI-382: Chrome sometimes misses the new worker's skipWaiting and leaves it waiting with nothing holding the old one.
+    Forced here. The page asks again once it is installed: the switch works with the page open."""
+    chat, _ = new_chat(owui, "stub", "Chat Kill Missed " + uuid.uuid4().hex[:6])
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        warm_kept(page, chat)
+        page.evaluate("() => caches.open('oc-e2e-miss-skip').then(() => true)")
+        turned_off(page)
+        page.reload()
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        settled(page, NO_OFFLINE_CACHES)
+    finally:
+        ctx.close()
+        worker_offline("1")
+
+
+@needs_offline
+def test_after_the_kill_switch_nothing_starts_by_itself(owui, pw):
+    """The switch thrown with a message waiting and notifications on: the message is not sent on any event, stays on the device
+    and shows with Send, which sends it, once; no cache comes back; the push address stays as it is, and one that goes missing
+    is not made again by itself."""
+    chat, _ = new_chat(owui, "stub", "Chat Kill Quiet " + uuid.uuid4().hex[:6])
+    ctx, page, endpoint = notified_device(pw, owui)
+    try:
+        warm_kept(page, chat)
+        with sends_go(ctx, lambda r: r.abort(SEND_FAILED_ON_NETWORK)):
+            queued_offline(ctx, page, chat, "waiting at the switch")
+            page.goto("about:blank")   # closed before the network is back
+            ctx.set_offline(False)
+            page.goto(BASE + "/")
+            page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+            turned_off(page)
+        with sends_go(ctx, lambda r: r.fallback()) as tries:
+            page.goto(f"{BASE}/c/{chat}")
+            item = page.locator(OUTBOX_ITEM)
+            item.first.wait_for(timeout=WAIT_MS)
+            comes_to_the_front(page)
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert tries == [] and user_texts(owui, chat) == ["hi"]
+            assert page.evaluate(OUTBOX_LINE) == "Not sent yet"
+            settled(page, NO_OFFLINE_CACHES)
+            assert page.evaluate(ENDPOINT) == endpoint and device_on(page)
+            item.get_by_role("button", name="Send").click()
+            wait_user_texts_pumped(page, owui, chat, ["hi", "waiting at the switch"])
+            settled_none_sent(page, owui, chat, ["hi", "waiting at the switch"])
+        page.evaluate("async () => (await (await navigator.serviceWorker.getRegistration('/')).pushManager.getSubscription()).unsubscribe()")
+        page.goto(BASE + "/")
+        assert ready(page) == "needs-enable"
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert page.evaluate(ENDPOINT) is None
+    finally:
+        ctx.close()
+        worker_offline("1")
+
+
 # --- Offline open, every case gets the app's own screen: no page kept to open, the
 # notifications offer offline, a chat with no copy on this device.
 
@@ -3620,6 +3686,11 @@ def until(page, what, fn):
         page.wait_for_timeout(100)
 
 
+def wait_user_texts_pumped(page, token, chat, want):
+    """wait_user_texts for a test that answers the send itself: its sleep would hold that answer up."""
+    until(page, f"server user messages are not {want}", lambda: user_texts(token, chat) == want)
+
+
 def comes_to_the_front(page):
     page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
 
@@ -3685,7 +3756,7 @@ def test_a_send_the_server_took_without_an_answer_is_never_sent_twice(owui, pw):
                     warm(page, chat)
                     send(page, "answer lost")
                 # Not wait_user_texts: its sleep would hold up this test's own answer to the send.
-                until(page, "the send never reached the server", lambda: user_texts(owui, chat) == ["hi", "answer lost"])
+                wait_user_texts_pumped(page, owui, chat, ["hi", "answer lost"])
                 page.wait_for_timeout(NOTHING_SENT_S * 1000)
                 comes_to_the_front(page)
                 settled_none_sent(page, owui, chat, ["hi", "answer lost"])

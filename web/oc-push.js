@@ -62,6 +62,7 @@
       asking = null;
     }
   })();
+  const switchedOff = () => caches.has("oc-switched-off").catch(() => false);   // oc-sw.js SWITCHED_OFF
   const PUSH_BLOCK = "oc-push-signed-out", LOGOUT_KEY = "ocPushLogout";
   // The account that turned notifications on here. While it is signed in and the browser still allows them, an address that
   // went missing is made again without a tap (ELI-713). Emptied by a sign-out, another account, and the person's own switch,
@@ -267,7 +268,8 @@
     const markers = await block.keys();
     // Permission alone isn't consent: only an account that turned them on here gets its device back.
     if (cookie && !explicit) {
-      if (store.get(WANTED) !== user) {
+      const wanted = store.get(WANTED) === user;
+      if (!wanted || await switchedOff()) {   // offline mode off: nothing registers by itself
         if (!sub || markers.length) offer();
         return NEEDS_ENABLE;
       }
@@ -1251,11 +1253,23 @@
   }
   addEventListener("popstate", () => navigated());
 
+  // A new worker that is installed takes over: it asked for that itself on install, and Chrome sometimes misses it (oc-sw.js
+  // TAKE_OVER). Asked again on each real event: installed, a load, the app to the front.
+  const TAKE_OVER = "oc-take-over", INSTALLED = "installed";
+  const takeOver = (worker) => { if (worker?.state === INSTALLED) worker.postMessage({ type: TAKE_OVER }); };
+  function watchWorker(reg) {
+    const follow = (worker) => worker?.addEventListener?.("statechange", () => takeOver(worker));
+    takeOver(reg.waiting);
+    follow(reg.installing);
+    reg.addEventListener?.("updatefound", () => follow(reg.installing));
+  }
+  navigator.serviceWorker?.getRegistration?.("/").then((r) => r && watchWorker(r)).catch(() => {});
+
   // An app left open in the background picks up a new service worker when it
   // comes back to the front (install, skipWaiting, claim), without a reload.
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== VISIBLE) return;
-    navigator.serviceWorker.getRegistration("/").then((r) => r && r.update()).catch(() => {});
+    navigator.serviceWorker.getRegistration("/").then((r) => { takeOver(r?.waiting); return r && r.update(); }).catch(() => {});
     const id = chatIdNow();
     seenHere().catch(() => {});
     // Mutes may have changed on another device.
@@ -1901,7 +1915,7 @@
       notice(QUEUED_LIE_FI);
       return;
     }
-    if ((body.files || msg.files || []).length) return;
+    if ((body.files || msg.files || []).length || !(await readOfflineOn())) return;
     try {
       await add(chat, msg.content, body.parent_id ?? msg.parentId ?? null, msg.models || [body.model].filter(Boolean), document.title,
         Date.now(), [msg.id].filter(Boolean));
@@ -2002,6 +2016,12 @@
   const claim = () => claiming ||= claimUnowned().catch(() => {}).finally(() => { claiming = null; });
 
   // Going out, for the chat on screen.
+  // OFFLINE turned off (the worker's mark): nothing is kept, sent or registered by itself any more. What waits
+  // is still shown, and goes on the person's own Send.
+  let offlineOn = true;
+  const tapped = new Set();   // entries the person sent with offline mode off
+  const readOfflineOn = async () => { offlineOn = !(await switchedOff()); return offlineOn; };
+  const goes = (x) => x.auto && (offlineOn || tapped.has(x.uuid));
   let waitingHere = 0, flushing = false;
   async function flush() {
     const chat = chatIdNow();
@@ -2018,7 +2038,8 @@
   }
   async function flushChat(chat) {
     // One with a reason was refused: it stays for the person (Edit, Copy, Delete).
-    let list = (await outbox(chat)).filter((x) => x.auto && !x.reason);
+    await readOfflineOn();
+    let list = (await outbox(chat)).filter((x) => goes(x) && !x.reason);
     if (!list.length || chatIdNow() !== chat) return;
     const server = await fromServer(chat);
     unread = server ? "" : chat;
@@ -2092,7 +2113,7 @@
     const foot = document.createElement("div");
     foot.style.cssText = "display:flex;gap:10px;align-items:center;margin-top:4px;font-size:12px;opacity:.7";
     const state = document.createElement("span");
-    state.textContent = x.reason || (x.auto ? waitsFor(x) : OLDER);
+    state.textContent = x.reason || (goes(x) ? waitsFor(x) : OLDER);
     state.setAttribute("role", "status");
     const btn = (text, fn) => {
       const k = document.createElement("button");
@@ -2102,8 +2123,9 @@
       k.onclick = fn;
       return k;
     };
-    if (!x.auto) {
+    if (!goes(x)) {
       foot.append(btn("Send", async () => {
+        tapped.add(x.uuid);
         await keep({ ...x, auto: true, reason: "" });
         again();
       }));
@@ -2127,6 +2149,7 @@
   }
   async function drawOutbox() {
     await outboxReady;
+    await readOfflineOn();
     const here = chatIdNow();
     const all = await outbox().catch(() => []);
     const list = all.filter((x) => x.chat === here);
@@ -2185,7 +2208,7 @@
     } else {
       p.href = "/c/" + first.chat;   // a same-origin link: SvelteKit opens it without a load
       p.onclick = null;
-      p.textContent = first.reason || !first.auto ? `${words} not sent in ${title}` : `${words} waiting in ${title}`;
+      p.textContent = first.reason || !goes(first) ? `${words} not sent in ${title}` : `${words} waiting in ${title}`;
     }
     if (!p.isConnected) document.body.appendChild(p);
   }

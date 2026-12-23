@@ -253,6 +253,7 @@ With `OFFLINE` on, the message box stays open with no network. A message you sen
 - Messages waiting in a chat that is not open: a pill says how many wait and where, and opens that chat.
 - Messages an earlier version left on the device are never sent by themselves: they show in their chat with Send, Edit, Copy and Delete. Those it kept without an account (Open WebUI 0.14.2 and later) show only to the owner of their chat, and only if no other account wrote in it; otherwise they stay on the device, hidden.
 - Not kept offline: a new chat (it has no address yet), a chat not saved on this device, and a message with files. Each says so, and your text stays in the box.
+- With `OFFLINE` turned off again, nothing is sent, kept or registered by itself from a device's next open on. What still waited stays on the device and shows with Send. Notifications that are on stay on.
 - A browser that can't keep anything (private mode, no storage) sends as Open WebUI does, and the offline pill says the send will fail.
 
 ### Network-first chat open
