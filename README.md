@@ -40,7 +40,7 @@ Open WebUI loads `/static/loader.js` on every page (the file is empty in a stock
 
 ## Requirements
 
-- **Open WebUI 0.13.0 to 0.13.5.** The menu items, the bell and the notification's Reply use Open WebUI 0.13's pages and API; `e2e/` checks them against 0.13.5. A different version may draw its menus differently: then our items are left out and the browser console says so once; the rest keeps working.
+- **Open WebUI 0.13.0 to 0.14.3.** The menu items, the bell and the notification's Reply use Open WebUI's own pages and API; `e2e/` checks them against 0.14.3. A different version may draw its menus differently: then our items are left out and the browser console says so once; the rest keeps working.
   The Event function also accepts the event names Open WebUI 0.14.0 gave them, `chat.response_completed` and `channel.message_posted`, so it keeps notifying across that upgrade; the notification's `kind` stays `chat.finished` / `channel.message`.
 - **HTTPS.** Browsers allow service workers only on HTTPS (or `localhost`).
 - **A proxy at the root of the Open WebUI hostname** where you can serve two paths, `/oc-sw.js` and `/static/loader.js`: the [Cloudflare Worker](#serve-the-scripts-with-a-cloudflare-worker) in this repo, or [nginx](#serve-the-scripts-with-nginx). Open WebUI served under a sub-path (`example.com/openwebui/`) is not supported.
@@ -363,7 +363,7 @@ Each part is separate:
 
 - `tests/` (pytest): the function's payload (never the reply or the message text), which events are sent (chat replies, channel messages), and a real encrypted send to a local push service. `uv run --with-requirements requirements-dev.txt pytest -q tests`
 - `web/*.test.js`, `examples/cloudflare-worker/*.test.js` (`node --test`): the service worker, the page script and the Worker, in sandboxes.
-- `e2e/`: Google Chrome against the real push service (FCM), the Worker example under `wrangler dev` and a throwaway Open WebUI 0.13.5 (`OWUI_IMAGE` sets another). CI runs it on every pull request (the `e2e` job, a GitHub-hosted runner). It needs Google Chrome (Chromium has no push service), Docker, `bunx` and outbound internet, and an `openclaw_pipe.py` build for the OpenClaw case ([the Pipe repo](https://github.com/Eliav2/openclaw-openwebui-integration)):
+- `e2e/`: Google Chrome against the real push service (FCM), the Worker example under `wrangler dev` and a throwaway Open WebUI 0.14.3 (`OWUI_IMAGE` sets another). CI runs it on every pull request (the `e2e` job, a GitHub-hosted runner). It needs Google Chrome (Chromium has no push service), Docker, `bunx` and outbound internet, and an `openclaw_pipe.py` build for the OpenClaw case ([the Pipe repo](https://github.com/Eliav2/openclaw-openwebui-integration)):
 
   ```bash
   e2e/stack.sh up /tmp/web-push-e2e openclaw_pipe.py

@@ -3265,7 +3265,7 @@ def look_for_new_worker(page):
 
 # The build live before ELI-713's repair: a device that has it gets the new page script with the old worker, and a page
 # that has the new script can meet the old Cloudflare Worker (a rollback).
-BUILD_BEFORE = "5e3a00b"
+BUILD_BEFORE = "b22423d"
 BUILD_FILES = {"web/oc-sw.js": "worker/web/oc-sw.js", "web/oc-push.js": "worker/web/oc-push.js",
                "examples/cloudflare-worker/src/index.js": "worker/src/index.js"}
 
@@ -3937,7 +3937,7 @@ def test_a_message_sent_while_a_waiting_one_is_on_its_way_keeps_its_own_fate(owu
                 held[0].abort(SEND_FAILED_ON_NETWORK)
                 page.wait_for_timeout(NOTHING_SENT_S * 1000)
                 assert texts() == ["first", "second"] and user_texts(owui, chat) == ["hi"]
-                want = ["hi", "first\n\nsecond"]
+                want = ["hi", "first\nsecond"]   # one message; user_texts() leaves the blank line between them out
                 comes_to_the_front(page)
             else:
                 held[0].fallback()
@@ -4042,7 +4042,7 @@ def test_a_refused_message_says_why_and_is_not_tried_again(owui, pw):
         item = page.locator(OUTBOX_ITEM)
         assert item.get_by_role("button").all_inner_texts() == ["Edit", "Copy", "Delete"]
         item.get_by_role("button", name="Copy").click()
-        page.wait_for_function("(t) => navigator.clipboard.readText().then((x) => x === t)", arg=text, timeout=WAIT_MS)
+        settled(page, "(t) => navigator.clipboard.readText().then((x) => x === t)", text)
     try:
         no = lambda r: r.fulfill(status=400, content_type="application/json", body=json.dumps({"detail": "Too long"}))
         with sends_go(ctx, no) as tries:
@@ -4214,29 +4214,35 @@ def test_messages_from_before_wait_for_the_person_and_unowned_ones_are_not_shown
 
 
 @needs_offline
-@pytest.mark.parametrize("auto", [False, True], ids=["by_hand", "by_itself"])
-def test_a_waiting_message_goes_once_when_open_webui_put_its_fetch_over_ours(owui, pw, auto):
+@pytest.mark.skipif(not os.environ.get("E2E_RUN"), reason="set E2E_RUN=<run_dir> (stack.sh up) to turn the Worker's switch")
+@pytest.mark.parametrize("how", ["by_itself", "by_hand", "by_hand_with_offline_off"])
+def test_a_waiting_message_goes_once_when_open_webui_put_its_fetch_over_ours(owui, pw, how):
     """ELI-713: this script came while Open WebUI renewed its login, and Open WebUI's fetch went over ours. The message that
-    waits goes, once, and is no longer kept on the device."""
+    waits goes once, as the outbox's own send (bound to its account), and is no longer kept on the device."""
     chat, _ = new_chat(owui, "stub", "Chat Over Ours " + uuid.uuid4().hex[:6])
     me = api("/api/v1/auths/", token=owui)["id"]
     ctx = chrome(pw)
     page = sign_in(ctx, owui)
     try:
         warm(page, chat)
-        page.evaluate(WAITING_ENTRY, [me, chat, "a waiting one", auto])
+        page.evaluate(WAITING_ENTRY, [me, chat, "a waiting one", how == "by_itself"])
+        if how == "by_hand_with_offline_off":
+            page = turned_off(ctx, page, False)
         past_this_script.leave(page)
-        past_this_script.load(ctx, page, f"{BASE}/c/{chat}")
-        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        if not auto:
-            page.locator(OUTBOX_ITEM).get_by_role("button", name="Send").click()
-        wait_user_texts(owui, chat, ["hi", "a waiting one"])
-        page.wait_for_function(f"() => ({STORED_TEXTS})().then((l) => l.length === 0)", timeout=WAIT_MS)
-        page.reload()
-        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
-        settled_none_sent(page, owui, chat, ["hi", "a waiting one"])
+        with sends_go(ctx, lambda r: r.fallback()) as tries:
+            past_this_script.load(ctx, page, f"{BASE}/c/{chat}")
+            page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+            if how != "by_itself":
+                page.locator(OUTBOX_ITEM).get_by_role("button", name="Send").click()
+            wait_user_texts_pumped(page, owui, chat, ["hi", "a waiting one"])
+            settled_none_sent(page, owui, chat, ["hi", "a waiting one"])
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)
+            assert user_texts(owui, chat) == ["hi", "a waiting one"]
+            assert len(tries) == 1 and tries[0].endswith(SENDS[1]), tries
     finally:
         ctx.close()
+        if how == "by_hand_with_offline_off":
+            worker_offline("1")
 
 
 STORED_OWNERS = """() => new Promise((ok, no) => { const r = indexedDB.open('oc-outbox', 1); r.onerror = () => no(r.error);
@@ -4410,6 +4416,32 @@ def test_a_waiting_message_is_never_shown_to_or_sent_by_another_account(owui, pw
         page.goto(f"{BASE}/c/{chat}")
         wait_user_texts(owui, chat, ["hi", "only for the first account"])
         settled_none_sent(page, owui, chat, ["hi", "only for the first account"])
+    finally:
+        ctx.close()
+
+
+@needs_offline
+def test_another_account_signs_in_on_the_open_page_and_sees_nothing_that_waits(owui, pw):
+    """ELI-713: Open WebUI signs in without a load. From the sign-in on, a message waiting for the account before is not shown
+    or pointed at in that page; it stays on the device for its own account."""
+    chat, _ = new_chat(owui, "stub", "Chat Same Page " + uuid.uuid4().hex[:6])
+    me = api("/api/v1/auths/", token=owui)["id"]
+    b_token, _ = plain_account()
+    cred = SIGNED_IN[b_token]["cred"]
+    ctx = chrome(pw)
+    page = sign_in(ctx, owui)
+    try:
+        warm(page, chat)
+        page.evaluate(WAITING_ENTRY, [me, chat, "for the one before", False])
+        page.reload()
+        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+        before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
+        assert page.evaluate(SIGN_IN_AGAIN, {k: cred[k] for k in ("email", "password")}) == 200
+        gone = "() => !document.querySelector('#oc-outbox .oc-outbox-item') && !document.querySelector('#oc-outbox-elsewhere')"
+        settled(page, gone)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert page.evaluate(gone)
+        assert page.evaluate(STORED_OWNERS) == [["for the one before", me]] and user_texts(owui, chat) == ["hi"]
     finally:
         ctx.close()
 
@@ -4863,8 +4895,7 @@ def test_channel_messages_push_the_other_members_with_no_text_and_open_the_chann
     # channel closes its notification.
     b_page.goto(f"{BASE}/channels/{group}")
     b_page.bring_to_front()
-    b_page.wait_for_function("async () => !(await (await navigator.serviceWorker.ready).getNotifications({tag: 'channel-%s'})).length" % group,
-                             timeout=WAIT_MS)
+    settled(b_page, "async () => !(await (await navigator.serviceWorker.ready).getNotifications({tag: 'channel-%s'})).length" % group)
     in_channel_rooms(b_page, bea)
     before = channel_decisions(b_page)   # the tab's log keeps the earlier ones (DECISIONS)
     post(owui, group, "while it is open")
