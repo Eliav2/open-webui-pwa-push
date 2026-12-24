@@ -25,6 +25,8 @@ function page(state, legacy = null, opts = {}) {
   if (opts.dismissed) local.set("ocPushOffer", "dismissed");
   if (opts.previous) local.set("ocPushUser", opts.previous);
   if (opts.wanted) local.set("ocPushWanted", opts.wanted);
+  if (opts.never) local.delete("ocPushDevice");
+  for (const [k, v] of opts.local || []) local.set(k, v);   // what an earlier load() left on the device
   const writes = [], unsubscribed = [], refused = [];
   let user = "u1", reads = 0, checks = 0;
   async function stateRead() {
@@ -101,21 +103,33 @@ function page(state, legacy = null, opts = {}) {
     URL, URLSearchParams, Headers, Request: class {}, Response, crypto: globalThis.crypto, TextEncoder,
     atob, queueMicrotask, console,
   };
-  const box = element();
+  const box = element(), shown = new Map();
   let bell;
   if (opts.cookie) {
     sandbox.location.pathname = "/c/12345678";
     sandbox.Notification.permission = opts.permission || "granted";
     box.getClientRects = () => [{}];
     box.insertBefore = (b) => { bell = box.firstElementChild = b; b.remove = () => { bell = null; }; b.parentElement = box; };
-    sandbox.document.getElementById = (id) => id === "oc-push-bell" ? bell : null;
+    sandbox.document.getElementById = (id) => id === "oc-push-bell" ? bell : shown.get(id) || null;
+    sandbox.document.body.appendChild = (c) => { shown.set(c.id, c); c.remove = () => { shown.delete(c.id); }; return c; };
     sandbox.document.querySelector = (sel) => sel.startsWith("nav ") ? box : null;
-    sandbox.document.createElement = () => ({...element(), firstChild: element(), querySelector: element});
+    sandbox.document.createElement = () => {
+      const parts = { svg: element(), span: element() };
+      const made = {...element(), firstChild: parts.svg, querySelector: (sel) => parts[sel] || element(), offsetWidth: 0, offsetHeight: 0};
+      made.append = (t) => { made.textContent = (made.textContent || "") + t; };
+      made.appendChild = (c) => { made.children.push(c); return c; };
+      return made;
+    };
+    sandbox.getComputedStyle = () => ({ direction: "ltr" });
+    sandbox.requestAnimationFrame = () => {};
+    Object.assign(sandbox, { innerWidth: 400, innerHeight: 800, removeEventListener() {} });
+    sandbox.document.documentElement.classList = { contains: () => false };
+    box.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, bottom: 0 });
   }
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", VAPID).replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
-  return { sandbox, markers, refused, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, writes, unsubscribed, get subscribes() { return subscribes; }, get checks() { return checks; } };
+  return { sandbox, markers, refused, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, shown, local, writes, unsubscribed, get subscribes() { return subscribes; }, get checks() { return checks; } };
 }
 
 const saved = (writes) => JSON.parse(writes.at(-1)?.subscriptions || "[]").map((s) => s.endpoint);
@@ -337,8 +351,7 @@ test("on here and on the server: nothing is written", async () => {
 test("a device that was on before the wish was kept is wanted from its next chat on", async () => {
   const p = page({subscriptions: JSON.stringify([{endpoint:OLD}])}, null, {cookie:true});
   assert.equal(await p.sandbox.ocPushReady, "needs-enable");
-  await settle();
-  assert.equal(p.sandbox.localStorage.getItem("ocPushWanted"), "u1");
+  await until("wanted", () => p.sandbox.localStorage.getItem("ocPushWanted") === "u1");
 });
 
 test("not made again: never turned on, another account's wish, the browser's permission taken back, OFFLINE switched off", async () => {
@@ -461,3 +474,96 @@ for (const empty of [false, true]) {
     assert.equal(p.markers.size, 0);
   });
 }
+
+// --- Off on this device: what the page shows (ELI-713). A load after a load keeps what the device kept (localStorage).
+const BAR = "oc-push-offer", MENU = "oc-push-mute-menu";
+const LISTED = {subscriptions: JSON.stringify([{endpoint:OLD}])}, ELSEWHERE = {subscriptions: JSON.stringify([{endpoint:"https://fcm.example/send/pc"}])};
+const NONE = {subscriptions:"[]"};
+async function load(state, opts = {}, before = null) {
+  const p = page(state, null, {cookie:true, ...opts, local: [...(before?.local || []), ...Object.entries(opts.set || {})]});
+  await p.sandbox.ocPushReady;
+  await until("the bell: drawn after this device was looked up and offered, if it is", () => p.bell);
+  p.bar = () => p.shown.get(BAR) || null;
+  p.close = () => p.bar().children.at(-1).onclick();
+  p.tap = async () => { p.bell.getBoundingClientRect = () => ({left:0, right:0, top:0, bottom:0}); await p.bell.onclick({stopPropagation() {}}); };
+  p.says = () => [p.bell.dataset.off, p.bell.querySelector("span").textContent, p.bell.title, p.bell.querySelector("svg").innerHTML.includes("M3.5 3.5l17 17")];
+  return p;
+}
+const ON = ["", "", "Notifications on", false], OFF = ["off", "Off", "Notifications are off on this device", false];
+const BLOCKED = ["blocked", "Off", "Notifications are blocked on this device", false];
+
+test("closed with ×, then the address is lost: offered again; closed on that loss it stays closed, the next loss is a new one", async () => {
+  for (const lost of [{empty:true}, {}]) {   // the browser has none, or still holds the dead one
+    const on = await load(LISTED, {set: {ocPushOffer:"dismissed", ocPushOfferAgain:"dismissed"}});
+    assert.equal(on.bar(), null);
+    assert.deepEqual(on.says(), ON);
+    const first = await load(NONE, {...lost, set: {ocPushWanted:""}}, on);
+    assert.ok(first.bar(), "a loss is a new reason");
+    first.close();
+    const again = await load(NONE, lost, first);
+    assert.equal(again.bar(), null, "closed on this loss");
+    assert.deepEqual(again.says(), OFF);
+    await again.tap();
+    await until("on", () => again.bell.dataset.off === "");
+    assert.deepEqual(saved(again.writes), [lost.empty ? NEW : OLD]);
+    assert.deepEqual(again.says(), ON);
+  }
+});
+
+test("the next lost address is offered again after an ×", async () => {
+  const closed = await load(NONE, {empty:true, set: {ocPushAddress: fingerprint("https://fcm.example/send/first"), ocPushOffer: fingerprint("https://fcm.example/send/first")}});
+  assert.equal(closed.bar(), null);
+  const next = await load(NONE, {empty:true, set: {ocPushAddress: fingerprint(OLD)}}, closed);
+  assert.ok(next.bar());
+});
+
+test("lost before the address was kept, both offers closed: offered once more, and then the × holds", async () => {
+  const p = await load(NONE, {empty:true, set: {ocPushOffer:"dismissed", ocPushOfferAgain:"dismissed"}});
+  assert.ok(p.bar());
+  p.close();
+  assert.equal((await load(NONE, {empty:true}, p)).bar(), null);
+});
+
+test("never on here and closed: stays closed, the bell says off", async () => {
+  const p = await load(NONE, {empty:true, never:true, permission:"default"});
+  assert.ok(p.bar());
+  p.close();
+  const next = await load(NONE, {empty:true, never:true, permission:"default"}, p);
+  assert.equal(next.bar(), null);
+  assert.deepEqual(next.says(), OFF);
+});
+
+test("a muted chat and a device that is off do not look the same", async () => {
+  const muted = await load({...LISTED, mutes:'{"12345678":0}'});
+  assert.deepEqual(muted.says(), ["", "", "Muted", true]);
+  const off = await load({...NONE, mutes:'{"12345678":0}'}, {empty:true});
+  assert.deepEqual(off.says(), OFF);
+});
+
+test("another device of the account is on, this one is not: the bell says off, its menu turns this one on", async () => {
+  const p = await load(ELSEWHERE, {empty:true});
+  assert.deepEqual(p.says(), OFF);
+  await p.tap();
+  await until("the menu", () => p.shown.get(MENU));
+  const [enable] = p.shown.get(MENU).children;
+  assert.equal(enable.textContent, "Enable notifications on this device");
+  await enable.onclick();
+  await until("on", () => p.bell.dataset.off === "");
+  assert.deepEqual(saved(p.writes), ["https://fcm.example/send/pc", NEW]);
+});
+
+test("blocked by the browser: said without a tap; closed, the bell keeps the sign and a tap says it again", async () => {
+  const p = await load(NONE, {permission:"denied"});
+  assert.match(p.bar().children[0].textContent, /blocked.*browser settings/);
+  p.close();
+  const next = await load(NONE, {permission:"denied"}, p);
+  assert.equal(next.bar(), null);
+  assert.deepEqual(next.says(), BLOCKED);
+  await next.tap();
+  assert.match(next.bar().children[0].textContent, /blocked.*browser settings/);
+  assert.equal(next.subscribes, 0);
+  const allowed = await load(NONE, {empty:true}, next);
+  assert.equal(allowed.bar().children[0].textContent, "Enable notifications");
+  allowed.close();
+  assert.ok((await load(NONE, {permission:"denied"}, allowed)).bar(), "blocked once more is new");
+});

@@ -449,6 +449,73 @@ def test_a_device_nobody_can_say_was_wanted_is_offered_and_not_turned_on(owui, p
         ctx.close()
 
 
+BELL_SAYS = """() => { const b = document.getElementById('oc-push-bell');
+    return b && { off: b.dataset.off, text: b.innerText.trim(), title: b.title, crossed: b.querySelectorAll('svg path').length > 1 }; }"""
+
+
+def shot(page, name):
+    """A still for the PR (E2E_SHOTS=<dir>)."""
+    if os.environ.get("E2E_SHOTS"):
+        page.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], name + ".png"))
+
+
+def test_a_lost_device_is_offered_again_and_its_bell_says_off(owui, pw):
+    """ELI-713: the pill closed with × before, then the address is lost: offered again. Closed on that loss it stays closed, and
+    the bell says Off, which is not what a muted chat's says. Blocked by the browser: said without a tap, and by the bell."""
+    token = plain_account()[0]
+    chat = api("/api/v1/chats/new", {"chat": {"title": "Chat Lost Device", "models": ["stub"], "messages": [],
+                                              "history": {"messages": {}, "currentId": None}}}, token)["id"]
+    ctx, page, endpoint = notified_device(pw, token)
+    bar = page.locator("#oc-push-offer")
+
+    def opened():
+        page.goto(f"{BASE}/c/{chat}")
+        page.locator("#oc-push-bell").wait_for(timeout=WAIT_MS)
+        page.wait_for_function("() => window.ocPushState !== undefined", timeout=WAIT_MS)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        return page.evaluate(BELL_SAYS)
+
+    try:
+        assert opened() == {"off": "", "text": "", "title": "Notifications on", "crossed": False}
+        shot(page, "bell-on")
+        page.evaluate("() => window.ocPushMute(0)")
+        page.wait_for_function("() => document.getElementById('oc-push-bell').title === 'Muted'", timeout=WAIT_MS)
+        muted = page.evaluate(BELL_SAYS)
+        assert muted == {"off": "", "text": "", "title": "Muted", "crossed": True}
+        shot(page, "bell-muted")
+        page.evaluate("() => window.ocPushMute(null)")
+        page.wait_for_function("() => document.getElementById('oc-push-bell').title === 'Notifications on'", timeout=WAIT_MS)
+
+        put_state(token, {"gone": json.dumps([fingerprint(endpoint)]), "subscriptions": "[]"})
+        page.evaluate("""() => { localStorage.setItem('ocPushOffer', 'dismissed'); localStorage.setItem('ocPushOfferAgain', 'dismissed');
+            localStorage.removeItem('ocPushWanted'); }""")
+        off = {"off": "off", "text": "Off", "title": "Notifications are off on this device", "crossed": False}
+        assert opened() == off and bar.is_visible()
+        shot(page, "lost-offered-again")
+        bar.get_by_role("button", name="Dismiss").click()
+        assert opened() == off and not bar.is_visible()
+        shot(page, "bell-off")
+
+        ctx.new_cdp_session(ctx.new_page()).send("Browser.setPermission", {"permission": {"name": "notifications"}, "setting": "denied", "origin": BASE})
+        page.bring_to_front()
+        blocked = {**off, "off": "blocked", "title": "Notifications are blocked on this device"}
+        assert opened() == blocked and "browser settings" in bar.inner_text()
+        shot(page, "blocked")
+        bar.get_by_role("button", name="Dismiss").click()
+        assert opened() == blocked and not bar.is_visible()
+        page.locator("#oc-push-bell").click()
+        bar.wait_for(timeout=WAIT_MS)
+
+        ctx.new_cdp_session(ctx.new_page()).send("Browser.setPermission", {"permission": {"name": "notifications"}, "setting": "granted", "origin": BASE})
+        page.bring_to_front()
+        assert opened() == off
+        page.locator("#oc-push-bell").click()
+        page.wait_for_function("() => document.getElementById('oc-push-bell').dataset.off === ''", timeout=WAIT_MS)
+        assert device_on(page)
+    finally:
+        ctx.close()
+
+
 def test_another_account_signed_in_ends_the_first_ones_notifications_here(owui, pw):
     """The browser's login becomes another account's without a sign-out in the app: the first one's push address goes, and
     nothing is turned on for the second."""
