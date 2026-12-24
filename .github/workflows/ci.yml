@@ -65,7 +65,7 @@ jobs:
     # (e2e/stack.sh). A GitHub-hosted runner has all of it (Docker, Chrome, Xvfb, the internet) and needs no secret.
     name: End to end (Chrome, FCM, Open WebUI)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60   # a net: the suite itself takes about 45
     steps:
       - uses: actions/checkout@v7
         with:
