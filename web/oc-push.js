@@ -440,8 +440,7 @@
       done();
       if (state === DENIED) { drawBell(); return offer(true); }
       if (state !== SAVED && state !== KEPT_DEVICE) return notice("Notifications not enabled. Reload and try again.");
-      mutes = null;
-      await loadMutes();
+      await loadMutes();   // what is known stays until then: without it the bell would go for that moment
       chatPage();
       drawBell();
     }).catch(() => { done(); notice("Could not enable notifications. Reload and try again."); })
@@ -508,6 +507,7 @@
     };
     if (blocked) {
       const text = document.createElement("span");
+      text.dir = "auto";
       text.textContent = "Notifications are blocked. Allow them in this site's browser settings, then open the app again.";
       bar.appendChild(text);
     } else btn("Enable notifications", "Enable notifications for replies").onclick = enableHere;

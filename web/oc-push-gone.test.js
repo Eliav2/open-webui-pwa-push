@@ -76,7 +76,7 @@ function page(state, legacy = null, opts = {}) {
     style: {}, dataset: {}, children: [], setAttribute() {}, addEventListener() {}, appendChild(c) { return c; },
     prepend() {}, remove() {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null,
   });
-  const markers = new Set(opts.markers), channels = {};
+  const markers = new Set(opts.markers), channels = {}, redraws = [];
   const sandbox = {
     navigator: {
       userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", onLine: true, maxTouchPoints: 5,
@@ -96,7 +96,11 @@ function page(state, legacy = null, opts = {}) {
     history: { state: null, pushState() {}, replaceState() {} },
     location: { pathname: "/", search: "", hash: "", origin: "https://chat.example", href: "https://chat.example/" },
     fetch, caches: { has: async (name) => !!opts.switchedOff && name === "oc-switched-off", open: async name => name === "oc-push-signed-out" ? { keys: async () => [...markers], put: async k => markers.add(k), delete: async k => markers.delete(k) } : ({ keys: async () => [], match: async () => undefined, put: async () => {}, delete: async () => false }) },
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(f) { this.f = f; }
+      observe(what) { if (what === sandbox.document.documentElement) redraws.push(this.f); }
+      disconnect() {}
+    },
     WebSocket: class {}, addEventListener() {},
     BroadcastChannel: class { constructor(name) { channels[name] = this; } postMessage() {} },
     setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); return t; }, clearTimeout,
@@ -129,7 +133,7 @@ function page(state, legacy = null, opts = {}) {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SRC.replaceAll("__VAPID_PUBLIC_KEY__", VAPID).replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
-  return { sandbox, markers, refused, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, shown, local, writes, unsubscribed, get subscribes() { return subscribes; }, get checks() { return checks; } };
+  return { sandbox, redraw: () => redraws.forEach((f) => f([])), markers, refused, hear: (data) => channels["webui-session"].onmessage({ data }), get bell() { return bell; }, shown, local, writes, unsubscribed, get subscribes() { return subscribes; }, get checks() { return checks; } };
 }
 
 const saved = (writes) => JSON.parse(writes.at(-1)?.subscriptions || "[]").map((s) => s.endpoint);
@@ -540,6 +544,22 @@ test("a muted chat and a device that is off do not look the same", async () => {
   assert.deepEqual(off.says(), OFF);
 });
 
+test("tapped on, the bell stays in its place while the page reads again, also when Open WebUI redraws", async () => {
+  let gone = 0;
+  let p;
+  p = await load(NONE, {empty:true, onRead: async () => {
+    if (!p?.bell) return;   // the load itself
+    p.redraw();
+    await new Promise(setImmediate);
+    if (!p.bell) gone++;
+  }});
+  const { bell } = p;
+  await bell.onclick({stopPropagation() {}});
+  assert.equal(gone, 0);
+  assert.equal(p.bell, bell);
+  assert.deepEqual(p.says(), ON);
+});
+
 test("another device of the account is on, this one is not: the bell says off, its menu turns this one on", async () => {
   const p = await load(ELSEWHERE, {empty:true});
   assert.deepEqual(p.says(), OFF);
@@ -555,6 +575,7 @@ test("another device of the account is on, this one is not: the bell says off, i
 test("blocked by the browser: said without a tap; closed, the bell keeps the sign and a tap says it again", async () => {
   const p = await load(NONE, {permission:"denied"});
   assert.match(p.bar().children[0].textContent, /blocked.*browser settings/);
+  assert.equal(p.bar().children[0].dir, "auto", "its full stop stays at its end on a right-to-left page");
   p.close();
   const next = await load(NONE, {permission:"denied"}, p);
   assert.equal(next.bar(), null);
