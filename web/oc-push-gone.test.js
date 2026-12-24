@@ -542,6 +542,7 @@ test("a muted chat and a device that is off do not look the same", async () => {
   assert.deepEqual(muted.says(), ["", "", "Muted", true]);
   const off = await load({...NONE, mutes:'{"12345678":0}'}, {empty:true});
   assert.deepEqual(off.says(), OFF);
+  assert.equal(off.bell.style.color, "", "as Open WebUI's own icons: off may be what the person wants");
 });
 
 test("tapped on, the bell stays in its place while the page reads again, also when Open WebUI redraws", async () => {
@@ -580,6 +581,7 @@ test("blocked by the browser: said without a tap; closed, the bell keeps the sig
   const next = await load(NONE, {permission:"denied"}, p);
   assert.equal(next.bar(), null);
   assert.deepEqual(next.says(), BLOCKED);
+  assert.ok(next.bell.style.color, "the stronger sign is for blocked alone");
   await next.tap();
   assert.match(next.bar().children[0].textContent, /blocked.*browser settings/);
   assert.equal(next.subscribes, 0);

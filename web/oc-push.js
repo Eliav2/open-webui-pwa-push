@@ -447,8 +447,9 @@
       .finally(() => { enabling = null; });
   }
 
+  // Black in both themes: the light edge is what shows it on a dark page.
   const pill = "position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;gap:4px;" +
-    "font:14px system-ui,sans-serif;background:#111;color:#fff;border-radius:999px;padding:4px;box-shadow:0 2px 8px #0004";
+    "font:14px system-ui,sans-serif;background:#111;color:#fff;border:1px solid #ffffff59;border-radius:999px;padding:4px;box-shadow:0 2px 8px #0004";
 
   const NOTICE_RADIUS_PX = 14, NOTICE_PAD_PX = 10, NOTICE_PAD_X_EXTRA_PX = 4;
   // A rounded box, not the pill: a long text wraps to several lines on a phone. Its own width
@@ -975,15 +976,17 @@
     return { muted: null, label: "Notifications on" };
   }
 
-  const OFF_STYLE = { width: "auto", padding: "0 6px", gap: "3px", color: "#d97706" };
+  const OFF_STYLE = { width: "auto", padding: "0 6px", gap: "3px", color: "" };
+  const BLOCKED_STYLE = { ...OFF_STYLE, color: "#d97706" };
   const ON_STYLE = { width: "", padding: "", gap: "", color: "" };
   const needsReconnect = () => cookieUser && store.get(LOGOUT_KEY) && store.get("ocPushUser") !== cookieUser;
   function drawBell() {
     const b = document.getElementById("oc-push-bell");
     if (!b) return;
-    // Off on this device is not a muted chat (crossed out): the word beside the bell, in the color of a warning.
-    const off = !here || needsReconnect();
-    const why = Notification.permission === DENIED ? "blocked" : "off";
+    // Off on this device is not a muted chat (crossed out): the word beside the bell. In the other icons' color, as it may be
+    // what the person wants; only blocked by the browser has a warning's.
+    const off = !here || needsReconnect(), blocked = Notification.permission === DENIED;
+    const why = blocked ? "blocked" : "off";
     const { muted, label } = off ? { muted: null, label: `Notifications are ${why} on this device` } : bellState(b.dataset.chat);
     b.setAttribute("aria-label", label + ": change");
     b.title = label;
@@ -991,7 +994,7 @@
     b.dataset.muted = muted === null ? "" : String(muted);
     b.querySelector("svg").innerHTML = BELL + (muted === null ? "" : SLASH);
     b.querySelector("span").textContent = off ? "Off" : "";
-    Object.assign(b.style, off ? OFF_STYLE : ON_STYLE);
+    Object.assign(b.style, !off ? ON_STYLE : blocked ? BLOCKED_STYLE : OFF_STYLE);
   }
 
   // The mute menu, under `anchor` (a DOMRect): the chat's own mute and its
