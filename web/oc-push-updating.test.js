@@ -428,7 +428,7 @@ for (const [why, failed] of [["the kept copy again (no network)", kept()], ["an 
     let got = null;
     p.sandbox.fetch(url(A)).then((r) => { got = r; });
     await p.settle();
-    p.advance(10 * HARD_STOP_MS);
+    p.advance(HARD_STOP_MS - 1);
     await p.settle();
     assert.equal(got, null, "Open WebUI would empty the chat and go home on an error, and take the kept copy for current");
     assert.equal(p.updating(), true);
@@ -457,6 +457,32 @@ test("ELI-364: a check asked before the network was back and failed after it: as
   await p.settle();
   await p.settle();
   assert.equal(got?.status, 200);
+});
+
+test("ELI-364: the check fails, and again on the network's return: asked again at each hard stop, looked at and online only, until the server answers", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.read(A, "kept");
+  p.sandbox.ocChatRefresh(A);
+  let up = false;
+  Object.defineProperty(p.sandbox, "__answer", { configurable: true, get: () => new Response("{}", { status: up ? 200 : 502 }), set() {} });
+  let got = null;
+  p.sandbox.fetch(url(A)).then((r) => { got = r; });
+  await p.settle();
+  p.event("online");   // before the network really works
+  await p.opened();
+  const stop = async () => { p.advance(HARD_STOP_MS); await p.opened(); return got?.status; };
+  assert.equal(await stop(), undefined, "still down");
+  assert.equal(p.updating(), true);
+  up = true;
+  p.sandbox.document.visibilityState = "hidden";
+  assert.equal(await stop(), undefined, "not looked at");
+  p.sandbox.document.visibilityState = "visible";
+  p.sandbox.navigator.onLine = false;
+  assert.equal(await stop(), undefined, "no network");
+  p.sandbox.navigator.onLine = true;
+  assert.equal(await stop(), 200);
+  assert.deepEqual(p.reloads, []);
 });
 
 test("ELI-364: a check's failed answer is not left an open request", async () => {

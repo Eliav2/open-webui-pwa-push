@@ -652,7 +652,8 @@
   };
   // The refresh of a kept chat must bring the server's copy. No answer, an error of the server, or the kept copy again are
   // none: Open WebUI would empty the chat and go home, or take the old copy for current. It waits, still marked, and
-  // asks again when the network or Open WebUI's socket is back, or the page is looked at again.
+  // asks again when the network or Open WebUI's socket is back, or the page is looked at again; and at each hard stop: "online"
+  // can come a moment before the network works, and the socket need not have been lost.
   let backAgain = [], backs = 0;
   const back = () => { backs++; for (const ok of backAgain.splice(0)) ok(); };
   const noAnswer = (res) => !res || res.status >= SERVER_ERRORS || res.headers.has(KEPT_HEADER) || res.headers.has(NOT_SAVED_HEADER);
@@ -706,7 +707,10 @@
   function keptStop(id) {
     keptStops.delete(id);
     if (!keptChats.has(id)) return;
-    if (reading.get(id) > 0) return keptMark(id);   // a read is on its way, its body included: that ends the mark
+    if (reading.get(id) > 0) {   // a read is on its way, its body included: that ends the mark
+      if (navigator.onLine && document.visibilityState === VISIBLE) back();   // or it failed and waits (serversCopy)
+      return keptMark(id);
+    }
     // Reload for the network's copy only when it can be better than this one: at most once per open of the chat
     // (reloadedFor), and not when the read after a reload, or Open WebUI's refresh, was answered the kept copy
     // again (refreshedKept: the network did not answer, e.g. the server is down: a reload would loop).
