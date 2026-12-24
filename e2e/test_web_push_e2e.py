@@ -3081,6 +3081,77 @@ def test_a_click_in_the_overview_never_saves_the_kept_copy_over_the_servers(owui
         ctx.close()
 
 
+def reply_of(token, chat, text):
+    return next(i for i, m in history(token, chat)["messages"].items() if m["content"] == text)
+
+
+@needs_chats
+def test_an_edit_asked_for_while_updating_opens_on_the_servers_copy_and_is_saved(owui, pw):
+    """ELI-364: a click on Edit is held, then opens the message as the server has it; what is saved goes, and nothing newer is lost."""
+    tag = uuid.uuid4().hex[:6]
+    with on_the_kept_copy(owui, pw, tag) as (_ctx, page, chat, _other, gate, newest):
+        mine = reply_of(owui, chat, "Kept reply " + tag)
+        message = page.locator(f"#message-{mine}")
+        message.locator("button[aria-label=Edit]").click(force=True)
+        page.locator("button[aria-label=Edit][aria-busy=true]").wait_for(timeout=SHOWN_SOON_MS)
+        assert message.locator("textarea").count() == 0
+        gate.release()
+        message.locator("textarea").wait_for(timeout=WAIT_MS)
+        current(page, tag)
+        message.locator("textarea").fill("Edited here " + tag)
+        page.locator("#confirm-edit-message-button").click()
+        until(page, "the edit was not saved", lambda: history(owui, chat)["messages"][mine]["content"] == "Edited here " + tag)
+        assert history(owui, chat)["currentId"] == newest
+
+
+@needs_chats
+@pytest.mark.parametrize("ends", ["the server answers", "the server is silent"])
+def test_an_edit_saved_while_updating_is_never_lost(owui, pw, ends):
+    """ELI-364: an edit already open when the chat begins to update (made so here with the page script's own hook; Open WebUI starts
+    an update only as it opens a chat). Save is held, the text stays in its box; it is saved once, or that it was not is said."""
+    tag = uuid.uuid4().hex[:6]
+    with on_the_kept_copy(owui, pw, tag) as (_ctx, page, chat, _other, gate, newest):
+        gate.release()
+        current(page, tag)
+        mine, text = reply_of(owui, chat, "Kept reply " + tag), "Edited here " + tag
+        message = page.locator(f"#message-{mine}")
+        message.locator("button[aria-label=Edit]").click(force=True)
+        message.locator("textarea").fill(text)
+        page.evaluate("(c) => window.ocChatRefresh(c)", chat)
+        save = page.locator("#confirm-edit-message-button")
+        save.click()
+        if ends == "the server answers":
+            page.wait_for_timeout(1000)   # a save let through would be there
+            assert history(owui, chat)["messages"][mine]["content"] == "Kept reply " + tag
+            assert message.locator("textarea").input_value() == text
+            page.evaluate("(c) => window.ocChatCurrent(c)", chat)
+        else:
+            page.locator(NOTICE).get_by_text("Not done").wait_for(timeout=WAIT_MS)
+            shot(page, "web-push-edit-not-done")
+            assert message.locator("textarea").input_value() == text
+            assert history(owui, chat)["messages"][mine]["content"] == "Kept reply " + tag
+            page.evaluate("(c) => window.ocChatCurrent(c)", chat)
+            save.click()
+        until(page, "the edit was not saved", lambda: history(owui, chat)["messages"][mine]["content"] == text)
+        assert history(owui, chat)["currentId"] == newest
+
+
+@needs_chats
+def test_a_rating_given_while_updating_is_kept(owui, pw):
+    """ELI-364: held, then given once, on the server's copy."""
+    tag = uuid.uuid4().hex[:6]
+    with on_the_kept_copy(owui, pw, tag) as (_ctx, page, chat, _other, gate, newest):
+        mine, asked = reply_of(owui, chat, "Kept reply " + tag), []
+        page.on("request", lambda r: asked.append(r.url) if r.method == "POST" and "/evaluations/feedback" in r.url else None)
+        page.locator(f"#message-{mine} button[aria-label='Good Response']").click(force=True)
+        page.wait_for_timeout(1000)
+        assert asked == []
+        gate.release()
+        until(page, "the rating was not saved", lambda: (history(owui, chat)["messages"][mine].get("annotation") or {}).get("rating") == 1)
+        page.wait_for_timeout(1000)
+        assert len(asked) == 1 and newest in history(owui, chat)["messages"], asked
+
+
 @needs_chats
 def test_a_menu_open_during_the_swap_stays_open_and_works(owui, pw):
     """ELI-364: the server's copy comes on screen under an open menu (the model's): it stays, and what is chosen in it is saved."""

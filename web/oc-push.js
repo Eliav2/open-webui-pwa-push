@@ -682,22 +682,35 @@
   }
   addEventListener("online", back);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === VISIBLE) back(); });
-  // A message sent now would hang on the old copy's last message. It is held (ocHoldSend); the buttons in the messages
-  // (a follow-up, regenerate) take no click, and what still asks for a reply (a shortcut, the outbox) is refused before it leaves:
+  // A message sent now would hang on the old copy's last message. It is held (ocHoldSend), and so is a click on a button in
+  // the messages (save an edit, rate, merge, regenerate): done on the server's copy, or it is said that it was not. What still asks for a reply (a shortcut, the outbox) is refused before it leaves:
   // with TOO_EARLY, which says nothing against the message (tryLater), so one that waits goes on waiting.
   const MESSAGE_BUTTONS = "#messages-container button, [id^='note-messages-'] button";
+  const NOT_DONE = "Not done: this chat is still updating. Try again in a moment.";
+  const NOT_SAVED = "Not saved: this chat was still updating. Try again in a moment.";
   document.addEventListener("click", (e) => {
-    if (!swaps() || !locked() || !e.target?.closest?.(MESSAGE_BUTTONS)) return;
+    const on = locked() && e.target?.closest?.(MESSAGE_BUTTONS);
+    if (!on) return;
     e.preventDefault();
     e.stopImmediatePropagation();
+    // The stock chat view does not say when the server's copy is on screen; and a message that waits goes first.
+    if (!swaps() || (holding && !holding.on)) return notice(NOT_DONE);
+    endHold(false);   // the last click counts: Cancel after Save
+    const chat = chatIdNow();
+    // Once Open WebUI has drawn the server's copy: it draws in microtasks, a timer comes after them.
+    untilCurrent(on).then((go) => go && setTimeout(() => {
+      if (chat !== chatIdNow()) return;
+      if (on.isConnected) on.click();
+      else notice(NOT_DONE);
+    }, 0));
   }, true);
   function sentOnKept(url, init) {
     if (!swaps() || offline || !keptChats.size || ![COMPLETIONS, BOUND_SEND].includes(url.pathname) || typeof init?.body !== TEXT) return false;
     return keptChats.has(parse(init.body, "{}")?.chat_id);
   }
   // Nor does the old copy go back to the server: Open WebUI saves the whole chat it has on screen (its history, model and files) on
-  // a click in the Overview, an edit or a rating, and the server takes the texts in it for newer. The page shows no error for a
-  // save refused. The message it was on is kept (ocChatPicked) and shown again on the server's copy. What changes one thing
+  // a click in the Overview, an edit or a rating, and the server takes the texts in it for newer. A pick in the
+  // Overview is refused without a word, as nothing was written; anything else is said (the message buttons are held before). The message it was on is kept (ocChatPicked) and shown again on the server's copy. What changes one thing
   // (title, tags, machine, a spoken message) goes; a model picked goes without the copy's list of files, sent along with it.
   // Returns undefined (goes as it is), "" (refused), or the body to send.
   const picked = new Map();   // chat -> the last message of the branch on screen at a refused save
@@ -709,11 +722,14 @@
     if (body.chat?.messages) {
       const at = body.chat.history?.currentId;
       if (at) picked.set(id, at);
+      if (!body.chat.models) notice(NOT_SAVED);   // Messages.svelte updateChat; the Overview's save has the models
       return "";
     }
     if (!body.chat?.files) return undefined;
     delete body.chat.files;
-    return Object.keys(body.chat).length ? JSON.stringify(body) : "";
+    if (Object.keys(body.chat).length) return JSON.stringify(body);
+    notice(NOT_SAVED);
+    return "";
   }
   Object.defineProperty(window, "ocPushKept", {   // for tests and tools, like ocPushState
     get: () => ({ kept: [...keptChats], reading: Object.fromEntries(reading), stops: [...keptStops.keys()], replies: [...replyWaiting.keys()], refreshed: [...refreshedKept] }),
@@ -760,14 +776,20 @@
   let holding = null;
   window.ocHoldSend = (chat, content) => {
     if (!locked() || chat !== chatIdNow()) return null;
-    if (holding) return Promise.resolve(false);   // Enter twice, or Enter and the button: one message
+    if (holding) {   // Enter twice, or Enter and the button: one message
+      if (holding.on) notice(NOT_SENT);
+      return Promise.resolve(false);
+    }
     const was = content();
-    return new Promise((done) => {
-      holding = { done };
-      stillComing();
-      showHeld();
-    }).then((go) => go && content() === was);
+    return untilCurrent().then((go) => go && content() === was);
   };
+  // `on`: the button in the messages whose click waits, not a message.
+  const untilCurrent = (on) => new Promise((done) => {
+    holding = { done, on };
+    stillComing();
+    showHeld();
+  });
+  const boxChanged = () => { if (!holding?.on) endHold(false); };
   function stillComing() {
     if (!holding) return;
     clearTimeout(holding.stop);
@@ -795,11 +817,12 @@
   }
   function endHold(go, why) {
     if (!holding) return;
-    const { done, stop } = holding;
+    const { done, stop, on } = holding;
     holding = null;
+    on?.removeAttribute("aria-busy");
     clearTimeout(stop);
     showHeld();
-    if (why) notice(why);
+    if (why) notice(on ? NOT_DONE : why);
     done(go);
   }
   // Open WebUI's send button has no loading state: a ring in place of its arrow.
@@ -810,10 +833,11 @@
     if (!heldStyle) {
       heldStyle = document.createElement("style");
       heldStyle.textContent = `#${SEND_BUTTON}[aria-busy] svg{animation:oc-held 1s linear infinite;border:2px solid;border-top-color:transparent;border-radius:50%}
-#${SEND_BUTTON}[aria-busy] path{display:none}@keyframes oc-held{to{transform:rotate(1turn)}}`;
+#${SEND_BUTTON}[aria-busy] path{display:none}@keyframes oc-held{to{transform:rotate(1turn)}}
+:is(${MESSAGE_BUTTONS})[aria-busy=true]{opacity:.5;cursor:progress}`;
       document.head.appendChild(heldStyle);
     }
-    button?.setAttribute("aria-busy", "true");
+    (holding.on || button)?.setAttribute("aria-busy", "true");
   }
   // Open WebUI draws a new message box on each chat, and its first render can
   // replace what is in the page: both again while locked.
@@ -833,7 +857,7 @@
     lockComposer(on && !swaps());
     if (!on) {
       if (holding) {
-        const box = messageBox(), text = offline && outboxDb && box ? boxText(box) : "";
+        const box = messageBox(), text = offline && outboxDb && box && !holding.on ? boxText(box) : "";
         endHold(false, text ? "" : NOT_SENT);
         if (text) queueFromBox(box, text);
       }
@@ -1980,7 +2004,7 @@
   }
   document.addEventListener("input", (e) => {
     if (!e.isTrusted || !messageBox()?.contains(e.target)) return;
-    endHold(false);
+    boxChanged();
     if (!tokenUser()) return;
     draftOnScreen();
     if (!draftChat) return;
@@ -2663,7 +2687,7 @@
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === VISIBLE) again(); });
   function boxWritten() {   // by the person. The box emptied by hand: what waited for that goes
     strokes += 1;
-    endHold(false);
+    boxChanged();
     const box = messageBox();
     if ((waitingHere || reloadDue) && box && !boxText(box)) outboxNow();
   }

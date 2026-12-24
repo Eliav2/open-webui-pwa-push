@@ -667,21 +667,105 @@ test("ELI-364: a waiting message of the outbox does not go on a kept copy either
   assert.equal((await bound(A)).status, 200);
 });
 
-test("ELI-364: the buttons under the messages (follow-ups, regenerate) take no click while updating; links do", async () => {
-  const p = page(A);
-  chatView(p);
-  const click = (inMessages) => {
+// A button in the messages, and what a click on it does: `press` is true if the page script stopped the click.
+const messageButton = (p, clicks, name) => {
+  const button = { isConnected: true, busy: false, setAttribute() { button.busy = true; }, removeAttribute() { button.busy = false; }, click() { if (!button.press()) clicks.push(name); } };
+  button.press = (target = { closest: () => button }) => {
     let stopped = false;
-    const e = { target: { closest: () => (inMessages ? {} : null) }, preventDefault() {}, stopImmediatePropagation() { stopped = true; } };
+    const e = { target, preventDefault() {}, stopImmediatePropagation() { stopped = true; } };
     for (const fn of p.docListeners.click || []) fn(e);
     return stopped;
   };
-  assert.equal(click(true), false);
+  return button;
+};
+const NOTICE = "oc-push-notice";
+const said = (p) => p.pills.get(NOTICE)?.textContent || "";
+
+test("ELI-364: a click on a message's button (save an edit, rate, merge) is held while updating, and done once on the server's copy", async () => {
+  const p = page(A), clicks = [];
+  chatView(p);
+  const save = messageButton(p, clicks, "save"), cancel = messageButton(p, clicks, "cancel");
+  assert.equal(save.press(), false);
   await p.read(A, "kept");
-  assert.equal(click(true), true);
-  assert.equal(click(false), false);
+  assert.equal(save.press({ closest: () => null }), false, "elsewhere");
+  assert.equal(save.press(), true);
+  assert.equal(save.press(), true);
+  assert.equal(save.busy, true);
   p.sandbox.ocChatCurrent(A);
-  assert.equal(click(true), false);
+  await p.settle();
+  assert.deepEqual(clicks, [], "not before Open WebUI has drawn that copy");
+  p.advance(0);
+  assert.deepEqual([clicks, save.busy, said(p)], [["save"], false, ""]);
+  await p.read(A, "kept");
+  save.press();
+  cancel.press();
+  p.sandbox.ocChatCurrent(A);
+  await p.settle();
+  p.advance(0);
+  assert.deepEqual([clicks, save.busy], [["save", "cancel"], false], "the last one counts");
+});
+
+test("ELI-364: a held click that cannot be done is said, not lost in silence: a silent server, the message gone, the chat left does nothing", async () => {
+  for (const why of ["silent", "gone", "left"]) {
+    const p = page(A), clicks = [];
+    chatView(p);
+    const save = messageButton(p, clicks, "save");
+    await p.read(A, "kept");
+    save.press();
+    if (why === "silent") p.advance(5000);
+    if (why === "gone") save.isConnected = false;
+    if (why === "left") p.go(B);
+    p.sandbox.ocChatCurrent(A);
+    await p.settle();
+    p.advance(0);
+    assert.deepEqual(clicks, [], why);
+    assert.match(said(p), why === "left" ? /^$/ : /^Not done: this chat is still updating/, why);
+  }
+});
+
+test("ELI-364: a held click and a held message do not mix: one at a time, and what waits is said", async () => {
+  const p = page(A), clicks = [];
+  chatView(p);
+  const save = messageButton(p, clicks, "save");
+  await p.read(A, "kept");
+  save.press();
+  assert.equal(await p.sandbox.ocHoldSend(A, () => "text"), false);
+  assert.match(said(p), /^Not sent/);
+  p.pills.delete(NOTICE);
+  p.sandbox.ocChatCurrent(A);
+  await p.settle();
+  p.advance(0);
+  assert.deepEqual(clicks, ["save"]);
+  await p.read(A, "kept");
+  const sent = p.sandbox.ocHoldSend(A, () => "text");
+  assert.equal(save.press(), true);
+  assert.match(said(p), /^Not done/);
+  p.sandbox.ocChatCurrent(A);
+  assert.equal(await sent, true);
+  p.advance(0);
+  assert.deepEqual(clicks, ["save"]);
+});
+
+test("ELI-364: with the stock chat view the click is not done and that is said: the edit stays open with its text", async () => {
+  const p = page(A), clicks = [];
+  const save = messageButton(p, clicks, "save");
+  await p.read(A, "kept");
+  assert.equal(save.press(), true);
+  assert.match(said(p), /^Not done/);
+});
+
+test("ELI-364: a refused save is said, except for a pick in the Overview, where nothing was written", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.opened();
+  await p.read(A, "kept");
+  await save(p, A, WHOLE);
+  assert.equal(said(p), "");
+  for (const chat of [{ files: [] }, { history: WHOLE.chat.history, messages: [{}] }]) {
+    p.pills.delete(NOTICE);
+    await save(p, A, { chat });
+    assert.match(said(p), /^Not saved: this chat was still updating/);
+  }
 });
 
 test("ELI-364: the messages drawn grow by those the swap brings in, once; a chat not swapped, or another branch, keeps its count", async () => {
@@ -706,7 +790,7 @@ test("ELI-364: the messages drawn grow by those the swap brings in, once; a chat
 
 // ELI-364: Open WebUI's submitPrompt (Enter, the button, dictation, a voice call) asks ocHoldSend first (oc-sw.js CHAT_VIEW). While
 // the kept copy is on screen the send waits; the box stays as it is. `box`: Open WebUI's own text and number of files.
-const NOTICE = "oc-push-notice", STALL_MS = 5000;
+const STALL_MS = 5000;
 async function heldPage({ on = A } = {}) {
   const p = page(on, { token: "user-token" });
   chatView(p);
