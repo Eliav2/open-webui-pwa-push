@@ -85,7 +85,8 @@ function network() {
     answer(url, body, status = OK) {
       for (const a of waiting(url)) {
         a.done = true;
-        a.resolve(new SiteResponse(body, { status, headers: { "content-type": "application/json" } }));
+        a.answer = new SiteResponse(body, { status, headers: { "content-type": "application/json" } });
+        a.resolve(a.answer);
       }
     },
     fail(url) {
@@ -136,7 +137,7 @@ function worker({ chats = "1", offline = "1", fastClock = false, storage = cache
     let answer = null;
     const before = caches.matches(url), asked = net.count(url);
     const headers = { ...(auth ? { authorization: auth } : {}), ...(own ? { "x-oc-own": own === true ? "1" : own } : {}),
-      ...(open ? { "x-oc-open": "1" } : {}) };
+      ...(open ? { "x-oc-open": open === true ? "1" : open } : {}) };
     const request = new Request(url, { method, headers, signal });
     listeners.fetch({
       request, clientId: client,
@@ -649,6 +650,7 @@ const fail502 = w => w.net.answer(chatUrl(CHAT), "down", BAD_GATEWAY);
 async function seedPrivate(w,auth=null) {
   await opened(w,CHAT,chat(CHAT,"private A"),{auth});
 }
+const chatReads = (w) => w.net.asked.filter((a) => a.url === chatUrl(CHAT));   // not the chat list's
 async function noPrivate(response) {
   assert.doesNotMatch(await response.text(), /private A/);
 }
@@ -678,7 +680,7 @@ for (const auth of [null,TOKEN_A]) {
     await seedPrivate(w,auth);
     const held=privateRead(w,auth);
     await asked(w,chatUrl(CHAT),2);
-    const request=w.net.asked.at(-1);
+    const request=chatReads(w).at(-1);
     request.done=true;
     request.reject(new DOMException("cancelled","AbortError"));
     await noPrivate(await until(held,()=>fail502(w)));
@@ -709,7 +711,7 @@ test("cookie privacy: a new account cannot join a held A request across logout",
   w.authn.user="B";
   const b=privateRead(w);
   await turn(); await turn();
-  const first=w.net.asked[0];
+  const first=chatReads(w)[0];
   first.done=true; first.resolve(new SiteResponse(chat(CHAT,"private A")));
   await noPrivate(await until(b,()=>fail502(w)));
   await noPrivate(await a);
@@ -723,6 +725,8 @@ test("cookie privacy: activate purges legacy private shell entries without losin
   for(const key of [chatUrl(CHAT),"/api/v1/auths/","/api/v1/users/user/settings"]) assert.equal(await shell.match(key),undefined);
 });
 
+// ELI-364: the page that asked as A has the server's answer to that request, as it would without a worker (the account is
+// asked again after it). No copy of it is kept, and what was kept of A is gone: B, or anybody offline, gets nothing.
 test("cookie privacy: account changes during a download without a logout",async()=>{
   const w=worker();
   await seedPrivate(w);
@@ -730,8 +734,23 @@ test("cookie privacy: account changes during a download without a logout",async(
   await asked(w,chatUrl(CHAT),2);
   w.authn.user="B";
   w.net.answer(chatUrl(CHAT),chat(CHAT,"private A late"));
-  await noPrivate(await held);
+  assert.equal(await text(held),"private A late");
+  await w.settled();
+  for(const m of w.caches.stores.values()) assert.ok(!m.has(chatUrl(CHAT)));
   await noPrivate(await until(privateRead(w),()=>fail502(w)));
+  w.authn.offline=true;
+  await noPrivate(await until(privateRead(w),()=>fail502(w)));
+});
+// The failed download is the other case: what would answer it is a kept copy, so the account is asked before it.
+test("cookie privacy: the account changes during a download that fails: A's kept copy is not the answer",async()=>{
+  const w=worker();
+  await seedPrivate(w);
+  const held=privateRead(w);
+  await asked(w,chatUrl(CHAT),2);
+  w.authn.user="B";
+  await noPrivate(await until(held,()=>fail502(w)));
+  await w.settled();
+  for(const m of w.caches.stores.values()) assert.ok(!m.has(chatUrl(CHAT)));
 });
 
 test("cookie privacy: sign-in invalidates even before the next successful verification",async()=>{
@@ -770,7 +789,7 @@ test("cookie privacy: simultaneous direct switch cannot join or store the old re
   w.authn.user = "B";
   const b = privateRead(w);
   await asked(w, chatUrl(CHAT), 3);
-  const old = w.net.asked[1];
+  const old = chatReads(w)[1];
   old.done = true;
   old.resolve(new SiteResponse(chat(CHAT, "private A")));
   await noPrivate(await a);
@@ -1027,3 +1046,258 @@ test("OFFLINE on again: the worker that takes over keeps chats again", async () 
   await opened(w, CHAT, chat(CHAT, "kept"));
   assert.ok([...storage.stores.keys()].some((k) => k.startsWith("oc-api-")));
 });
+
+// ELI-364: the page gets the network's answer when it is in. The second account check and the storing come after it: they
+// decide only whether a copy is KEPT. What the page is given is what the server answered to that page's own request.
+const LIST = ORIGIN + "/api/v1/chats/?include_pinned=true&include_folders=true&page=1";
+const SAVED_AT = 1700000000, LONG_AFTER_S = 3600;
+const heldCheck = (w) => {   // the account checks from here on wait; `release(user)` answers those waiting (the first `from` go on waiting)
+  const held = [];
+  w.authn.delay = () => new Promise((resolve) => { held.push(resolve); reached(); });
+  return { held, release(user, from = 0) {
+    w.authn.delay = null;
+    for (const resolve of held.splice(from)) resolve(new SiteResponse(JSON.stringify({ id: user }), { status: user ? OK : 401 }));
+  } };
+};
+for (const [mode, auth] of [["token", TOKEN_A], ["cookie", null]]) {
+  test(`ELI-364 ${mode}: the page has the chat before the second account check has answered`, async () => {
+    const w = worker();
+    const open = privateRead(w, auth);
+    await asked(w, chatUrl(CHAT), 1);
+    const check = heldCheck(w);
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "private A"));
+    assert.equal(await text(open), "private A");   // the check never answered: before, this waited for it
+    await turnsUntil(() => check.held.length > 0);
+    for (const m of w.caches.stores.values()) assert.ok(!m.has(chatUrl(CHAT)), "nothing kept before the check");
+    check.release("A");
+    await w.settled();
+    assert.ok([...w.caches.stores.values()].some((m) => m.has(chatUrl(CHAT))), "kept once checked");
+  });
+  for (const user of ["B", null]) test(`ELI-364 ${mode}: the second check says ${user ? "another user" : "signed out"}: nothing is kept, what was kept goes`, async () => {
+    const w = worker();
+    await seedPrivate(w, auth);
+    const open = privateRead(w, auth);
+    await asked(w, chatUrl(CHAT), 2);
+    const check = heldCheck(w);
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "private A late"));
+    await open;
+    await turnsUntil(() => check.held.length > 0);
+    check.release(user);
+    await w.settled();
+    for (const m of w.caches.stores.values()) assert.ok(!m.has(chatUrl(CHAT)));
+    w.authn.offline = true;
+    await noPrivate(await until(privateRead(w, auth), () => fail502(w)));
+  });
+  test(`ELI-364 ${mode}: a read while the copy is being checked and kept joins that download, not a second one`, async () => {
+    const w = worker();
+    const open = privateRead(w, auth);
+    await asked(w, chatUrl(CHAT), 1);
+    const check = heldCheck(w);
+    w.net.answer(chatUrl(CHAT), chat(CHAT, "private A"));
+    await open;
+    await turnsUntil(() => check.held.length > 0);
+    const refresh = privateRead(w, auth, { open: false });
+    await turnsUntil(() => check.held.length > 1);   // its own first check
+    check.release("A", 1);
+    await refresh.decided;   // it has joined, and only then is the copy kept
+    check.release("A");
+    assert.equal(await text(refresh), "private A");
+    assert.equal(w.net.count(chatUrl(CHAT)), 1);
+  });
+  test(`ELI-364 ${mode}: kept chats outlive a worker the browser stopped, for the same verified user`, async () => {
+    const w = worker();
+    await seedPrivate(w, auth);
+    const next = worker({ storage: w.caches });
+    await opened(next, OTHER, chat(OTHER, "another chat"), { auth });   // the first verified read of the new worker
+    next.net.asked.length = 0;
+    assert.equal(await text(await until(privateRead(next, auth), () => fail502(next))), "private A");
+  });
+  test(`ELI-364 ${mode}: after a restart, another user's first verified read drops the first user's kept chats`, async () => {
+    const w = worker();
+    await seedPrivate(w, auth);
+    const next = worker({ storage: w.caches });
+    next.authn.user = "B";
+    const asB = auth ? TOKEN_B : null;
+    await noPrivate(await until(privateRead(next, asB), () => fail502(next)));
+    await next.settled();
+    for (const m of w.caches.stores.values()) assert.ok(!m.has(chatUrl(CHAT)));
+  });
+
+  // A chat opened before, not changed on the server since it was kept: its copy, as soon as the server's (small) chat list
+  // says so. The list's time alone is not proof: Open WebUI writes parts of a reply some seconds after it moves that time
+  // (0.14.3), so a copy read soon after it is never taken for current.
+  const finished = (says, savedAt = SAVED_AT, done = true) => JSON.stringify({ id: CHAT, updated_at: savedAt, current_message_id: "m",
+    chat: { history: { text: says, currentId: "m", messages: { m: { id: "m", role: "assistant", done } } } } });
+  const listed = (savedAt) => JSON.stringify([{ id: OTHER, updated_at: 1 }, { id: CHAT, updated_at: savedAt }]);
+  async function seeded(readAfterS = LONG_AFTER_S, body = finished("kept")) {
+    const w = worker();
+    const first = privateRead(w, auth);
+    await asked(w, chatUrl(CHAT), 1);
+    for (const a of w.net.asked) if (a.url === chatUrl(CHAT)) {
+      a.done = true;
+      a.resolve(new SiteResponse(body, { headers: { "content-type": "application/json", date: new Date((SAVED_AT + readAfterS) * 1000).toUTCString() } }));
+    }
+    await first;
+    w.net.fail(LIST);
+    await w.settled();
+    return w;
+  }
+  test(`ELI-364 ${mode}: a chat not changed since it was kept shows while the server is still busy with it`, async () => {
+    const w = await seeded();
+    const open = privateRead(w, auth);
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, listed(SAVED_AT));
+    const res = await open;   // the chat's own read was never answered
+    assert.equal(await text(res), "kept");
+    assert.equal(res.headers.get(KEPT), null, "current: no 'Updating…', no locked box");
+  });
+  for (const [why, readAfterS, body, list] of [
+    ["changed since", LONG_AFTER_S, finished("kept"), listed(SAVED_AT + 1)],
+    ["not in the list", LONG_AFTER_S, finished("kept"), JSON.stringify([])],
+    ["read right after its last change", 5, finished("kept"), listed(SAVED_AT)],
+    ["its last reply was still running", LONG_AFTER_S, finished("kept", SAVED_AT, false), listed(SAVED_AT)],
+    ["the list is not a list", LONG_AFTER_S, finished("kept"), "{}"],
+  ]) test(`ELI-364 ${mode}: ${why}: the network's copy, never the kept one first`, async () => {
+    const w = await seeded(readAfterS, body);
+    const open = privateRead(w, auth);
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, list);
+    await asked(w, chatUrl(CHAT), 2);
+    await turn();
+    w.net.answer(chatUrl(CHAT), finished("fresh", SAVED_AT + 1));
+    assert.equal(await text(open), "fresh");
+  });
+  test(`ELI-364 ${mode}: an unchanged kept chat is never given to another user, whatever the list says`, async () => {
+    const w = await seeded();
+    w.authn.user = "B";
+    const open = privateRead(w, auth && TOKEN_B);
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, listed(SAVED_AT));
+    await asked(w, chatUrl(CHAT), 2);
+    w.net.answer(chatUrl(CHAT), finished("b's own"));
+    assert.equal(await text(open), "b's own");
+  });
+
+  // Option B: a page whose Open WebUI asks again after a kept copy and swaps the answer in (oc-push.js ocChatFromKept) says
+  // so on its open read. It gets the kept copy at once, marked, whether or not the chat changed; its refresh decides.
+  const openKept = (w) => privateRead(w, auth, { open: "kept" });
+  test(`ELI-364 ${mode}: the kept copy at once, marked, with the server still busy; the refresh is the server's, one download`, async () => {
+    const w = await seeded();
+    const res = await openKept(w);   // neither the list nor the chat was answered
+    assert.equal(await text(res), "kept");
+    assert.equal(res.headers.get(KEPT), "1", "marked: never taken for current");
+    const refresh = privateRead(w, auth, { open: false });
+    await asked(w, LIST, 2);
+    await asked(w, chatUrl(CHAT), 2);
+    await refresh.decided;   // it has joined the open's read
+    w.net.answer(LIST, listed(SAVED_AT + 1));
+    w.net.answer(chatUrl(CHAT), finished("fresh", SAVED_AT + 1));
+    const now = await refresh;
+    assert.equal(await text(now), "fresh");
+    assert.equal(now.headers.get(KEPT), null);
+    assert.equal(w.net.count(chatUrl(CHAT)), 2, "the seeding one and one more");
+  });
+  test(`ELI-364 ${mode}: not changed: the refresh ends as soon as the list says so, not after the whole chat`, async () => {
+    const w = await seeded();
+    await openKept(w);
+    const refresh = privateRead(w, auth, { open: false });
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, listed(SAVED_AT));
+    const res = await refresh;   // the chat's own read was never answered
+    assert.equal(await text(res), "kept");
+    assert.equal(res.headers.get(KEPT), null);
+  });
+  // A switch inside the page: Open WebUI shows the chat from its own memory and asks for it once ("check").
+  const check = (w) => privateRead(w, auth, { open: "check" });
+  test(`ELI-364 ${mode}: a switch inside the page, not changed: done as soon as the list says so, not after the whole chat`, async () => {
+    const w = await seeded();
+    const refresh = check(w);
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, listed(SAVED_AT));
+    const res = await refresh;   // the chat's own read was never answered
+    assert.equal(await text(res), "kept");
+    assert.equal(res.headers.get(KEPT), null);
+  });
+  for (const [why, body, act] of [
+    ["changed", finished("kept"), (w) => w.net.answer(LIST, listed(SAVED_AT + 1))],
+    ["the list fails", finished("kept"), (w) => w.net.fail(LIST)],
+    ["the list has a server error", finished("kept"), (w) => w.net.answer(LIST, "down", BAD_GATEWAY)],
+    ["the list is not answered at all", finished("kept"), () => {}],
+    ["its last reply was still running", finished("kept", SAVED_AT, false), (w) => w.net.answer(LIST, listed(SAVED_AT))],
+  ]) test(`ELI-364 ${mode}: a switch inside the page, ${why}: the server's copy and nothing before it`, async () => {
+    const w = await seeded(LONG_AFTER_S, body);
+    const refresh = check(w);
+    let got = false;
+    refresh.then(() => { got = true; });
+    await asked(w, LIST, 2);
+    await asked(w, chatUrl(CHAT), 2);
+    await refresh.decided;
+    act(w);
+    await turn();
+    await turn();
+    assert.equal(got, false);
+    w.net.answer(chatUrl(CHAT), finished("fresh", SAVED_AT + 1));
+    const res = await refresh;
+    assert.equal(await text(res), "fresh");
+    assert.equal(res.headers.get(KEPT), null);
+  });
+  test(`ELI-364 ${mode}: a list that fails is not left an open request`, async () => {
+    const w = await seeded();
+    const refresh = check(w);
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, "down", BAD_GATEWAY);
+    await until(refresh, () => w.net.answer(chatUrl(CHAT), finished("fresh", SAVED_AT + 1)));
+    assert.equal(w.net.asked.findLast((a) => a.url === LIST).answer.bodyUsed, true);
+  });
+  test(`ELI-364 ${mode}: a switch inside the page with no server: the kept copy is marked, never the current one`, async () => {
+    const w = await seeded();
+    const res = await until(check(w), () => { w.net.fail(LIST); fail502(w); });
+    assert.equal(res.headers.get(KEPT), "1");
+  });
+  test(`ELI-364 ${mode}: a later refresh (a reconnect) asks the server: what the list said at the open is not used again`, async () => {
+    const w = await seeded();
+    await openKept(w);
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, listed(SAVED_AT));
+    w.net.answer(chatUrl(CHAT), finished("kept"));
+    await w.settled();
+    const later = privateRead(w, auth, { open: false });
+    await asked(w, chatUrl(CHAT), 3);
+    w.net.answer(chatUrl(CHAT), finished("fresh", SAVED_AT + 1));
+    assert.equal(await text(later), "fresh");
+  });
+  test(`ELI-364 ${mode}: a copy whose last reply was still running is not opened from`, async () => {
+    const w = await seeded(LONG_AFTER_S, finished("half", SAVED_AT, false));
+    const open = openKept(w);
+    await asked(w, chatUrl(CHAT), 2);
+    w.net.answer(chatUrl(CHAT), finished("whole", SAVED_AT + 1));
+    assert.equal(await text(open), "whole");
+  });
+  test(`ELI-364 ${mode}: no kept copy before the account is checked, and none at all for another user or a signed-out one`, async () => {
+    for (const user of ["B", null]) {
+      const w = await seeded();
+      const check = heldCheck(w);
+      const open = openKept(w);
+      let answered = false;
+      open.finally(() => { answered = true; });
+      await turnsUntil(() => check.held.length > 0);
+      await turn();
+      assert.equal(answered, false, "nothing while the check is on its way");
+      check.release(user);
+      const res = await until(open, () => fail502(w));
+      await noPrivate(res);
+      await w.settled();
+    }
+  });
+  test(`ELI-364 ${mode}: a sign-out in another tab while the account is being checked: no kept copy`, async () => {
+    const w = await seeded();
+    const check = heldCheck(w);
+    const open = openKept(w);
+    await turnsUntil(() => check.held.length > 0);
+    const logout = transition(w, logoutPath, auth);
+    check.release("A");
+    await noPrivate(await until(open, () => fail502(w)));
+    w.net.answer(logoutPath, "{}");
+    await logout;
+  });
+}

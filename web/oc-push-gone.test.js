@@ -661,3 +661,19 @@ test("no bar flashes while the first try is running: none if it works, one after
     assert.equal(p.bell.dataset.off, works ? "" : "off");
   }
 });
+
+test("the first try waits, a tap turns it on, then the first try fails: on is on, no bar and no error", async () => {
+  let fail, tries = 0;
+  const { p, bars } = watched(NONE, {...FAILS, onSubscribe: () => (tries++ ? undefined
+    : new Promise((ok, no) => { fail = () => no(new Error("push service error")); }))});
+  await until("the first try on its way", () => p.bell && fail);
+  await p.sandbox.ocPushEnable();
+  await settle();
+  assert.equal(p.bell.dataset.off, "", "on after the tap");
+  fail();
+  await p.sandbox.ocPushReady;
+  await settle();
+  assert.deepEqual(bars.filter((x) => x === BAR), []);
+  assert.equal(p.bell.dataset.off, "");
+  assert.doesNotMatch(p.sandbox.ocPushState || "", /^error:/);
+});
