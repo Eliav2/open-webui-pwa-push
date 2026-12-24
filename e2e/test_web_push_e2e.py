@@ -3220,7 +3220,8 @@ def test_a_chat_left_while_updating_is_not_shown_beside_from_its_old_copy(owui, 
         try:
             page.get_by_text("Kept side reply " + tag).first.wait_for(timeout=WAIT_MS)
             switch(page, parent)   # its panel is on the side chat
-            page.locator("[id^='chat-panel-']").first.wait_for(timeout=WAIT_MS)
+            # the tab beside has asked for the chat; the worker joins that to the read already held
+            page.wait_for_function("(c) => window.ocPushKept.reading[c] > 0", arg=side, timeout=WAIT_MS)
             page.wait_for_timeout(NOTHING_SENT_S * 1000)   # the old copy would be there at once
             shot(page, "web-push-beside-not-old")
             assert page.get_by_text("Kept side reply " + tag).count() == 0
