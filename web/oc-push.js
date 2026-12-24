@@ -337,15 +337,24 @@
       catch (error) { await fresh.unsubscribe(); throw error; }
       return fresh;
     };
-    sub ||= await subscribe();
-    let result = await save(sub, a);
-    // Retired by the push service: a new subscription in its place.
-    if (result === GONE) {
+    // This device's address is lost and is made again without a tap. That can fail, or take Chrome minutes: the bell says "Off"
+    // meanwhile, and a failure is offered like any loss (offer(): once for it, and its × holds).
+    const lost = !explicit && (cookie || !sub);
+    if (lost) loadMutes().then(placeBell).catch(() => {});
+    const register = async () => {
+      sub ||= await subscribe();
+      const first = await save(sub, a);
+      if (first !== GONE) return first;
+      // Retired by the push service: a new subscription in its place.
       await validate(a);
       await sub.unsubscribe();
       sub = await subscribe();
-      result = await save(sub, a);
-    }
+      return save(sub, a);
+    };
+    const result = await register().catch((error) => {
+      if (lost && current(a)) offer();
+      throw error;
+    });
     check(a);
     if (explicit && result !== GONE) {
       await validate(a);
@@ -355,12 +364,14 @@
     }
     store.set("ocPushUser", user);
     store.set(WANTED, user);
+    if (result === GONE) {   // the new one too: still lost
+      if (lost) offer();
+      return result;
+    }
     store.set(OFFER_KEY, "");
     store.set(BLOCKED_KEY, "");
-    if (result !== GONE) {
-      saves++;
-      await onHere(sub.endpoint);
-    }
+    saves++;
+    await onHere(sub.endpoint);
     return result;
   }
 

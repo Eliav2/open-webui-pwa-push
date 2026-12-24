@@ -516,6 +516,40 @@ def test_a_lost_device_is_offered_again_and_its_bell_says_off(owui, pw):
         ctx.close()
 
 
+def test_a_lost_device_that_cannot_be_made_again_is_offered(owui, pw):
+    """ELI-713: the address is lost, the page makes a new one by itself, and the browser refuses: offered. Closed, it stays
+    closed on the next load, the bell says Off, and once the browser can again the device comes back by itself."""
+    token = plain_account()[0]
+    chat = api("/api/v1/chats/new", {"chat": {"title": "Chat Refused", "models": ["stub"], "messages": [],
+                                              "history": {"messages": {}, "currentId": None}}}, token)["id"]
+    ctx, page, endpoint = notified_device(pw, token)
+    bar = page.locator("#oc-push-offer")
+    ctx.add_init_script("""if (window.PushManager && localStorage.getItem('ocE2eRefuse'))
+        PushManager.prototype.subscribe = () => Promise.reject(new DOMException('push service error', 'AbortError'));""")
+
+    def opened():
+        page.goto(f"{BASE}/c/{chat}")
+        state_now = ready(page)
+        page.locator("#oc-push-bell").wait_for(timeout=WAIT_MS)
+        return state_now, page.evaluate(BELL_SAYS)["off"]
+
+    try:
+        put_state(token, {"gone": json.dumps([fingerprint(endpoint)]), "subscriptions": "[]"})
+        page.evaluate("() => localStorage.setItem('ocE2eRefuse', '1')")
+        state_now, off = opened()
+        assert state_now.startswith("error:") and off == "off"
+        bar.wait_for(timeout=WAIT_MS)
+        shot(page, "refused-offered")
+        bar.get_by_role("button", name="Dismiss").click()
+        state_now, off = opened()
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        assert state_now.startswith("error:") and off == "off" and not bar.is_visible()
+        page.evaluate("() => localStorage.removeItem('ocE2eRefuse')")
+        assert opened()[0] == "saved" and device_on(page)
+    finally:
+        ctx.close()
+
+
 def test_another_account_signed_in_ends_the_first_ones_notifications_here(owui, pw):
     """The browser's login becomes another account's without a sign-out in the app: the first one's push address goes, and
     nothing is turned on for the second."""
