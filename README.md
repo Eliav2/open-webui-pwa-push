@@ -368,8 +368,10 @@ Each part is separate:
   ```bash
   e2e/stack.sh up /tmp/web-push-e2e openclaw_pipe.py
   E2E_RUN=/tmp/web-push-e2e WEB_PUSH_E2E=1 xvfb-run -a uv run --with playwright==1.64.0 --with pytest pytest -q e2e/test_web_push_e2e.py
-  e2e/stack.sh down /tmp/web-push-e2e
+  e2e/stack.sh down /tmp/web-push-e2e passed   # or failed
   ```
+
+  `down … passed` removes the run's data folder and keeps the logs (`owui.log`, `wrangler.log`); with `failed`, or without a result, the data stays too. The Chrome profiles a run made are removed when it ends; `E2E_KEEP_PROFILES=1` keeps them.
 
   The tests that need a real push first check that this host reaches Google's push service (`android.clients.google.com`, `mtalk.google.com:5228`, `fcm.googleapis.com`); if not, they fail at once and say which, and the rest still run.
 

@@ -98,7 +98,7 @@ jobs:
           tail -n 200 "$E2E_RUN/wrangler.log"
       - name: Stack down
         if: always()
-        run: e2e/stack.sh down "$E2E_RUN"
+        run: e2e/stack.sh down "$E2E_RUN" ${{ job.status == 'success' && 'passed' || 'failed' }}
 
   e2e-cookie:
     # Real Google Chrome, the real push service (FCM), the Worker under wrangler dev and a throwaway Open WebUI
@@ -136,7 +136,7 @@ jobs:
           tail -n 200 "$E2E_RUN/wrangler.log"
       - name: Stack down
         if: always()
-        run: e2e/stack.sh down "$E2E_RUN"
+        run: e2e/stack.sh down "$E2E_RUN" ${{ job.status == 'success' && 'passed' || 'failed' }}
 
   secrets:
     name: Secret scan

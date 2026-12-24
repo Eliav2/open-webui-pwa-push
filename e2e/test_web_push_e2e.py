@@ -22,7 +22,6 @@ import socket
 import subprocess
 import threading
 import time
-import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,6 +29,7 @@ import uuid
 import warnings
 
 import past_this_script
+import profiles
 import pytest
 
 # Runs only against a stack this machine started (stack.sh up); the unit job skips it.
@@ -557,7 +557,7 @@ def page_trace(request):
 def chrome(pw, profile=None):
     """Google Chrome with its own new profile (or `profile`, to open it again), as a phone-sized window."""
     ctx = pw.chromium.launch_persistent_context(
-        profile or tempfile.mkdtemp(prefix="webpush-e2e-"), executable_path=CHROME, headless=False,
+        profile or profiles.new_profile(), executable_path=CHROME, headless=False,
         args=["--no-sandbox"], viewport={"width": 390, "height": 844},
         ignore_default_args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
     ctx.set_default_navigation_timeout(WAIT_MS)   # a load waits as long as any other state here
@@ -1516,7 +1516,7 @@ def test_a_real_tap_on_a_folders_menu_is_seen_on_a_phone(owui, pw):
     saved = before.get("subscriptions") or NO_SUBSCRIPTIONS   # a user who never saved any has none set
     put_state(token, {"subscriptions": json.dumps(json.loads(saved) + [TAP_DEVICE])})
     ctx = pw.chromium.launch_persistent_context(
-        tempfile.mkdtemp(prefix="webpush-e2e-"), executable_path=CHROME, headless=False, args=["--no-sandbox"],
+        profiles.new_profile(), executable_path=CHROME, headless=False, args=["--no-sandbox"],
         viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
     sign_in(ctx, token)
     try:
@@ -2709,7 +2709,7 @@ def test_a_folders_tab_view_reloads_into_a_chats_fresh_copy_once_and_does_not_lo
         "groups": [{"id": "default", "tabIds": [x["id"] for x in tabs], "activeId": tabs[1]["id"]}],
         "activeGroupId": "default", "layout": {"type": "group", "groupId": "default"}}}}, token)
     ctx = pw.chromium.launch_persistent_context(
-        tempfile.mkdtemp(prefix="webpush-e2e-"), executable_path=CHROME, headless=False, args=["--no-sandbox"],
+        profiles.new_profile(), executable_path=CHROME, headless=False, args=["--no-sandbox"],
         viewport={"width": 1440, "height": 900},   # a desktop: a phone shows one chat at a time, with no tabs
         ignore_default_args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
     ctx.set_default_navigation_timeout(WAIT_MS)
@@ -2976,7 +2976,7 @@ def test_the_bell_is_in_a_folders_chat_tab_for_that_tabs_chat(owui, pw):
     token = owui
     fid, (a, b) = folder_with_tabs(token, ["Bell Tab A", "Bell Tab B"])
     ctx = pw.chromium.launch_persistent_context(
-        tempfile.mkdtemp(prefix="webpush-e2e-"), executable_path=CHROME, headless=False, args=["--no-sandbox"],
+        profiles.new_profile(), executable_path=CHROME, headless=False, args=["--no-sandbox"],
         viewport={"width": 1440, "height": 900},
         ignore_default_args=["--disable-background-networking", "--disable-component-update", "--disable-sync"])
     ctx.set_default_navigation_timeout(WAIT_MS)
@@ -3648,7 +3648,7 @@ def test_a_draft_outlives_the_app_being_closed_and_opened_again(owui, pw):
     life of the tab (sessionStorage)."""
     chat, _ = new_chat(owui, "stub", "Chat Draft Cold " + uuid.uuid4().hex[:6])
     text = "a draft typed before the app closed"
-    profile = tempfile.mkdtemp(prefix="webpush-e2e-")
+    profile = profiles.new_profile()
     ctx = chrome(pw, profile)
     try:
         page = signed_in(ctx, owui)
