@@ -611,13 +611,17 @@
   }
   // Open WebUI's chat view as the worker serves it (oc-sw.js CHAT_VIEW, ELI-364) shows a kept copy as it shows one from its own
   // memory, and swaps the server's in. It then says ocChatFromKept, and calls these: is this chat (what a read gave it) a
-  // kept copy; it asks the server again now (its next read is no open, and the chat on screen is not the server's yet); the
+  // kept copy; it asks the server again now (its next read is no open, and the chat on screen is not the server's yet; the first
+  // after a switch to a chat it had in its own memory is a check: OPEN_CHECKS); the
   // server's copy is the one on screen. With the stock view the mark ends when the refresh is read, as below.
   const swaps = () => window.ocChatFromKept === true;
   const keptAnswers = new WeakSet();
   window.ocKeptChat = (chat) => !!chat && keptAnswers.has(chat);
   window.ocChatRefresh = (id) => {
-    if (id === opening) opening = "";
+    if (id === opening) {
+      opening = "";
+      checking = id;
+    }
     if (id !== chatIdNow()) return;
     swapping = id;
     keptMark(id);
@@ -761,10 +765,11 @@
   // stays marked until such a read comes and Open WebUI has read its body: it
   // merges it into the chat on screen right then.
   const CHAT_READ = /^\/api\/v1\/chats\/([0-9a-f-]+)$/;
-  const KEPT_HEADER = "x-oc-kept", OPEN_READ = "x-oc-open", OPEN_SWAPS = "kept";   // oc-sw.js
+  const KEPT_HEADER = "x-oc-kept", OPEN_READ = "x-oc-open", OPEN_SWAPS = "kept", OPEN_CHECKS = "check";   // oc-sw.js
   const GET = "GET";
   let onChat = chatIdNow();    // the chat the page is on
   let opening = onChat;        // the chat the page went to, its open read not yet sent
+  let checking = "";           // the chat shown from Open WebUI's own memory since that, its read not yet sent
   let askedEarly = "";            // a chat read before the page went to it: Open WebUI asks on a mouse press in the sidebar
   // Reloaded into a chat's fresh copy (below): its first read is not an open.
   const FRESH_RELOAD = "ocReloadedForFreshChat";
@@ -798,7 +803,7 @@
       opening = to === askedEarly ? "" : to;
       if (to) reloadedFor = "";
     }
-    askedEarly = "";
+    askedEarly = checking = "";
     readOnly();
   }
   window.ocFetchLayer((pageFetch) => function (input, init) {
@@ -818,6 +823,10 @@
     if (open) {
       if (!early) opening = "";
       headers.set(OPEN_READ, swaps() ? OPEN_SWAPS : "1");
+      init = { ...init, headers };
+    } else if (id === checking) {
+      checking = "";
+      headers.set(OPEN_READ, OPEN_CHECKS);
       init = { ...init, headers };
     }
     // A read is on its way until its body is read, not only its headers: a big chat's body can still be

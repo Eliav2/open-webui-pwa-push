@@ -382,13 +382,39 @@ test("ELI-364: updating until the server's copy is on screen, not only read", as
   assert.deepEqual(p.reloads, []);
 });
 
-test("ELI-364: a chat Open WebUI shows from its own memory: its refresh is not an open, so it is never given the kept copy", async () => {
+test("ELI-364: a chat Open WebUI shows from its own memory: its refresh asks for a check, never for the kept copy; a later one for neither", async () => {
   const p = page(A);
   chatView(p);
   p.go(B);
   p.sandbox.ocChatRefresh(B);
   await p.read(B, "network");
+  assert.equal(p.asked.at(-1).get("x-oc-open"), "check");
+  p.sandbox.ocChatRefresh(B);   // a reconnect
+  await p.read(B, "network");
   assert.equal(p.asked.at(-1).get("x-oc-open"), null);
+  p.go(A);
+  p.sandbox.ocChatRefresh(A);
+  p.go(B);   // gone before it was asked
+  p.go(A);
+  await p.read(A, "network");
+  assert.equal(p.asked.at(-1).get("x-oc-open"), "kept", "a chat read for its open again");
+});
+
+test("ELI-364: that check with no server: the chat stays marked and is asked for again, the kept copy is not taken for current", async () => {
+  const p = page(A);
+  chatView(p);
+  p.go(B);
+  p.sandbox.ocChatRefresh(B);
+  answers(p, kept(), network());
+  let got = null;
+  p.sandbox.fetch(url(B)).then((r) => { got = r; });
+  await p.settle();
+  assert.equal(got, null);
+  assert.equal(p.updating(), true);
+  p.socketUp();
+  await p.settle();
+  await p.settle();
+  assert.equal(got?.headers.get("x-oc-kept"), null);
 });
 
 for (const [why, failed] of [["the kept copy again (no network)", kept()], ["an error of the server", new Response("{}", { status: 502 })],

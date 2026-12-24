@@ -874,7 +874,9 @@ const ANSWERED_HEADER = "x-oc-answered";   // on a kept copy whose last message 
 // From the page script (oc-push.js): OPEN_READ on Open WebUI's first read of a chat
 // after the page went to it; OWN_READ on the script's own reads (a chat's folder).
 // OPEN_SWAPS: that page's chat view takes a kept copy and swaps the server's in after it (CHAT_VIEW).
-const OPEN_READ = "x-oc-open", OPEN_SWAPS = "kept";
+// OPEN_CHECKS: Open WebUI shows the chat from its own memory (a switch inside the page) and asks whether that is still it: the
+// kept copy only if the server's list says nothing changed, else the server's.
+const OPEN_READ = "x-oc-open", OPEN_SWAPS = "kept", OPEN_CHECKS = "check";
 const OWN_READ = "x-oc-own", OWN_FRESH = "fresh";
 const MIB = 1048576;
 // A chat bigger than this is not kept (the network on every open): keeping it
@@ -1174,7 +1176,7 @@ async function privateRead(e) {
     return res.clone();
   }
   if (!saved) return notSaved(res);
-  if (CHATS_KEPT && !own && req.headers.has(OPEN_READ) && saved.headers.has(ANSWERED_HEADER)) {
+  if (listed && req.headers.get(OPEN_READ) !== OPEN_CHECKS && saved.headers.has(ANSWERED_HEADER)) {
     tasksMoot.add(new URL(req.url).pathname.split("/").pop());
   }
   return saved;

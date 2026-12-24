@@ -1206,6 +1206,45 @@ for (const [mode, auth] of [["token", TOKEN_A], ["cookie", null]]) {
     assert.equal(await text(res), "kept");
     assert.equal(res.headers.get(KEPT), null);
   });
+  // A switch inside the page: Open WebUI shows the chat from its own memory and asks for it once ("check").
+  const check = (w) => privateRead(w, auth, { open: "check" });
+  test(`ELI-364 ${mode}: a switch inside the page, not changed: done as soon as the list says so, not after the whole chat`, async () => {
+    const w = await seeded();
+    const refresh = check(w);
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, listed(SAVED_AT));
+    const res = await refresh;   // the chat's own read was never answered
+    assert.equal(await text(res), "kept");
+    assert.equal(res.headers.get(KEPT), null);
+  });
+  for (const [why, body, act] of [
+    ["changed", finished("kept"), (w) => w.net.answer(LIST, listed(SAVED_AT + 1))],
+    ["the list fails", finished("kept"), (w) => w.net.fail(LIST)],
+    ["the list has a server error", finished("kept"), (w) => w.net.answer(LIST, "down", BAD_GATEWAY)],
+    ["the list is not answered at all", finished("kept"), () => {}],
+    ["its last reply was still running", finished("kept", SAVED_AT, false), (w) => w.net.answer(LIST, listed(SAVED_AT))],
+  ]) test(`ELI-364 ${mode}: a switch inside the page, ${why}: the server's copy and nothing before it`, async () => {
+    const w = await seeded(LONG_AFTER_S, body);
+    const refresh = check(w);
+    let got = false;
+    refresh.then(() => { got = true; });
+    await asked(w, LIST, 2);
+    await asked(w, chatUrl(CHAT), 2);
+    await refresh.decided;
+    act(w);
+    await turn();
+    await turn();
+    assert.equal(got, false);
+    w.net.answer(chatUrl(CHAT), finished("fresh", SAVED_AT + 1));
+    const res = await refresh;
+    assert.equal(await text(res), "fresh");
+    assert.equal(res.headers.get(KEPT), null);
+  });
+  test(`ELI-364 ${mode}: a switch inside the page with no server: the kept copy is marked, never the current one`, async () => {
+    const w = await seeded();
+    const res = await until(check(w), () => { w.net.fail(LIST); fail502(w); });
+    assert.equal(res.headers.get(KEPT), "1");
+  });
   test(`ELI-364 ${mode}: a later refresh (a reconnect) asks the server: what the list said at the open is not used again`, async () => {
     const w = await seeded();
     await openKept(w);
