@@ -594,6 +594,12 @@
   const NEEDS_CONNECTION = "verify";   // oc-sw.js
   let notSavedWhy = "", parkedWhy = "";
   const keptChats = new Set();   // chats whose kept copy Open WebUI has, not yet the network's
+  // Chats whose copy in this page, on screen or in Open WebUI's memory, is not the server's. This outlasts the mark, which ends at
+  // the hard stop and on leaving the chat; only the server's copy on screen ends it (ocChatCurrent). So with the stock chat view,
+  // which does not say that, it counts only until the hard stop's reload is through.
+  const oldCopies = new Set();
+  const oldCopy = (id) => keptChats.has(id) || (oldCopies.has(id) && (swaps() || (reloadStarted && id === chatIdNow())));
+  window.ocOldCopy = oldCopy;   // a tab beside does not start from it (oc-sw.js CHAT_VIEW)
   // The mark ends when Open WebUI reads the network's copy. Open WebUI 0.13.5 does not always ask again (a fast
   // switch between two chats cuts its refresh), which left the chat "Updating…" with the box locked for good
   // (ELI-561). So it also ends on leaving the chat, and at this hard stop: the network's copy is then loaded
@@ -602,6 +608,7 @@
   const keptStops = new Map();   // chat -> the timer of its hard stop
   function keptMark(id) {
     keptChats.add(id);
+    oldCopies.add(id);
     clearTimeout(keptStops.get(id));
     keptStops.set(id, setTimeout(() => keptStop(id), KEPT_STOP_MS));
   }
@@ -653,6 +660,7 @@
   window.ocChatCurrent = (id, show) => {
     const pick = picked.get(id);
     keptClear(id);
+    oldCopies.delete(id);
     if (id !== chatIdNow()) beside.add(id);
     if (pick) show?.(pick);
     if (id === chatIdNow()) endHold(true);
@@ -717,7 +725,7 @@
   window.ocChatPicked = (id) => picked.has(id);
   function savedOnKept(url, method, init) {
     const id = method === POST && url.origin === location.origin && (url.pathname.match(CHAT_READ) || [])[1];
-    if (!id || !keptChats.has(id) || typeof init?.body !== TEXT) return undefined;
+    if (!id || !oldCopy(id) || typeof init?.body !== TEXT) return undefined;
     const body = parse(init.body, "{}");
     if (body.chat?.messages) {
       const at = body.chat.history?.currentId;

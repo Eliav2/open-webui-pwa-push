@@ -3201,6 +3201,37 @@ def test_a_chat_in_a_tab_beside_waits_for_the_servers_copy_and_takes_a_message(o
         ctx.close()
 
 
+@needs_chats
+def test_a_chat_left_while_updating_is_not_shown_beside_from_its_old_copy(owui, pw):
+    """ELI-732: a chat left before the server's copy came is in Open WebUI's own memory as its kept copy, unmarked. A tab beside
+    another chat waits for the server's instead of starting from that."""
+    tag = uuid.uuid4().hex[:6]
+    parent, answer = new_chat(owui, "stub", "Chat Parent " + tag)
+    say(owui, parent, answer, "Parent reply " + tag)
+    side, msg = side_chat(owui, parent, "a side question " + tag)
+    say(owui, side, msg, "Kept side reply " + tag)
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        page.set_viewport_size({"width": 1400, "height": 900})
+        warm_kept(page, side)
+        gate, _newest = reopened_behind(ctx, page, owui, side, other, tag)
+        try:
+            page.get_by_text("Kept side reply " + tag).first.wait_for(timeout=WAIT_MS)
+            switch(page, parent)   # its panel is on the side chat
+            page.locator("[id^='chat-panel-']").first.wait_for(timeout=WAIT_MS)
+            page.wait_for_timeout(NOTHING_SENT_S * 1000)   # the old copy would be there at once
+            shot(page, "web-push-beside-not-old")
+            assert page.get_by_text("Kept side reply " + tag).count() == 0
+        finally:
+            gate.release()
+        page.get_by_text("Away reply " + tag).first.wait_for(timeout=WAIT_MS)
+        assert page.evaluate("(c) => window.ocOldCopy(c)", side) is False
+    finally:
+        ctx.close()
+
+
 DRIPS, DRIP_S = 14, 0.5   # 7 s in all: longer than the page waits for a silent answer (oc-push.js SEND_STALL_MS), never silent that long
 
 
