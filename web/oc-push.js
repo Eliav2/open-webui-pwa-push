@@ -609,8 +609,74 @@
     clearTimeout(keptStops.get(id));
     keptStops.delete(id);
   }
+  // Open WebUI's chat view as the worker serves it (oc-sw.js CHAT_VIEW, ELI-364) shows a kept copy as it shows one from its own
+  // memory, and swaps the server's in. It then says ocChatFromKept, and calls these: is this chat (what a read gave it) a
+  // kept copy; it asks the server again now (its next read is no open, and the chat on screen is not the server's yet); the
+  // server's copy is the one on screen. With the stock view the mark ends when the refresh is read, as below.
+  const swaps = () => window.ocChatFromKept === true;
+  const keptAnswers = new WeakSet();
+  window.ocKeptChat = (chat) => !!chat && keptAnswers.has(chat);
+  window.ocChatRefresh = (id) => {
+    if (id === opening) opening = "";
+    if (id !== chatIdNow()) return;
+    swapping = id;
+    keptMark(id);
+    readOnly();
+  };
+  // How many messages Open WebUI draws when the chat's last one changes from `from` to `to` (oc-sw.js CHAT_MESSAGES): for the
+  // swap, those that came in on top of its own count, so that none above the reader goes.
+  let swapping = "";   // the chat whose swap has not been drawn yet
+  window.ocShownCount = (messages, from, to, count) => {
+    if (!swapping || swapping !== chatIdNow() || !from) return count;
+    let more = 0;
+    const seen = new Set();
+    for (let id = to; id && id !== from; id = messages[id]?.parentId) {
+      if (seen.has(id)) return count;
+      seen.add(id);
+      more++;
+      if (!messages[id]?.parentId) return count;   // `from` is not above `to`: another branch or chat
+    }
+    swapping = "";
+    return count === null ? null : count + more;
+  };
+  window.ocChatCurrent = (id) => {
+    keptClear(id);
+    readOnly();
+  };
+  // The refresh of a kept chat must bring the server's copy. No answer, an error of the server, or the kept copy again are
+  // none: Open WebUI would empty the chat and go home, or take the old copy for current. It waits, still marked, and
+  // asks again when the network or Open WebUI's socket is back, or the page is looked at again.
+  let backAgain = [];
+  const back = () => { for (const ok of backAgain.splice(0)) ok(); };
+  const noAnswer = (res) => !res || res.status >= SERVER_ERRORS || res.headers.has(KEPT_HEADER) || res.headers.has(NOT_SAVED_HEADER);
+  async function serversCopy(ask, signal) {
+    for (;;) {
+      const res = await ask().catch(() => null);
+      if (signal?.aborted) throw signal.reason;
+      if (!noAnswer(res)) return res;
+      await new Promise((ok, stop) => {
+        backAgain.push(ok);
+        signal?.addEventListener("abort", () => stop(signal.reason), { once: true });
+      });
+    }
+  }
+  addEventListener("online", back);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === VISIBLE) back(); });
+  // A message sent now would hang on the old copy's last message. The box is locked (lockComposer); so are the buttons in the
+  // messages (a follow-up, regenerate), and what still asks for a reply (a shortcut, the outbox) is refused before it leaves:
+  // with TOO_EARLY, which says nothing against the message (tryLater), so one that waits goes on waiting.
+  const MESSAGE_BUTTONS = "#messages-container button, [id^='note-messages-'] button";
+  document.addEventListener("click", (e) => {
+    if (!swaps() || !locked() || !e.target?.closest?.(MESSAGE_BUTTONS)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+  function sentOnKept(url, init) {
+    if (!swaps() || offline || !keptChats.size || ![COMPLETIONS, BOUND_SEND].includes(url.pathname) || typeof init?.body !== TEXT) return false;
+    return keptChats.has(parse(init.body, "{}")?.chat_id);
+  }
   Object.defineProperty(window, "ocPushKept", {   // for tests and tools, like ocPushState
-    get: () => ({ kept: [...keptChats], reading: Object.fromEntries(reading), stops: [...keptStops.keys()], refreshed: [...refreshedKept] }),
+    get: () => ({ kept: [...keptChats], reading: Object.fromEntries(reading), stops: [...keptStops.keys()], replies: [...replyWaiting.keys()], refreshed: [...refreshedKept] }),
   });
   // The reload into a chat's network copy (the hard stop, the resync): that load's
   // first read is not an open (FRESH_RELOAD), and a reply waiting from a notification goes along (?oc-reply).
@@ -634,6 +700,7 @@
     // (reloadedFor), and not when the read after a reload, or Open WebUI's refresh, was answered the kept copy
     // again (refreshedKept: the network did not answer, e.g. the server is down: a reload would loop).
     const better = id === chatIdNow() && navigator.onLine && reloadedFor !== id && !refreshedKept.has(id);
+    if (swaps() && !better) return;   // still not the server's copy: still marked, until it is or the page leaves the chat
     keptClear(id);
     // The box stays locked until the page unloads: a reply put in it now would go with the page.
     if (better && reloadFresh(id)) return void setTimeout(readOnly, UNLOAD_GRACE_MS);
@@ -649,15 +716,15 @@
     else if (window.ocPushState === NO_PERMISSION) offer();
     readOnly();
   }
-  let unlocked = [];   // waiting for the message box to take text
+  const unlocked = [];   // waiting for the message box of the chat on screen to take text, or for the page to leave that chat
   const locked = () => !offline && updating();
-  const writable = () => (locked() ? new Promise((ok) => unlocked.push(ok)) : Promise.resolve());
+  const writable = (chat) => (locked() && chat === chatIdNow() ? new Promise((ok) => unlocked.push(ok)) : Promise.resolve());
+  const letGo = () => { for (const ok of unlocked.splice(0)) ok(); };
   function readOnly() {
     const on = locked();
     lockComposer(on);
     if (!on) {
-      for (const ok of unlocked) ok();
-      unlocked = [];
+      letGo();
     }
     if (on) relock.observe(document.documentElement, { childList: true, subtree: true });
     else relock.disconnect();
@@ -694,10 +761,11 @@
   // stays marked until such a read comes and Open WebUI has read its body: it
   // merges it into the chat on screen right then.
   const CHAT_READ = /^\/api\/v1\/chats\/([0-9a-f-]+)$/;
-  const KEPT_HEADER = "x-oc-kept", OPEN_READ = "x-oc-open";   // oc-sw.js
+  const KEPT_HEADER = "x-oc-kept", OPEN_READ = "x-oc-open", OPEN_SWAPS = "kept";   // oc-sw.js
   const GET = "GET";
   let onChat = chatIdNow();    // the chat the page is on
   let opening = onChat;        // the chat the page went to, its open read not yet sent
+  let askedEarly = "";            // a chat read before the page went to it: Open WebUI asks on a mouse press in the sidebar
   // Reloaded into a chat's fresh copy (below): its first read is not an open.
   const FRESH_RELOAD = "ocReloadedForFreshChat";
   let reloadedFor = "";   // the chat this page was reloaded into for its network copy, until the page leaves it
@@ -718,6 +786,7 @@
   function wentTo() {
     if (chatIdNow() === onChat) return;
     keptClear(onChat);   // the chat left shows nothing now: its mark must not wait for a read that is not coming
+    letGo();   // nor what waited for its box: the next chat can be locked too (its own kept copy)
     const to = chatIdNow();
     onChat = to;
     // Open WebUI 0.13.5 in a folder's tabs view goes to another page and back to the chat on every load (the URL is "/" for a
@@ -726,9 +795,10 @@
     // (ELI-570). Only a different chat is a new open, and clears the guard.
     if (to && to === reloadedFor) opening = "";
     else {
-      opening = to;
+      opening = to === askedEarly ? "" : to;
       if (to) reloadedFor = "";
     }
+    askedEarly = "";
     readOnly();
   }
   window.ocFetchLayer((pageFetch) => function (input, init) {
@@ -737,11 +807,17 @@
     const id = (init?.method || req?.method || GET).toUpperCase() === GET && url.origin === location.origin &&
       !url.search && (url.pathname.match(CHAT_READ) || [])[1];
     const headers = new Headers(init?.headers || req?.headers);
+    if (sentOnKept(url, init)) {
+      return Promise.resolve(new Response(JSON.stringify({ detail: "This chat is still updating. Send it again in a moment." }),
+        { status: TOO_EARLY, headers: { "Content-Type": "application/json" } }));
+    }
     if (!id || headers.has(OWN_READ)) return pageFetch.call(this, input, init);
-    const open = id === opening;
+    const early = id !== chatIdNow() && id !== reloadedFor;
+    const open = id === opening || early;
+    if (early) askedEarly = id;
     if (open) {
-      opening = "";
-      headers.set(OPEN_READ, "1");
+      if (!early) opening = "";
+      headers.set(OPEN_READ, swaps() ? OPEN_SWAPS : "1");
       init = { ...init, headers };
     }
     // A read is on its way until its body is read, not only its headers: a big chat's body can still be
@@ -755,8 +831,10 @@
       clearTimeout(cap);
       reading.set(id, reading.get(id) - 1);
     };
-    (init?.signal || req?.signal)?.addEventListener?.("abort", done, { once: true });
-    return pageFetch.call(this, input, init).then((res) => {
+    const signal = init?.signal || req?.signal;
+    signal?.addEventListener?.("abort", done, { once: true });
+    const ask = () => pageFetch.call(this, input, init);
+    return (!open && swaps() && keptChats.has(id) ? serversCopy(ask, signal) : ask()).then((res) => {
       if (res.headers.has(KEPT_HEADER)) done();   // the kept copy's body is local and at once
       else {
         cap = setTimeout(done, BODY_WAIT_MS);
@@ -773,7 +851,7 @@
         keptMark(id);
         if (!open) refreshedKept.add(id);
         readOnly();
-      } else if (keptChats.has(id)) {
+      } else if (keptChats.has(id) && !swaps()) {
         refreshedKept.delete(id);
         const body = res.json;
         res.json = function () {
@@ -783,6 +861,7 @@
       const json = res.json;
       res.json = function () {
         return json.call(this).then((v) => {
+          if (v && res.headers.has(KEPT_HEADER)) keptAnswers.add(v);
           const leaf = v?.chat?.history?.currentId;
           if (leaf) seenLeaf.set(id, leaf);
           if (v?.updated_at !== undefined) seenSaved.set(id, v.updated_at);
@@ -1291,7 +1370,7 @@
       setTimeout(() => { o.disconnect(); ok(find()); }, 15000);
     });
     // A locked box (offline, or the chat still its kept copy) takes no text: wait.
-    if (box) await writable();
+    if (box) await writable(id);
     // Still this chat's box (the page may have gone to another chat meanwhile).
     const now = chatIdNow() === id ? document.querySelector("#chat-input") : null;
     let put = false;
@@ -1425,6 +1504,7 @@
   const RUNNING_MARKS = ".animate-cursor-pulse, .shimmer, .animate-spin";   // Open WebUI's cursor, status shimmer, spinner
   let awayAt = 0, socketsEverUp = false;
   function socketUp() {
+    back();
     if (socketsEverUp) resyncSoon();
     if (socketLost && held) again();   // lost and back since the send that failed: the network is back
     socketsEverUp = true;
@@ -2145,7 +2225,7 @@
         if (own) {
           if (!res.ok) stale = body.chat_id;   // the page shows a send that failed
           answerOf(res).then(own.done);
-        } else if (behind && res.status === CONFLICT) sendFailed(body, writer, title);
+        } else if (behind && [CONFLICT, TOO_EARLY].includes(res.status)) sendFailed(body, writer, title);
         return res;
       }, (err) => {
         if (own) {   // its entries are still there
@@ -2286,7 +2366,7 @@
     if (!(await still(chat, list))) return void (another = true);   // Edit or Delete meanwhile: from the start, with what is left
     // The page shows a send that failed on the network: a fresh load first (its load sends what waits).
     if (stale === chat) return reloadStale(before);
-    await writable();
+    await writable(chat);
     const box = chatIdNow() === chat ? messageBox() : null;
     if (!box || writing(box) || text.length > FLUSH_TEXT_LIMIT) return;   // the person is writing: next time
     if (!fillBox(box, text)) return;
@@ -2297,9 +2377,10 @@
     // The last look, with nothing to wait for between it and the click: still to be sent, and the box holds that and no more.
     // (The person's own Enter in between has sent it: sending.out.)
     const goesOn = await still(chat, list).catch(() => false);
-    if (!sending.out && (!goesOn || chatIdNow() !== chat || !same(boxText(box), text))) {
+    // Not from a kept copy that came on screen meanwhile (locked()): once the server's is there.
+    if (!sending.out && (!goesOn || locked() || chatIdNow() !== chat || !same(boxText(box), text))) {
       sending = null;
-      another = !goesOn;
+      another = !goesOn || locked();
       return takeOut(box, chat, text);
     }
     sending.clicked = true;
