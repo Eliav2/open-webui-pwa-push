@@ -772,6 +772,9 @@ const GUARDED_ALERT = "R&&!I&&!(await window.ocNativeChatMuted?.(t.chat_id,E()?.
 // again first, as its own memory's copy is not used for one: they are sent once it loads. The page script is told when the
 // view asks again (ocChatRefresh) and when the server's copy is the one shown (ocChatCurrent). Not this build: the stock view,
 // which does not say ocChatFromKept, and an open waits for the network.
+// A send (submitPrompt) asks the page script first and may have to wait (ocHoldSend). Open WebUI has dropped its draft of the
+// message by then: it is saved again for the wait, so a reload brings the message back, unsent.
+const SUBMIT = "Do=async(w,{_raw:ae=!1,bridge:ye=null}={})=>{";
 const CHAT_VIEW = {
   path: "/_app/immutable/chunks/DCvcSbur.js",
   hash: "daa9403916235992b0a252513ac16550bfdf22de55ee6e820b3b5edca5f2fad2",
@@ -780,6 +783,8 @@ const CHAT_VIEW = {
     ["Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),",
       "Jr=Rt||window.ocKeptChat?.(sa)?{...e(Ce),messages:{...e(Ce).messages}}:null,Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt)),"],
     ["Ml(ke.chat.history,ae),await vi(w,!1)}catch", "Ml(ke.chat.history,ae),await vi(w,!1),window.ocChatCurrent?.(w)}catch"],
+    [SUBMIT, SUBMIT + "const oc=window.ocHoldSend?.(d(),()=>JSON.stringify([Mr(),Ka().length]));" +
+      "if(oc){fl(Nd(),d(),!1);if(!await oc)return{status:\"rejected\"};pu(d())}"],
   ],
   prefix: "window.ocChatFromKept=!0;",
 };

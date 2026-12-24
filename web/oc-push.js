@@ -551,9 +551,10 @@
   // (offline open on: its app cache is there), a pill says so. The message box
   // stays open: a message sent then waits on this device (the outbox, below).
   // A chat on screen from the copy the worker kept of it (oc-sw.js, kept chats)
-  // while the network is there gets the box locked (inert) and an "Updating…" pill
-  // until Open WebUI has the network's copy: a message sent on an old copy could
-  // branch off an old point of the chat.
+  // while the network is there gets an "Updating…" pill until Open WebUI has the
+  // network's copy, and nothing is sent from it: a message sent on an old copy could
+  // branch off an old point of the chat. A send waits (ocHoldSend); with the stock
+  // chat view, which can't make one wait, the box is locked (inert).
   const OFFLINE_PILL = "oc-offline", UPDATING_PILL = "oc-updating", NOT_SAVED_PILL = "oc-not-saved";
   const KEPT_APP = "oc-shell-v1";   // oc-sw.js SHELL
   const LOCKED = "ocOfflineLocked";   // data-oc-offline-locked on the locked composer
@@ -645,6 +646,7 @@
   };
   window.ocChatCurrent = (id) => {
     keptClear(id);
+    if (id === chatIdNow()) endHold(true);
     readOnly();
   };
   // The refresh of a kept chat must bring the server's copy. No answer, an error of the server, or the kept copy again are
@@ -659,6 +661,7 @@
       if (signal?.aborted) throw signal.reason;
       if (!noAnswer(res)) return res;
       res?.body?.cancel().catch(() => {});   // an answer nobody reads stays an open request
+      if (navigator.onLine) endHold(false, NOT_SENT);   // no network: readOnly
       await new Promise((ok, stop) => {
         backAgain.push(ok);
         signal?.addEventListener("abort", () => stop(signal.reason), { once: true });
@@ -667,8 +670,8 @@
   }
   addEventListener("online", back);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === VISIBLE) back(); });
-  // A message sent now would hang on the old copy's last message. The box is locked (lockComposer); so are the buttons in the
-  // messages (a follow-up, regenerate), and what still asks for a reply (a shortcut, the outbox) is refused before it leaves:
+  // A message sent now would hang on the old copy's last message. It is held (ocHoldSend); the buttons in the messages
+  // (a follow-up, regenerate) take no click, and what still asks for a reply (a shortcut, the outbox) is refused before it leaves:
   // with TOO_EARLY, which says nothing against the message (tryLater), so one that waits goes on waiting.
   const MESSAGE_BUTTONS = "#messages-container button, [id^='note-messages-'] button";
   document.addEventListener("click", (e) => {
@@ -690,7 +693,7 @@
     if (reloadStarted) return true;
     try { sessionStorage.setItem(FRESH_RELOAD, id); } catch (_) { return false; }
     reloadStarted = true;
-    setTimeout(() => { reloadStarted = false; }, UNLOAD_GRACE_MS);   // a reload that did not unload the page may go again
+    setTimeout(() => { reloadStarted = false; readOnly(); }, UNLOAD_GRACE_MS);   // a reload that did not unload the page may go again
     const reply = replyWaiting.get(id);
     if (reply) location.replace(location.pathname + "?" + new URLSearchParams({ [REPLY_PARAM]: reply }) + location.hash);
     else location.reload();
@@ -707,14 +710,51 @@
     const better = id === chatIdNow() && navigator.onLine && reloadedFor !== id && !refreshedKept.has(id);
     if (swaps() && !better) return;   // still not the server's copy: still marked, until it is or the page leaves the chat
     keptClear(id);
-    // The box stays locked until the page unloads: a reply put in it now would go with the page.
-    if (better && reloadFresh(id)) return void setTimeout(readOnly, UNLOAD_GRACE_MS);
+    if (better && reloadFresh(id)) return;   // locked until the page unloads: a reply put in the box now would go with the page
     readOnly();
   }
   const updating = () => keptChats.has(chatIdNow());
+  // Every way to send goes through Open WebUI's submitPrompt, and that asks here first (oc-sw.js CHAT_VIEW). null: it goes now.
+  // Otherwise the box stays as it is, and the send goes when the server's copy is on screen (ocChatCurrent) and `content()`, the
+  // box's text and files, is still what it was. A changed text or leaving the chat ends the hold; so does a check that failed or
+  // takes SEND_HOLD_MS, and that is said. Without a network the message goes to the outbox, as one sent offline does.
+  const SEND_HOLD_MS = 5000;
+  const NOT_SENT = "Not sent: this chat is still updating. Send it again in a moment.";
+  let holding = null;
+  window.ocHoldSend = (chat, content) => {
+    if (!locked() || chat !== chatIdNow()) return null;
+    if (holding) return Promise.resolve(false);   // Enter twice, or Enter and the button: one message
+    const was = content();
+    return new Promise((done) => {
+      holding = { done, stop: setTimeout(() => endHold(false, NOT_SENT), SEND_HOLD_MS) };
+      showHeld();
+    }).then((go) => go && content() === was);
+  };
+  function endHold(go, why) {
+    if (!holding) return;
+    const { done, stop } = holding;
+    holding = null;
+    clearTimeout(stop);
+    showHeld();
+    if (why) notice(why);
+    done(go);
+  }
+  // Open WebUI's send button has no loading state: a ring in place of its arrow.
+  let heldStyle = null;
+  function showHeld() {
+    const button = document.getElementById(SEND_BUTTON);
+    if (!holding) return button?.removeAttribute("aria-busy");
+    if (!heldStyle) {
+      heldStyle = document.createElement("style");
+      heldStyle.textContent = `#${SEND_BUTTON}[aria-busy] svg{animation:oc-held 1s linear infinite;border:2px solid;border-top-color:transparent;border-radius:50%}
+#${SEND_BUTTON}[aria-busy] path{display:none}@keyframes oc-held{to{transform:rotate(1turn)}}`;
+      document.head.appendChild(heldStyle);
+    }
+    button?.setAttribute("aria-busy", "true");
+  }
   // Open WebUI draws a new message box on each chat, and its first render can
   // replace what is in the page: both again while locked.
-  const relock = new MutationObserver(() => { lockComposer(true); showPills(); });
+  const relock = new MutationObserver(() => { lockComposer(!swaps()); showHeld(); showPills(); });
   async function offlinePill() {
     offline = !navigator.onLine && await caches.has(KEPT_APP).catch(() => false) && !navigator.onLine;
     if (!navigator.onLine) document.getElementById(OFFER)?.remove();
@@ -722,13 +762,18 @@
     readOnly();
   }
   const unlocked = [];   // waiting for the message box of the chat on screen to take text, or for the page to leave that chat
-  const locked = () => !offline && updating();
+  const locked = () => !offline && (updating() || reloadStarted);
   const writable = (chat) => (locked() && chat === chatIdNow() ? new Promise((ok) => unlocked.push(ok)) : Promise.resolve());
   const letGo = () => { for (const ok of unlocked.splice(0)) ok(); };
   function readOnly() {
     const on = locked();
-    lockComposer(on);
+    lockComposer(on && !swaps());
     if (!on) {
+      if (holding) {
+        const box = messageBox(), text = offline && outboxDb && box ? boxText(box) : "";
+        endHold(false, text ? "" : NOT_SENT);
+        if (text) queueFromBox(box, text);
+      }
       letGo();
     }
     if (on) relock.observe(document.documentElement, { childList: true, subtree: true });
@@ -792,6 +837,7 @@
   function wentTo() {
     if (chatIdNow() === onChat) return;
     keptClear(onChat);   // the chat left shows nothing now: its mark must not wait for a read that is not coming
+    endHold(false);
     letGo();   // nor what waited for its box: the next chat can be locked too (its own kept copy)
     const to = chatIdNow();
     onChat = to;
@@ -1865,7 +1911,9 @@
     else dropKey(draftKey(draftChat));
   }
   document.addEventListener("input", (e) => {
-    if (!e.isTrusted || !messageBox()?.contains(e.target) || !tokenUser()) return;
+    if (!e.isTrusted || !messageBox()?.contains(e.target)) return;
+    endHold(false);
+    if (!tokenUser()) return;
     draftOnScreen();
     if (!draftChat) return;
     touched = true;
@@ -2547,6 +2595,7 @@
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === VISIBLE) again(); });
   function boxWritten() {   // by the person. The box emptied by hand: what waited for that goes
     strokes += 1;
+    endHold(false);
     const box = messageBox();
     if ((waitingHere || reloadDue) && box && !boxText(box)) outboxNow();
   }

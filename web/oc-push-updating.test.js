@@ -46,7 +46,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
       serviceWorker: { controller: null, register: async () => reg, ready: Promise.resolve(reg), getRegistration: async () => reg, addEventListener: (t, f) => { if (t === "message") swListeners.push(f); }, startMessages() {} } },
     PushManager: class {}, Notification: { permission: "default", requestPermission: async () => "default" },
     caches: { has: async () => false, open: async () => ({ match: async () => undefined, put: async () => {}, delete: async () => false }) },
-    document: { documentElement: {}, body, visibilityState: "visible", createElement: element, addEventListener: (t, f) => { (docListeners[t] ||= []).push(f); },
+    document: { documentElement: {}, body, head: { appendChild() {} }, visibilityState: "visible", createElement: element, addEventListener: (t, f) => { (docListeners[t] ||= []).push(f); },
       getElementById: (id) => pills.get(id) || null, querySelector: () => null, querySelectorAll: () => [] },
     matchMedia: () => ({ matches: false }),
     localStorage: { getItem: (k) => (k === "token" && token ? token : null), setItem() {}, removeItem() {} },
@@ -563,4 +563,124 @@ test("ELI-364: the messages drawn grow by those the swap brings in, once; a chat
   p.sandbox.ocChatRefresh(A);
   p.go(B);
   assert.equal(count("b", "d"), 8, "another chat");
+});
+
+// ELI-364: Open WebUI's submitPrompt (Enter, the button, dictation, a voice call) asks ocHoldSend first (oc-sw.js CHAT_VIEW). While
+// the kept copy is on screen the send waits; the box stays as it is. `box`: Open WebUI's own text and number of files.
+const NOTICE = "oc-push-notice", HOLD_MS = 5000;
+async function heldPage({ on = A } = {}) {
+  const p = page(on, { token: "user-token" });
+  chatView(p);
+  const box = { text: "hello", files: 0 }, input = {}, attributes = new Map();
+  const form = { inert: false, style: {}, dataset: {} };
+  p.pills.set("chat-input", { innerText: "hello", contains: (x) => x === input, closest: () => form });
+  p.pills.set("send-message-button", { setAttribute: (k, v) => attributes.set(k, v), removeAttribute: (k) => attributes.delete(k) });
+  await p.opened();
+  await p.read(on, "kept");
+  p.sandbox.ocChatRefresh(on);
+  const sends = [];   // what each send came to: true, it goes out
+  const send = (chat = on) => {
+    const n = sends.push("held") - 1, hold = p.sandbox.ocHoldSend(chat, () => JSON.stringify(box));
+    if (!hold) sends[n] = true;
+    else hold.then((go) => { sends[n] = go; });
+  };
+  const type = () => { for (const fn of p.docListeners.input || []) fn({ isTrusted: true, target: input }); };
+  return { ...p, box, form, sends, send, type, busy: () => attributes.get("aria-busy") === "true", notice: () => p.pills.get(NOTICE)?.textContent || "" };
+}
+
+test("ELI-364: a send on the kept copy waits for the server's, once, however often it is asked for; the box is never locked", async () => {
+  const p = await heldPage();
+  assert.equal(p.form.inert, false);
+  p.send();
+  p.send();
+  await p.settle();
+  assert.deepEqual(p.sends, ["held", false]);
+  assert.equal(p.busy(), true, "shown at the button");
+  assert.equal(p.form.inert, false);
+  p.sandbox.ocChatCurrent(A);
+  await p.settle();
+  assert.deepEqual(p.sends, [true, false]);
+  assert.equal(p.busy(), false);
+  assert.equal(p.notice(), "");
+  p.send();
+  assert.equal(p.sends.at(-1), true, "the server's copy is on screen: at once");
+});
+
+test("ELI-364: the stock chat view, which can hold no send, keeps the box locked", async () => {
+  const p = page(A);
+  const form = { inert: false, style: {}, dataset: {} };
+  p.pills.set("chat-input", { closest: () => form });
+  await p.read(A, "kept");
+  assert.equal(form.inert, true);
+});
+
+for (const [why, change] of [["the text is changed", (p) => p.type()], ["the person goes to another chat", (p) => p.go(B)],
+  ["the person goes to another chat and back", (p) => { p.go(B); p.go(A); }]]) {
+  test("ELI-364: " + why + " while a send is held: it is not sent, then or later", async () => {
+    const p = await heldPage();
+    p.send();
+    change(p);
+    await p.settle();
+    assert.deepEqual(p.sends, [false]);
+    assert.equal(p.busy(), false);
+    p.sandbox.ocChatCurrent(A);
+    p.sandbox.ocChatCurrent(B);
+    await p.settle();
+    assert.deepEqual(p.sends, [false]);
+  });
+}
+
+test("ELI-364: a file added, or a text put in by something else, while a send is held: that was not what was sent", async () => {
+  for (const change of [{ files: 1 }, { text: "other" }]) {
+    const p = await heldPage();
+    p.send();
+    Object.assign(p.box, change);
+    p.sandbox.ocChatCurrent(A);
+    await p.settle();
+    assert.deepEqual(p.sends, [false]);
+  }
+});
+
+test("ELI-364: a check that takes long: the hold ends, said, and the next send is held anew", async () => {
+  const p = await heldPage();
+  p.hold(A);
+  p.send();
+  p.advance(HOLD_MS - 1);
+  await p.settle();
+  assert.deepEqual(p.sends, ["held"]);
+  p.advance(1);
+  await p.settle();
+  assert.deepEqual(p.sends, [false]);
+  assert.equal(p.busy(), false);
+  assert.match(p.notice(), /^Not sent/);
+  p.send();
+  p.sandbox.ocChatCurrent(A);
+  await p.settle();
+  assert.deepEqual(p.sends, [false, true]);
+});
+
+test("ELI-364: a check that fails ends the hold at once, said", async () => {
+  const p = await heldPage();
+  p.send();
+  answers(p, new Response("{}", { status: 502 }));
+  p.sandbox.fetch(url(A));
+  await p.settle();
+  await p.settle();
+  assert.deepEqual(p.sends, [false]);
+  assert.match(p.notice(), /^Not sent/);
+});
+
+test("ELI-364: a page on its way out (the hard stop's reload) sends nothing from the kept copy", async () => {
+  const p = await heldPage();
+  p.advance(HARD_STOP_MS);
+  assert.deepEqual(p.reloads, ["/c/" + A]);
+  p.send();
+  await p.settle();
+  assert.deepEqual(p.sends, ["held"]);
+});
+
+test("ELI-364: another chat's send (a side chat) is not held", async () => {
+  const p = await heldPage();
+  p.send(B);
+  assert.deepEqual(p.sends, [true]);
 });

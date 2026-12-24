@@ -13,13 +13,14 @@ const digest = (s) => createHash("sha256").update(s).digest("hex");
 // The three places in Open WebUI 0.14.3's build (Chat.svelte loadChat and refreshChat), around what the tests drive.
 const LOAD = "await(Qt??bi(Tt(),lt,w)).catch(Vt=>", SHOWN = "Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),";
 const MERGED = "Ml(ke.chat.history,ae),await vi(w,!1)}catch";
-const BYTES = `import"./x.js";const load=${LOAD}0);${SHOWN}done;try{${MERGED}{}`;
+const SUBMIT = "Do=async(w,{_raw:ae=!1,bridge:ye=null}={})=>{";
+const BYTES = `import"./x.js";const load=${LOAD}0);${SHOWN}done;try{${MERGED}{}${SUBMIT}}`;
 
 async function served({ version = "0.14.3", bytes = BYTES, expected = bytes } = {}) {
   const errors = [];
   const w = { VERSION_PATH: "/api/version", LIE_FI_MS: 5000, AbortSignal, HEX: 16, BYTE_DIGITS: 2, Headers, Response, crypto: webcrypto, TextDecoder,
     fetch: async () => Response.json({ version }), console: { error: (...a) => errors.push(a) } };
-  const at = snippet.indexOf("const CHAT_VIEW ");
+  const at = snippet.indexOf("const SUBMIT ");
   assert.ok(at > 0, "the worker has a chat view to serve");
   vm.runInNewContext(snippet.slice(0, at) + snippet.slice(at).replace(/"[0-9a-f]{64}"/, JSON.stringify(digest(expected))), w);
   const original = new Response(bytes, { headers: { "content-type": "text/javascript", etag: "o" } });
@@ -37,6 +38,27 @@ test("the chat view says it swaps kept copies, asks for a queued chat again, and
   assert.ok(js.includes("await vi(w,!1),window.ocChatCurrent?.(w)}catch"));
   assert.equal(r.headers.get("cache-control"), "no-store");
   assert.equal(r.headers.has("etag"), false);
+});
+
+test("a send asks first: held, Open WebUI's draft of it is kept; what is not sent stays, what goes takes the draft along", async () => {
+  const js = await (await served()).r.text();
+  const submit = js.slice(js.indexOf("Do=async("));
+  const calls = [];
+  const run = (answer) => {
+    calls.length = 0;
+    const w = { window: { ocHoldSend: answer === undefined ? undefined : (chat, content) => { calls.push(["asked", chat, content()]); return answer; } },
+      d: () => "chat", Mr: () => "text", Ka: () => [1], Nd: () => "draft", fl: (...a) => calls.push(["kept", ...a]), pu: (c) => calls.push(["dropped", c]) };
+    vm.runInNewContext("var Do;" + submit.slice(0, submit.lastIndexOf("}")) + "return 'sent'}", w);
+    return w.Do("text");
+  };
+  const asked = ["asked", "chat", JSON.stringify(["text", 1])];
+  assert.equal(await run(undefined), "sent");
+  assert.equal(await run(null), "sent");
+  assert.deepEqual(calls, [asked]);
+  assert.equal(await run(Promise.resolve(true)), "sent");
+  assert.deepEqual(calls, [asked, ["kept", "draft", "chat", false], ["dropped", "chat"]]);
+  assert.equal((await run(Promise.resolve(false))).status, "rejected");
+  assert.deepEqual(calls, [asked, ["kept", "draft", "chat", false]]);
 });
 
 for (const [why, options] of Object.entries({
