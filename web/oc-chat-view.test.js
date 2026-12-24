@@ -43,22 +43,47 @@ test("the chat view says it swaps kept copies, asks for a queued chat again, and
 test("a send asks first: held, Open WebUI's draft of it is kept; what is not sent stays, what goes takes the draft along", async () => {
   const js = await (await served()).r.text();
   const submit = js.slice(js.indexOf("Do=async("));
-  const calls = [];
-  const run = (answer) => {
-    calls.length = 0;
-    const w = { window: { ocHoldSend: answer === undefined ? undefined : (chat, content) => { calls.push(["asked", chat, content()]); return answer; } },
-      d: () => "chat", Mr: () => "text", Ka: () => [1], Nd: () => "draft", fl: (...a) => calls.push(["kept", ...a]), pu: (c) => calls.push(["dropped", c]) };
+  let calls, box, chat;
+  const run = (answer, text = "text", inBox = "text") => {
+    calls = [];
+    box = inBox;
+    chat = "chat";
+    const w = { window: { ocHoldSend: answer === undefined ? undefined : (id, content) => { calls.push(["asked", id, content()]); return answer; } },
+      d: () => chat, Mr: () => box, Ka: () => [1], Nd: () => ({ prompt: box, files: [1] }), fl: (draft, ...a) => calls.push(["kept", draft.prompt, ...a]),
+      pu: (c) => calls.push(["dropped", c]), Gt: () => ({ setText: (t) => { box = t; } }) };
     vm.runInNewContext("var Do;" + submit.slice(0, submit.lastIndexOf("}")) + "return 'sent'}", w);
-    return w.Do("text");
+    return w.Do(text);
   };
-  const asked = ["asked", "chat", JSON.stringify(["text", 1])];
+  const asked = ["asked", "chat", JSON.stringify(["text", 1])], kept = ["kept", "text", "chat", false];
   assert.equal(await run(undefined), "sent");
   assert.equal(await run(null), "sent");
   assert.deepEqual(calls, [asked]);
   assert.equal(await run(Promise.resolve(true)), "sent");
-  assert.deepEqual(calls, [asked, ["kept", "draft", "chat", false], ["dropped", "chat"]]);
+  assert.deepEqual(calls, [asked, kept, ["dropped", "chat"]]);
   assert.equal((await run(Promise.resolve(false))).status, "rejected");
-  assert.deepEqual(calls, [asked, ["kept", "draft", "chat", false]]);
+  assert.deepEqual(calls, [asked, kept]);
+  assert.equal(box, "text");
+  // Spoken in a voice call: the text is in no box.
+  assert.equal((await run(Promise.resolve(false), "spoken", "")).status, "rejected");
+  assert.deepEqual(calls.at(-1), ["kept", "spoken", "chat", false], "the chat's draft meanwhile");
+  assert.equal(box, "spoken", "not sent: in the box");
+  let answer;
+  const later = () => new Promise((ok) => { answer = ok; });
+  let sent = run(later(), "spoken", "");
+  box = "typed";
+  answer(false);
+  await sent;
+  assert.equal(box, "typed\nspoken", "after what was typed meanwhile");
+  sent = run(later(), "spoken", "");
+  chat = "another";
+  answer(false);
+  await sent;
+  assert.equal(box, "", "never in another chat's box");
+  sent = run(later());
+  box = "";
+  answer(false);
+  await sent;
+  assert.equal(box, "", "a typed text the person deleted stays deleted");
 });
 
 for (const [why, options] of Object.entries({

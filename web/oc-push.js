@@ -724,8 +724,10 @@
   // Every way to send goes through Open WebUI's submitPrompt, and that asks here first (oc-sw.js CHAT_VIEW). null: it goes now.
   // Otherwise the box stays as it is, and the send goes when the server's copy is on screen (ocChatCurrent) and `content()`, the
   // box's text and files, is still what it was. A changed text or leaving the chat ends the hold; so does a check that failed or
-  // takes SEND_HOLD_MS, and that is said. Without a network the message goes to the outbox, as one sent offline does.
-  const SEND_HOLD_MS = 5000;
+  // stalls, and that is said. A slow one that keeps coming is waited for. Without a network the message goes to the outbox, as one sent offline does.
+  // Stalled: nothing arrived for this long, before the answer's first byte or between two. More than the 4.2 s after which the
+  // worker takes a silent network as gone (oc-sw.js LIE_FI_MS, twice the slowest answer measured on Slow 3G): never too early.
+  const SEND_STALL_MS = 5000;
   const NOT_SENT = "Not sent: this chat is still updating. Send it again in a moment.";
   let holding = null;
   window.ocHoldSend = (chat, content) => {
@@ -733,10 +735,36 @@
     if (holding) return Promise.resolve(false);   // Enter twice, or Enter and the button: one message
     const was = content();
     return new Promise((done) => {
-      holding = { done, stop: setTimeout(() => endHold(false, NOT_SENT), SEND_HOLD_MS) };
+      holding = { done };
+      stillComing();
       showHeld();
     }).then((go) => go && content() === was);
   };
+  function stillComing() {
+    if (!holding) return;
+    clearTimeout(holding.stop);
+    holding.stop = setTimeout(() => endHold(false, NOT_SENT), SEND_STALL_MS);
+  }
+  // The check's answer, telling of each piece that arrives and of a break.
+  function watched(res, id) {
+    if (!res.body) return res;
+    const from = res.body.getReader();
+    const body = new ReadableStream({
+      async pull(to) {
+        try {
+          const { done, value } = await from.read();
+          if (id === chatIdNow()) stillComing();
+          if (done) to.close();
+          else to.enqueue(value);
+        } catch (err) {
+          if (id === chatIdNow()) endHold(false, NOT_SENT);
+          to.error(err);
+        }
+      },
+      cancel: (why) => from.cancel(why),
+    });
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  }
   function endHold(go, why) {
     if (!holding) return;
     const { done, stop } = holding;
@@ -897,7 +925,7 @@
     const signal = init?.signal || req?.signal;
     signal?.addEventListener?.("abort", done, { once: true });
     const ask = () => pageFetch.call(this, input, init);
-    return (!open && swaps() && keptChats.has(id) ? serversCopy(ask, signal) : ask()).then((res) => {
+    return (!open && swaps() && keptChats.has(id) ? serversCopy(ask, signal).then((res) => watched(res, id)) : ask()).then((res) => {
       if (res.headers.has(KEPT_HEADER)) done();   // the kept copy's body is local and at once
       else {
         cap = setTimeout(done, BODY_WAIT_MS);

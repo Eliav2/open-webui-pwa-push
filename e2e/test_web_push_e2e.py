@@ -2640,12 +2640,13 @@ class HeldRead:
         else:
             route.continue_()
 
-    def release(self):
+    def release(self, url=None):
+        """`url`: who answers instead of the server (dripping())."""
         # Continued before the unroute: Playwright itself continues what still waits when a route is removed.
         self.held = False
         waiting, self.waiting = self.waiting, []
         for route in waiting:
-            route.continue_()
+            route.continue_(**({"url": url} if url else {}))
         self.ctx.unroute(self.pattern)
 
 
@@ -2929,6 +2930,113 @@ def test_a_held_message_that_does_not_go_stays_a_draft_in_its_chat(owui, pw, wha
         page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)   # a late send would be here
         assert page.locator(BOX).inner_text().strip() == text + (" more" if what == "a changed text" else "")
         assert sent(owui, chat, text) == [] and page.locator(HELD_BUTTON).count() == 0
+
+
+DRIPS, DRIP_S = 14, 0.5   # 7 s in all: longer than the page waits for a silent answer (oc-push.js SEND_STALL_MS), never silent that long
+
+
+@contextlib.contextmanager
+def dripping(token, chat, stops_after=None):
+    """The server's answer to that chat's read, in DRIPS pieces, DRIP_S apart; with `stops_after` nothing more comes after so many."""
+    body = json.dumps(api(f"/api/v1/chats/{chat}", token=token)).encode()
+    over = threading.Event()
+
+    class Drip(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            size = len(body) // DRIPS + 1
+            try:
+                for n in range(DRIPS):
+                    if n == stops_after:
+                        over.wait(WAIT_MS / 1000)
+                        return
+                    self.wfile.write(body[n * size:(n + 1) * size])
+                    self.wfile.flush()
+                    over.wait(DRIP_S)
+            except OSError:
+                pass   # the page went elsewhere
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}/api/v1/chats/{chat}"
+    finally:
+        over.set()
+        srv.shutdown()
+
+
+SPOKEN = "(text) => window.postMessage({type: 'input:prompt:submit', text}, location.origin)"   # Open WebUI sends it as a voice call does: the box stays empty
+
+
+@needs_chats
+@pytest.mark.parametrize("what", ["it goes", "the text is changed", "nothing more comes", "spoken, it goes", "spoken, nothing more comes"])
+def test_a_message_held_on_a_slow_line(owui, pw, what):
+    """ELI-364: a download that keeps coming is waited for, however long; the person can end the wait by changing the text; one that
+    stops ends it, said. A spoken text is in no box: not sent, it is put into it."""
+    tag = uuid.uuid4().hex[:6]
+    text = "held " + tag
+    with on_the_kept_copy(owui, pw, tag) as (_ctx, page, chat, _other, gate, newest), \
+            dripping(owui, chat, stops_after=3 if "nothing more" in what else None) as url:
+        page.locator(BOX).click()
+        if "spoken" in what:
+            page.evaluate(SPOKEN, text)
+        else:
+            page.keyboard.type(text)
+            page.keyboard.press("Enter")
+        began = time.time()
+        gate.release(url)
+        if "nothing more" in what:
+            page.locator(NOTICE).get_by_text("Not sent").wait_for(timeout=WAIT_MS)
+            assert time.time() - began > 5, "not before it was silent for 5 s"
+            assert page.locator(BOX).inner_text().strip() == text and sent(owui, chat, text) == []
+            return
+        page.wait_for_timeout(5500)
+        assert page.locator(UPDATING_PILL).count() == 1, "the line was not slow: this shows nothing"
+        assert sent(owui, chat, text) == [] and page.locator(NOTICE).count() == 0
+        if "spoken" not in what:
+            assert page.locator(HELD_BUTTON).count() == 1
+        if what == "the text is changed":
+            page.keyboard.type(" more")
+            page.locator(HELD_BUTTON).wait_for(state="detached", timeout=SHOWN_SOON_MS)
+            current(page, tag)
+            page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)
+            assert page.locator(BOX).inner_text().strip() == text + " more"
+            assert not [m for m in history(owui, chat)["messages"].values() if text in m.get("content", "")]
+            return
+        until(page, "the held message never went", lambda: sent(owui, chat, text))
+        page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)
+        mine = sent(owui, chat, text)
+        assert len(mine) == 1 and mine[0]["parentId"] == newest, (mine, newest)
+        assert page.locator(BOX).inner_text().strip() == ""
+
+
+# A key pressed in the same moment as the server's copy comes on screen: just before the page script hears of it, or just after.
+KEY_AT_THE_SWAP = """(after) => { const f = window.ocChatCurrent, key = () => document.execCommand('insertText', false, '!');
+  window.ocChatCurrent = (id) => { window.ocChatCurrent = f; if (!after) key(); f(id); if (after) key(); }; }"""
+
+
+@needs_chats
+@pytest.mark.parametrize("after", [False, True], ids=["just before", "just after"])
+def test_a_key_pressed_as_the_hold_ends_is_never_lost_and_nothing_goes_twice(owui, pw, after):
+    tag = uuid.uuid4().hex[:6]
+    text = "held " + tag
+    with on_the_kept_copy(owui, pw, tag) as (_ctx, page, chat, _other, gate, _newest):
+        page.locator(BOX).click()
+        page.keyboard.type(text)
+        page.keyboard.press("Enter")
+        page.locator(HELD_BUTTON).wait_for(timeout=WAIT_MS)
+        page.evaluate(KEY_AT_THE_SWAP, after)
+        gate.release()
+        current(page, tag)
+        page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)
+        went = [m["content"] for m in history(owui, chat)["messages"].values() if text in m.get("content", "") and m["role"] == "user"]
+        box = page.locator(BOX).inner_text().strip()
+        assert (went, box) in (([], text + "!"), ([text], "!"), ([text + "!"], "")), (went, box)
 
 
 @needs_chats

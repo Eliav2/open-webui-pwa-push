@@ -60,7 +60,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     setTimeout: (f, ms) => { const t = { f, at: now + (ms || 0) }; timers.push(t); return t; },
     clearTimeout: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
     Date: class extends Date { static now() { return clock.ms; } },
-    URL, URLSearchParams, Headers, Request: class {}, Response, crypto: globalThis.crypto, TextEncoder, atob, queueMicrotask, console,
+    URL, URLSearchParams, Headers, Request: class {}, Response, ReadableStream, crypto: globalThis.crypto, TextEncoder, atob, queueMicrotask, console,
   };
   sandbox.window = sandbox;
   vm.runInNewContext(fs.readFileSync(PUSH, "utf8").replaceAll("__VAPID_PUBLIC_KEY__", token ? "test-vapid-public-key" : "").replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
@@ -611,7 +611,7 @@ test("ELI-364: the messages drawn grow by those the swap brings in, once; a chat
 
 // ELI-364: Open WebUI's submitPrompt (Enter, the button, dictation, a voice call) asks ocHoldSend first (oc-sw.js CHAT_VIEW). While
 // the kept copy is on screen the send waits; the box stays as it is. `box`: Open WebUI's own text and number of files.
-const NOTICE = "oc-push-notice", HOLD_MS = 5000;
+const NOTICE = "oc-push-notice", STALL_MS = 5000;
 async function heldPage({ on = A } = {}) {
   const p = page(on, { token: "user-token" });
   chatView(p);
@@ -685,11 +685,11 @@ test("ELI-364: a file added, or a text put in by something else, while a send is
   }
 });
 
-test("ELI-364: a check that takes long: the hold ends, said, and the next send is held anew", async () => {
+test("ELI-364: a check that nothing arrives of: the hold ends, said, and the next send is held anew", async () => {
   const p = await heldPage();
   p.hold(A);
   p.send();
-  p.advance(HOLD_MS - 1);
+  p.advance(STALL_MS - 1);
   await p.settle();
   assert.deepEqual(p.sends, ["held"]);
   p.advance(1);
@@ -701,6 +701,69 @@ test("ELI-364: a check that takes long: the hold ends, said, and the next send i
   p.sandbox.ocChatCurrent(A);
   await p.settle();
   assert.deepEqual(p.sends, [false, true]);
+});
+
+// The check's answer, in pieces.
+function inPieces(p) {
+  let to;
+  const res = new Response(new ReadableStream({ start(c) { to = c; } }));
+  res.itself = true;   // not a clone of it
+  p.sandbox.__answer = res;
+  const read = p.sandbox.fetch(url(A)).then((r) => r.json());
+  read.catch(() => {});
+  return { read, piece: async (t) => { to.enqueue(new TextEncoder().encode(t)); await p.settle(); await p.settle(); }, end: async () => { to.close(); await p.settle(); await p.settle(); },
+    cut: async () => { to.error(new TypeError("network error")); await p.settle(); await p.settle(); } };
+}
+
+test("ELI-364: a slow download that keeps coming holds the send as long as it takes, and is read whole", async () => {
+  const p = await heldPage();
+  const slow = inPieces(p);
+  await p.settle();
+  p.send();
+  for (const t of ['{"a":', '"', "x", "y", "z", '"', "}"]) {
+    p.advance(STALL_MS - 1);
+    await slow.piece(t);
+  }
+  assert.deepEqual(p.sends, ["held"]);
+  assert.equal(p.busy(), true);
+  await slow.end();
+  assert.equal((await slow.read).a, "xyz");
+  p.sandbox.ocChatCurrent(A);
+  await p.settle();
+  assert.deepEqual(p.sends, [true]);
+  assert.equal(p.notice(), "");
+});
+
+test("ELI-364: a download that stops coming, or breaks off, ends the hold, said", async () => {
+  for (const how of ["stops", "breaks off"]) {
+    const p = await heldPage();
+    const slow = inPieces(p);
+    await p.settle();
+    p.send();
+    p.advance(STALL_MS - 1);
+    await slow.piece('{"a":');
+    if (how === "stops") p.advance(STALL_MS);
+    else await slow.cut();
+    await p.settle();
+    assert.deepEqual(p.sends, [false], how);
+    assert.match(p.notice(), /^Not sent/, how);
+  }
+});
+
+test("ELI-364: the text changed at the very moment the server's copy comes: sent once or not at all, in either order", async () => {
+  for (const [first, second, goes] of [["type", "current", false], ["current", "type", true]]) {
+    const p = await heldPage();
+    const does = { type: () => p.type(), current: () => p.sandbox.ocChatCurrent(A) };
+    p.send();
+    does[first]();
+    does[second]();
+    await p.settle();
+    assert.deepEqual(p.sends, [goes], first);
+    p.sandbox.ocChatCurrent(A);
+    p.type();
+    await p.settle();
+    assert.deepEqual(p.sends, [goes], first);
+  }
 });
 
 test("ELI-364: a check that fails ends the hold at once, said", async () => {
