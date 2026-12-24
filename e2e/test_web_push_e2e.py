@@ -2998,12 +2998,16 @@ def test_a_held_message_that_does_not_go_stays_a_draft_in_its_chat(owui, pw, wha
         assert sent(owui, chat, text) == [] and page.locator(HELD_BUTTON).count() == 0
 
 
-def panel(token, chat, *tabs, active):
-    """The chat's saved view in Open WebUI: its panel with these tabs beside the main one."""
+def overview_beside(token, chat):
+    """The chat's saved view in Open WebUI: a split screen, the chat and its Overview."""
+    def group(tab):
+        return {"id": "group-" + tab, "tabIds": [tab], "activeId": tab}
+    def leaf(tab):
+        return {"type": "group", "groupId": "group-" + tab}
     api(f"/api/v1/chats/{chat}/view", {"state": {"schemaVersion": 1, "selectedTerminalId": None, "panels": {
-        "tabs": [{"id": "main-chat", "kind": "chat", "label": "Chat"}, *tabs], "activeId": active, "history": ["main-chat"],
-        "groups": [{"id": "default", "tabIds": ["main-chat", *[t["id"] for t in tabs]], "activeId": active}],
-        "activeGroupId": "default", "layout": {"type": "group", "groupId": "default"}}}}, token)
+        "tabs": [{"id": "main-chat", "kind": "chat", "label": "Chat"}, {"id": "overview", "kind": "overview", "label": "Overview"}],
+        "activeId": "main-chat", "history": ["main-chat"], "groups": [group("main-chat"), group("overview")], "activeGroupId": "group-main-chat",
+        "layout": {"type": "split", "id": "split", "direction": "horizontal", "ratio": 0.5, "first": leaf("main-chat"), "second": leaf("overview")}}}}, token)
 
 
 def second_branch(token, chat, text):
@@ -3013,7 +3017,7 @@ def second_branch(token, chat, text):
     first = next(m for m in hist["messages"].values() if m["role"] == "user" and not m["parentId"])
     first["childrenIds"].insert(0, a)
     hist["messages"][a] = {"id": a, "role": "assistant", "content": text, "parentId": first["id"], "childrenIds": [], "model": "stub", "done": True}
-    api(f"/api/v1/chats/{chat}", {"chat": {"history": hist, "messages": c["messages"]}}, token)
+    api(f"/api/v1/chats/{chat}", {"chat": {"history": hist, "messages": list(hist["messages"].values())}}, token)
     return a
 
 
@@ -3036,11 +3040,11 @@ def test_a_click_in_the_overview_never_saves_the_kept_copy_over_the_servers(owui
     say(owui, chat, answer, "Kept reply " + tag)
     branch = second_branch(owui, chat, "Other branch " + tag)
     other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
-    panel(owui, chat, {"id": "overview", "kind": "overview", "label": "Overview"}, active="overview")
+    overview_beside(owui, chat)
     ctx = chrome(pw)
     try:
         page = sign_in(ctx, owui)
-        page.set_viewport_size({"width": 1400, "height": 900})   # the panel beside the chat
+        page.set_viewport_size({"width": 1400, "height": 900})   # wide enough for a split screen
         saves = []
         warm_kept(page, chat)
         say(owui, chat, answer, "Edited elsewhere " + tag)
@@ -3072,7 +3076,9 @@ def test_a_click_in_the_overview_never_saves_the_kept_copy_over_the_servers(owui
             assert saves == [] and hist["currentId"] == newest
         # And right after it a pick is saved again, from the server's copy.
         saves.clear()
-        page.locator(node(answer)).click()
+        # On the node itself: the tree has moved to the message picked, and after a click in the instant of the swap Open WebUI's
+        # flow chart can leave its boxes undrawn.
+        page.evaluate("(n) => document.querySelector(n).firstElementChild.click()", node(answer))
         on_screen(page, "Away reply " + tag).wait_for(timeout=WAIT_MS)
         until(page, "the pick was not saved", lambda: saves)
         hist = history(owui, chat)
@@ -3142,7 +3148,7 @@ def test_a_rating_given_while_updating_is_kept(owui, pw):
     tag = uuid.uuid4().hex[:6]
     with on_the_kept_copy(owui, pw, tag) as (_ctx, page, chat, _other, gate, newest):
         mine, asked = reply_of(owui, chat, "Kept reply " + tag), []
-        page.on("request", lambda r: asked.append(r.url) if r.method == "POST" and "/evaluations/feedback" in r.url else None)
+        page.on("request", lambda r: asked.append(r.url) if r.method == "POST" and r.url.endswith("/evaluations/feedback") else None)   # a new one
         page.locator(f"#message-{mine} button[aria-label='Good Response']").click(force=True)
         page.wait_for_timeout(1000)
         assert asked == []
