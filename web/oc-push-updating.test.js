@@ -18,6 +18,7 @@ const NOW_MS = 1_800_000_000_000;
 
 // `store`: a sessionStorage that outlives this page (the next load of the tab gets it); `clock`: {ms}, the page's Date.now().
 function page(startAt, { reloaded = false, search = "", token = "", store: kept, clock = { ms: NOW_MS } } = {}) {
+  let bodies = null;
   const timers = [], asked = [];   // asked: the headers of each fetch the page script passed on
   let now = 0;
   const pills = new Map();
@@ -52,7 +53,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     localStorage: { getItem: (k) => (k === "token" && token ? token : null), setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
     history, location, MutationObserver: class { observe() {} disconnect() {} }, WebSocket: FakeSocket,
-    fetch: async (_input, init) => { asked.push(init?.headers instanceof Headers ? init.headers : new Headers(init?.headers)); 
+    fetch: async (_input, init) => { if (init?.body) bodies?.push(init.body); asked.push(init?.headers instanceof Headers ? init.headers : new Headers(init?.headers)); 
       // "auto": the worker's rule: the kept copy for an open read (x-oc-open), the network's for any other.
       if (sandbox.__auto) return new Response("{}", { status: 200, headers: asked.at(-1).has("x-oc-open") ? { "x-oc-kept": "1" } : {} });
       const a = sandbox.__answer; return a instanceof Response && Object.keys(a).length === 0 ? a.clone() : a ?? new Response("{}"); },   // each its own: the page also asks on its own
@@ -70,6 +71,8 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     // The page's own account check at its start is answered: it takes no answer meant for a read, and is in no count.
     async opened() { for (let n = -1; n !== asked.length;) { n = asked.length; await settle(); } },
     event(type) { for (const fn of listeners[type] || []) fn({}); },
+    // From now on the bodies the page script passes on go into `list`.
+    passed(list) { bodies = list; },
     // Open WebUI reads the chat: the worker answers `from` ("kept" with the marker, else the network's).
     async read(id, from) {
       sandbox.__auto = from === "auto";
@@ -553,6 +556,98 @@ test("ELI-364: a message asked for while the chat is its kept copy never reaches
   p.sandbox.ocChatCurrent(A);
   p.sandbox.__answer = new Response("{}");
   assert.equal((await send(A)).status, 200);
+});
+
+// What Open WebUI 0.14.3 posts to /api/v1/chats/<id> (Chat.svelte, Messages.svelte, ChatItem.svelte, Tags.svelte).
+const save = (p, id, body) => p.sandbox.fetch(url(id), { method: "POST", body: JSON.stringify(body) });
+const WHOLE = { chat: { models: ["old"], history: { currentId: "m2", messages: { m1: {}, m2: {} } }, messages: [{}, {}], files: [] } };
+
+for (const view of ["the chat view that swaps", "the stock one"])
+  test("ELI-364: a save of the whole chat from its kept copy never reaches the server (a click in the Overview): " + view, async () => {
+    const p = page(A);
+    if (view === "the chat view that swaps") chatView(p);
+    await p.opened();
+    await p.read(A, "kept");
+    p.sandbox.__answer = new Response("{}");
+    const before = p.asked.length;
+    assert.equal((await save(p, A, WHOLE)).status, TOO_EARLY);
+    assert.equal((await save(p, A, { chat: { history: WHOLE.chat.history, messages: [{}] } })).status, TOO_EARLY, "an edit, a rating");
+    assert.equal(p.asked.length, before);
+    assert.equal((await save(p, B, WHOLE)).status, 200, "another chat's goes");
+  });
+
+test("ELI-364: such a save is refused until the server's copy is on screen, also once it is read, and goes right after", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.opened();
+  await p.read(A, "kept");
+  p.sandbox.ocChatRefresh(A);
+  await (await p.read(A, "network")).json();
+  p.sandbox.__answer = new Response("{}");
+  assert.equal((await save(p, A, WHOLE)).status, TOO_EARLY, "read, not on screen");
+  p.sandbox.ocChatCurrent(A);
+  assert.equal((await save(p, A, WHOLE)).status, 200);
+});
+
+test("ELI-364: what carries no history goes from a kept copy too, without the copy's own list of files", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.opened();
+  await p.read(A, "kept");
+  p.sandbox.__answer = new Response("{}");
+  const bodies = [];
+  p.passed(bodies);
+  for (const body of [{ chat: { title: "t" } }, { chat: { tags: ["x"] } }, { chat: { machine_id: "m", working_directory: "" } },
+    { chat: {}, variables: { a: 1 } }, { chat: { history: { currentId: "v", messages: { v: { content: "spoken" } } } } }]) {
+    assert.equal((await save(p, A, body)).status, 200);
+    assert.deepEqual(JSON.parse(bodies.at(-1)), body);
+  }
+  assert.equal((await save(p, A, { chat: { files: [{ id: "old" }], models: ["new"] } })).status, 200);
+  assert.deepEqual(JSON.parse(bodies.at(-1)), { chat: { models: ["new"] } }, "the model picked goes, the old list of files does not");
+  const n = bodies.length;
+  assert.equal((await save(p, A, { chat: { files: [{ id: "old" }] } })).status, TOO_EARLY);
+  assert.equal(bodies.length, n);
+  p.sandbox.ocChatCurrent(A);
+  assert.equal((await save(p, A, { chat: { files: [{ id: "f" }] } })).status, 200);
+  assert.deepEqual(JSON.parse(bodies.at(-1)), { chat: { files: [{ id: "f" }] } });
+});
+
+test("ELI-364: the branch picked on the kept copy is shown again on the server's, before a held message goes; once, and only in its chat", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.opened();
+  await p.read(A, "kept");
+  const shown = [], show = (id) => shown.push(id);
+  assert.equal(p.sandbox.ocChatPicked(A), false);
+  await save(p, A, WHOLE);
+  assert.equal(p.sandbox.ocChatPicked(A), true);
+  const held = p.sandbox.ocHoldSend(A, () => "text").then(() => shown.push("sent"));
+  p.sandbox.ocChatCurrent(A, show);
+  await held;
+  assert.deepEqual(shown, ["m2", "sent"]);
+  p.sandbox.ocChatCurrent(A, show);
+  assert.deepEqual(shown, ["m2", "sent"]);
+  await p.read(A, "kept");
+  await save(p, A, WHOLE);
+  p.go(B);
+  assert.equal(p.sandbox.ocChatPicked(A), false, "left");
+});
+
+test("ELI-364: a chat beside the page's (a tab in its panel): only the first read of it is an open, a refresh never takes the kept copy", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.opened();
+  const asks = async () => { const n = p.asked.length; await p.read(B, "network"); return p.asked[n].get("x-oc-open"); };
+  assert.equal(await asks(), "kept", "it can be the sidebar's, asked on the mouse press");
+  assert.equal(await asks(), null, "its kept copy is not taken there: asked again");
+  p.sandbox.ocChatCurrent(B);
+  assert.equal(await asks(), null, "a reconnect");
+  await p.read(A, "network");
+  assert.equal(await asks(), null);
+  p.go(B);
+  await p.read(B, "network");
+  p.go(A);
+  assert.equal(await asks(), "kept", "the page has been there since: an open again");
 });
 
 test("ELI-364: a waiting message of the outbox does not go on a kept copy either, and the answer is no final refusal", async () => {

@@ -772,18 +772,23 @@ const GUARDED_ALERT = "R&&!I&&!(await window.ocNativeChatMuted?.(t.chat_id,E()?.
 // again first, as its own memory's copy is not used for one: they are sent once it loads. The page script is told when the
 // view asks again (ocChatRefresh) and when the server's copy is the one shown (ocChatCurrent). Not this build: the stock view,
 // which does not say ocChatFromKept, and an open waits for the network.
+// A chat in a tab of the page's panel waits for the server's copy: the page script marks only the page's own chat.
+// A branch picked on the kept copy (ocChatPicked: its save was refused) does not keep the server's copy from being loaded whole,
+// and is shown again on it (showMessage, without its scrolling and its save).
 // A send (submitPrompt) asks the page script first and may have to wait (ocHoldSend). Open WebUI has dropped its draft of the
 // message by then: it is saved again for the wait, so a reload brings the message back, unsent.
 // A text that is in no box (spoken in a voice call) is put into it when it is not sent.
 const SUBMIT = "Do=async(w,{_raw:ae=!1,bridge:ye=null}={})=>{";
+const SHOW_PICKED = "Vt=>e(Ce).messages[Vt]&&qi({id:Vt},!1,!1)";
 const CHAT_VIEW = {
   path: "/_app/immutable/chunks/DCvcSbur.js",
   hash: "daa9403916235992b0a252513ac16550bfdf22de55ee6e820b3b5edca5f2fad2",
   edits: [
-    ["await(Qt??bi(Tt(),lt,w)).catch(", "await(Qt??bi(Tt(),lt,w)).then(Vt=>V()[lt]?.length&&window.ocKeptChat?.(Vt)?bi(Tt(),lt,w):Vt).catch("],
+    ["await(Qt??bi(Tt(),lt,w)).catch(", "await(Qt??bi(Tt(),lt,w)).then(Vt=>(V()[lt]?.length||de())&&window.ocKeptChat?.(Vt)?bi(Tt(),lt,w):Vt).catch("],
     ["Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),",
-      "Jr=Rt||window.ocKeptChat?.(sa)?{...e(Ce),messages:{...e(Ce).messages}}:null,Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt)),"],
-    ["Ml(ke.chat.history,ae),await vi(w,!1)}catch", "Ml(ke.chat.history,ae),await vi(w,!1),window.ocChatCurrent?.(w)}catch"],
+      "Jr=Rt||window.ocKeptChat?.(sa)?{...e(Ce),messages:{...e(Ce).messages}}:null,Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt," + SHOW_PICKED + ")),"],
+    ["_o(e(Ce),Jr)", "_o(window.ocChatPicked?.(w)?{...e(Ce),currentId:Jr.currentId}:e(Ce),Jr)"],
+    ["Ml(ke.chat.history,ae),await vi(w,!1)}catch", "Ml(ke.chat.history,ae),await vi(w,!1),window.ocChatCurrent?.(w," + SHOW_PICKED + ")}catch"],
     [SUBMIT, SUBMIT + "const ob=Mr(),od=d(),oc=window.ocHoldSend?.(od,()=>JSON.stringify([Mr(),Ka().length]));" +
       "if(oc){fl({...Nd(),prompt:ob||w},od,!1);if(!await oc){if(!ob&&w&&d()===od)Gt()?.setText(Mr()?Mr()+\"\\n\"+w:w);return{status:\"rejected\"}}pu(od)}"],
   ],

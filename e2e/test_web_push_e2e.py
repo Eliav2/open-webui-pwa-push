@@ -2998,6 +2998,132 @@ def test_a_held_message_that_does_not_go_stays_a_draft_in_its_chat(owui, pw, wha
         assert sent(owui, chat, text) == [] and page.locator(HELD_BUTTON).count() == 0
 
 
+def panel(token, chat, *tabs, active):
+    """The chat's saved view in Open WebUI: its panel with these tabs beside the main one."""
+    api(f"/api/v1/chats/{chat}/view", {"state": {"schemaVersion": 1, "selectedTerminalId": None, "panels": {
+        "tabs": [{"id": "main-chat", "kind": "chat", "label": "Chat"}, *tabs], "activeId": active, "history": ["main-chat"],
+        "groups": [{"id": "default", "tabIds": ["main-chat", *[t["id"] for t in tabs]], "activeId": active}],
+        "activeGroupId": "default", "layout": {"type": "group", "groupId": "default"}}}}, token)
+
+
+def second_branch(token, chat, text):
+    """Another reply to the chat's first question, beside the one it is on. Returns its id."""
+    c = api(f"/api/v1/chats/{chat}", token=token)["chat"]
+    hist, a = c["history"], str(uuid.uuid4())
+    first = next(m for m in hist["messages"].values() if m["role"] == "user" and not m["parentId"])
+    first["childrenIds"].insert(0, a)
+    hist["messages"][a] = {"id": a, "role": "assistant", "content": text, "parentId": first["id"], "childrenIds": [], "model": "stub", "done": True}
+    api(f"/api/v1/chats/{chat}", {"chat": {"history": hist, "messages": c["messages"]}}, token)
+    return a
+
+
+def on_screen(page, text):
+    return page.locator("#messages-container").get_by_text(text)
+
+
+# A click on that message of the Overview just before the page script hears that the server's copy is on screen, or just after.
+CLICK_AT_THE_SWAP = """([node, after]) => { const f = window.ocChatCurrent, click = () => document.querySelector(node).firstElementChild.click();
+  window.ocChatCurrent = (...a) => { window.ocChatCurrent = f; if (!after) click(); f(...a); if (after) click(); }; }"""
+
+
+@needs_chats
+@pytest.mark.parametrize("when", ["updating", "just before the swap", "just after it"])
+def test_a_click_in_the_overview_never_saves_the_kept_copy_over_the_servers(owui, pw, when):
+    """ELI-364: Open WebUI saves the whole chat on screen when a message is picked in its Overview. From a kept copy that put
+    back what another device had changed since. The branch picked is on screen at once and stays."""
+    tag = uuid.uuid4().hex[:6]
+    chat, answer = new_chat(owui, "stub", "Chat Overview " + tag)
+    say(owui, chat, answer, "Kept reply " + tag)
+    branch = second_branch(owui, chat, "Other branch " + tag)
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    panel(owui, chat, {"id": "overview", "kind": "overview", "label": "Overview"}, active="overview")
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        page.set_viewport_size({"width": 1400, "height": 900})   # the panel beside the chat
+        saves = []
+        warm_kept(page, chat)
+        say(owui, chat, answer, "Edited elsewhere " + tag)
+        gate, newest = reopened_behind(ctx, page, owui, chat, other, tag)
+        page.on("response", lambda r: saves.append(r.status) if r.request.method == "POST" and r.url.endswith("/api/v1/chats/" + chat) else None)
+        node = lambda m: f".svelte-flow__node[data-id='{m}']"   # noqa: E731
+        try:
+            page.locator(node(branch)).wait_for(timeout=WAIT_MS)
+            on_screen(page, "Kept reply " + tag).wait_for(timeout=WAIT_MS)
+            if when == "updating":
+                page.locator(node(branch)).click()
+                on_screen(page, "Other branch " + tag).wait_for(timeout=SHOWN_SOON_MS)
+                page.wait_for_timeout(1000)   # its save would have left
+                assert page.locator(UPDATING_PILL).count() == 1
+                shot(page, "web-push-overview-updating")
+            else:
+                page.evaluate(CLICK_AT_THE_SWAP, [node(branch), when == "just after it"])
+        finally:
+            gate.release()
+        page.locator(UPDATING_PILL).wait_for(state="detached", timeout=WAIT_MS)
+        on_screen(page, "Other branch " + tag).wait_for(timeout=WAIT_MS)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)   # a late save would be there
+        assert on_screen(page, "Other branch " + tag).count() == 1 and on_screen(page, "Away reply " + tag).count() == 0
+        errors = page.locator("[data-sonner-toast]").all_inner_texts()
+        assert errors == [], errors
+        hist = history(owui, chat)
+        assert hist["messages"][answer]["content"] == "Edited elsewhere " + tag and newest in hist["messages"]
+        if when == "updating":
+            assert saves == [] and hist["currentId"] == newest
+        # And right after it a pick is saved again, from the server's copy.
+        saves.clear()
+        page.locator(node(answer)).click()
+        on_screen(page, "Away reply " + tag).wait_for(timeout=WAIT_MS)
+        until(page, "the pick was not saved", lambda: saves)
+        hist = history(owui, chat)
+        assert saves == [200] and hist["currentId"] == newest and hist["messages"][answer]["content"] == "Edited elsewhere " + tag
+    finally:
+        ctx.close()
+
+
+@needs_chats
+def test_a_menu_open_during_the_swap_stays_open_and_works(owui, pw):
+    """ELI-364: the server's copy comes on screen under an open menu (the model's): it stays, and what is chosen in it is saved."""
+    tag = uuid.uuid4().hex[:6]
+    with on_the_kept_copy(owui, pw, tag) as (_ctx, page, chat, _other, gate, newest):
+        page.locator("button[id^='model-selector']").first.click()
+        item = page.locator("[data-value='slow'], [role=option]:has-text('Slow')").first
+        item.wait_for(timeout=WAIT_MS)
+        gate.release()
+        current(page, tag)
+        assert item.is_visible(), "the menu closed under the hand"
+        item.click()
+        until(page, "the model was not saved", lambda: api(f"/api/v1/chats/{chat}", token=owui)["chat"].get("models") == ["slow"])
+        assert history(owui, chat)["currentId"] == newest
+
+
+@needs_chats
+def test_a_chat_in_a_tab_beside_waits_for_the_servers_copy_and_takes_a_message(owui, pw):
+    """ELI-364: the page script marks only the page's own chat as updating. One in a tab of the panel never comes from its kept
+    copy, and a message sent there goes."""
+    tag = uuid.uuid4().hex[:6]
+    parent, answer = new_chat(owui, "stub", "Chat Parent " + tag)
+    say(owui, parent, answer, "Parent reply " + tag)
+    side, msg = side_chat(owui, parent, "a side question " + tag)
+    say(owui, side, msg, "Kept side reply " + tag)
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        page.set_viewport_size({"width": 1400, "height": 900})
+        warm_kept(page, side)
+        add_turn(owui, side, "Away question " + tag, "Away reply " + tag)
+        page.goto(f"{BASE}/c/{parent}")
+        page.get_by_text("Away reply " + tag).first.wait_for(timeout=WAIT_MS)
+        assert side not in page.evaluate("() => window.ocPushKept.kept")
+        box = page.locator("[id^='chat-panel-'] [contenteditable=true]").last
+        box.click()
+        page.keyboard.type("sent beside " + tag)
+        page.keyboard.press("Enter")
+        until(page, "the message in the tab never went", lambda: sent(owui, side, "sent beside " + tag))
+    finally:
+        ctx.close()
+
+
 DRIPS, DRIP_S = 14, 0.5   # 7 s in all: longer than the page waits for a silent answer (oc-push.js SEND_STALL_MS), never silent that long
 
 

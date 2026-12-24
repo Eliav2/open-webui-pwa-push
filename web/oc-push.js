@@ -608,6 +608,7 @@
   function keptClear(id) {
     keptChats.delete(id);
     refreshedKept.delete(id);
+    picked.delete(id);
     clearTimeout(keptStops.get(id));
     keptStops.delete(id);
   }
@@ -619,7 +620,10 @@
   const swaps = () => window.ocChatFromKept === true;
   const keptAnswers = new WeakSet();
   window.ocKeptChat = (chat) => !!chat && keptAnswers.has(chat);
+  // Chats Open WebUI has shown beside the page's own (a tab in its panel): what it reads of one is a refresh, not an open.
+  const beside = new Set();
   window.ocChatRefresh = (id) => {
+    if (id !== chatIdNow()) beside.add(id);
     if (id === opening) {
       opening = "";
       checking = id;
@@ -645,8 +649,12 @@
     swapping = "";
     return count === null ? null : count + more;
   };
-  window.ocChatCurrent = (id) => {
+  // `show`: the chat view's own, to the newest message below the one given, if the server's copy has it.
+  window.ocChatCurrent = (id, show) => {
+    const pick = picked.get(id);
     keptClear(id);
+    if (id !== chatIdNow()) beside.add(id);
+    if (pick) show?.(pick);
     if (id === chatIdNow()) endHold(true);
     readOnly();
   };
@@ -686,6 +694,26 @@
   function sentOnKept(url, init) {
     if (!swaps() || offline || !keptChats.size || ![COMPLETIONS, BOUND_SEND].includes(url.pathname) || typeof init?.body !== TEXT) return false;
     return keptChats.has(parse(init.body, "{}")?.chat_id);
+  }
+  // Nor does the old copy go back to the server: Open WebUI saves the whole chat it has on screen (its history, model and files) on
+  // a click in the Overview, an edit or a rating, and the server takes the texts in it for newer. The page shows no error for a
+  // save refused. The message it was on is kept (ocChatPicked) and shown again on the server's copy. What changes one thing
+  // (title, tags, machine, a spoken message) goes; a model picked goes without the copy's list of files, sent along with it.
+  // Returns undefined (goes as it is), "" (refused), or the body to send.
+  const picked = new Map();   // chat -> the last message of the branch on screen at a refused save
+  window.ocChatPicked = (id) => picked.has(id);
+  function savedOnKept(url, method, init) {
+    const id = method === POST && url.origin === location.origin && (url.pathname.match(CHAT_READ) || [])[1];
+    if (!id || !keptChats.has(id) || typeof init?.body !== TEXT) return undefined;
+    const body = parse(init.body, "{}");
+    if (body.chat?.messages) {
+      const at = body.chat.history?.currentId;
+      if (at) picked.set(id, at);
+      return "";
+    }
+    if (!body.chat?.files) return undefined;
+    delete body.chat.files;
+    return Object.keys(body.chat).length ? JSON.stringify(body) : "";
   }
   Object.defineProperty(window, "ocPushKept", {   // for tests and tools, like ocPushState
     get: () => ({ kept: [...keptChats], reading: Object.fromEntries(reading), stops: [...keptStops.keys()], replies: [...replyWaiting.keys()], refreshed: [...refreshedKept] }),
@@ -876,6 +904,7 @@
     letGo();   // nor what waited for its box: the next chat can be locked too (its own kept copy)
     const to = chatIdNow();
     onChat = to;
+    beside.delete(to);
     // Open WebUI 0.13.5 in a folder's tabs view goes to another page and back to the chat on every load (the URL is "/" for a
     // moment, then /c/<id> again). That is not a new open of the chat this page was reloaded into (reloadedFor): its first read
     // is not an open either, or it would be answered from the kept copy again, and the 8 s stop would reload again, forever
@@ -891,17 +920,21 @@
   window.ocFetchLayer((pageFetch) => function (input, init) {
     const req = input instanceof Request ? input : null;
     const url = new URL(req ? req.url : String(input), location.href);
-    const id = (init?.method || req?.method || GET).toUpperCase() === GET && url.origin === location.origin &&
+    const method = (init?.method || req?.method || GET).toUpperCase();
+    const id = method === GET && url.origin === location.origin &&
       !url.search && (url.pathname.match(CHAT_READ) || [])[1];
     const headers = new Headers(init?.headers || req?.headers);
-    if (sentOnKept(url, init)) {
+    const save = savedOnKept(url, method, init);
+    if (save) init = { ...init, body: save };
+    if (save === "" || sentOnKept(url, init)) {
       return Promise.resolve(new Response(JSON.stringify({ detail: "This chat is still updating. Send it again in a moment." }),
         { status: TOO_EARLY, headers: { "Content-Type": "application/json" } }));
     }
     if (!id || headers.has(OWN_READ)) return pageFetch.call(this, input, init);
-    const early = id !== chatIdNow() && id !== reloadedFor;
+    const elsewhere = id !== chatIdNow() && id !== reloadedFor;
+    const early = elsewhere && id !== askedEarly && !beside.has(id);
     const open = id === opening || early;
-    if (early) askedEarly = id;
+    if (elsewhere) askedEarly = id;
     if (open) {
       if (!early) opening = "";
       headers.set(OPEN_READ, swaps() ? OPEN_SWAPS : "1");
