@@ -132,7 +132,7 @@
     generation++;
     cookieUser = "";
     mutes = loadingMutes = null;
-    hasDevices = false;
+    hasDevices = here = false;
     window.ocPushState = "no-token";
     document.getElementById("oc-push-bell")?.remove();
     document.getElementById("oc-push-mute-menu")?.remove();
@@ -324,7 +324,10 @@
       }
       const list = parse((await loadState(OWN_FRESH, a)).subscriptions, "[]");
       check(a);
-      if (sub && list.some((x) => x.endpoint === sub.endpoint)) return KEPT_DEVICE;
+      if (sub && list.some((x) => x.endpoint === sub.endpoint)) {
+        await onHere(sub.endpoint);
+        return KEPT_DEVICE;
+      }
     }
     if (!explicit && markers.length) return NEEDS_ENABLE;
     const subscribe = async () => {
@@ -340,7 +343,8 @@
     if (result === GONE) {
       await validate(a);
       await sub.unsubscribe();
-      result = await save(await subscribe(), a);
+      sub = await subscribe();
+      result = await save(sub, a);
     }
     check(a);
     if (explicit && result !== GONE) {
@@ -352,7 +356,11 @@
     store.set("ocPushUser", user);
     store.set(WANTED, user);
     store.set(OFFER_KEY, "");
-    store.set(OFFER_AGAIN_KEY, "");
+    store.set(BLOCKED_KEY, "");
+    if (result !== GONE) {
+      saves++;
+      await onHere(sub.endpoint);
+    }
     return result;
   }
 
@@ -412,6 +420,7 @@
   const TURNING_ON = "Turning on…";
   function enableHere() {
     if (enabling) return enabling;
+    if (Notification.permission === DENIED) return offer(true);
     const a = identity();
     const bar = document.getElementById(OFFER);
     if (bar) {
@@ -429,44 +438,66 @@
       check(a);
       window.ocPushState = state;
       done();
-      if (state === DENIED) return notice("Allow notifications in this site's browser settings, then tap the bell.");
+      if (state === DENIED) { drawBell(); return offer(true); }
       if (state !== SAVED && state !== KEPT_DEVICE) return notice("Notifications not enabled. Reload and try again.");
-      mutes = null;
-      await loadMutes();
+      await loadMutes();   // what is known stays until then: without it the bell would go for that moment
       chatPage();
       drawBell();
     }).catch(() => { done(); notice("Could not enable notifications. Reload and try again."); })
       .finally(() => { enabling = null; });
   }
 
+  // Black in both themes: the light edge is what shows it on a dark page.
   const pill = "position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;gap:4px;" +
-    "font:14px system-ui,sans-serif;background:#111;color:#fff;border-radius:999px;padding:4px;box-shadow:0 2px 8px #0004";
+    "font:14px system-ui,sans-serif;background:#111;color:#fff;border:1px solid #ffffff59;border-radius:999px;padding:4px;box-shadow:0 2px 8px #0004";
+
+  const NOTICE_RADIUS_PX = 14, NOTICE_PAD_PX = 10, NOTICE_PAD_X_EXTRA_PX = 4;
+  // A rounded box, not the pill: a long text wraps to several lines on a phone. Its own width
+  // (max-content, capped): from left:50% the box would otherwise only get half the screen.
+  const wide = `;border-radius:${NOTICE_RADIUS_PX}px;padding:${NOTICE_PAD_PX}px ${NOTICE_PAD_PX + NOTICE_PAD_X_EXTRA_PX}px;` +
+    "box-sizing:border-box;width:max-content;max-width:min(90vw,420px)";
 
   // Not while offline: it would sit where the offline pill is (below); it comes back online.
   const OFFER = "oc-push-offer", NO_PERMISSION = "no-permission";   // ensure()'s state for it
-  // Also with the permission given and no address (NEEDS_ENABLE): a device that lost it, or signed in again. One that had
-  // notifications before is asked once more even if its first offer was dismissed.
-  const OFFER_KEY = "ocPushOffer", OFFER_AGAIN_KEY = "ocPushOfferAgain", DISMISSED = "dismissed";
-  const offerKey = () => (store.get("ocPushDevice") ? OFFER_AGAIN_KEY : OFFER_KEY);
-  // A device whose notifications were on before WANTED was kept: on here and on the server, it is wanted. Its address here but
-  // not on the server: lost or taken off, nobody can say, so it is offered.
+  // Also with the permission given and no address (NEEDS_ENABLE): a device that lost it, or signed in again. Its × is for what it
+  // was closed on, not for ever: "never on here", or the one address that was lost (ADDRESS_KEY, by its fingerprint; "unknown"
+  // for one lost before that was kept). The next loss is of another address, and is offered again. "Blocked by the browser" has
+  // its own ×, over once the browser allows them. What is closed here the bell still says (drawBell).
+  const OFFER_KEY = "ocPushOffer", BLOCKED_KEY = "ocPushBlocked", DISMISSED = "dismissed";
+  const ADDRESS_KEY = "ocPushAddress", UNKNOWN = "unknown";
+  const closedOn = () => (store.get("ocPushDevice") ? store.get(ADDRESS_KEY) || UNKNOWN : DISMISSED);
+  // This device's push address, as the server has it too.
+  async function onHere(endpoint) {
+    here = hasDevices = true;
+    drawBell();
+    store.set(ADDRESS_KEY, await fingerprint(endpoint));
+  }
+  // Is this device in the server's list? One whose notifications were on before WANTED was kept: on here and on the server, it is
+  // wanted. Its address here but not on the server: lost or taken off, nobody can say, so it is offered.
   async function thisDevice(list) {
     const user = cookieUser;
-    if (!user || !PUSH || Notification.permission !== GRANTED || store.get(WANTED) === user) return;
-    const sub = await (await navigator.serviceWorker.getRegistration("/"))?.pushManager?.getSubscription();
+    const sub = Notification.permission === GRANTED ? await (await navigator.serviceWorker.getRegistration("/"))?.pushManager?.getSubscription() : null;
+    if (user !== cookieUser) return;
+    here = !!sub && list.some((x) => x.endpoint === sub.endpoint);
+    if (here) await onHere(sub.endpoint);
+    if (!user || !sub || store.get(WANTED) === user) return;
     const markers = await (await caches.open(PUSH_BLOCK)).keys();
-    if (user !== cookieUser || !sub || markers.length) return;
-    if (list.some((x) => x.endpoint === sub.endpoint)) store.set(WANTED, user);
+    if (user !== cookieUser || markers.length) return;
+    if (here) store.set(WANTED, user);
     else offer();
   }
-  function offer() {
-    if (!navigator.onLine || Notification.permission === DENIED || store.get(offerKey()) === DISMISSED || !signedIn() ||
-      document.getElementById(OFFER)) return;
+  // asked: by a tap on the bell, whatever was closed before.
+  function offer(asked = false) {
+    const blocked = Notification.permission === DENIED;
+    const key = blocked ? BLOCKED_KEY : OFFER_KEY, reason = blocked ? DISMISSED : closedOn();
+    if (!blocked) store.set(BLOCKED_KEY, "");
+    if (!signedIn() || (!asked && (!navigator.onLine || store.get(key) === reason || document.getElementById(OFFER)))) return;
+    document.getElementById(OFFER)?.remove();
     const bar = document.createElement("div");
     bar.id = OFFER;
     bar.setAttribute("role", "region");
     bar.setAttribute("aria-label", "Notifications");
-    bar.style.cssText = pill;
+    bar.style.cssText = pill + (blocked ? wide : "");
     const btn = (text, label) => {
       const b = document.createElement("button");
       b.textContent = text;
@@ -475,25 +506,26 @@
       bar.appendChild(b);
       return b;
     };
-    btn("Enable notifications", "Enable notifications for replies").onclick = enableHere;
-    btn("×", "Dismiss").onclick = () => { store.set(offerKey(), DISMISSED); bar.remove(); };
+    if (blocked) {
+      const text = document.createElement("span");
+      text.dir = "auto";
+      text.textContent = "Notifications are blocked. Allow them in this site's browser settings, then open the app again.";
+      bar.appendChild(text);
+    } else btn("Enable notifications", "Enable notifications for replies").onclick = enableHere;
+    btn("×", "Dismiss").onclick = () => { store.set(key, reason); bar.remove(); };
     document.body.appendChild(bar);
   }
 
   // A short line at the top of the page (a reply that was not sent, a failed mute).
   // One that must be read (nothing can be sent) stays until it is tapped.
   const NOTICE = "oc-push-notice", NOTICE_MS = 8000;
-  const NOTICE_RADIUS_PX = 14, NOTICE_PAD_PX = 10, NOTICE_PAD_X_EXTRA_PX = 4;
   function notice(text, { stay = false } = {}) {
     document.getElementById(NOTICE)?.remove();
     const n = document.createElement("div");
     n.id = NOTICE;
     n.setAttribute("role", "status");
     n.dir = "auto";
-    // A rounded box, not the pill: a long notice wraps to several lines on a phone. Its own width
-    // (max-content, capped): from left:50% the box would otherwise only get half the screen.
-    n.style.cssText = pill + `;border-radius:${NOTICE_RADIUS_PX}px;padding:${NOTICE_PAD_PX}px ${NOTICE_PAD_PX + NOTICE_PAD_X_EXTRA_PX}px;` +
-      "box-sizing:border-box;width:max-content;max-width:min(90vw,420px);text-align:center";
+    n.style.cssText = pill + wide + ";text-align:center";
     n.textContent = text;
     n.onclick = () => n.remove();
     document.body.appendChild(n);
@@ -775,7 +807,9 @@
   const CHATS = "mutes", FOLDERS = "folder_mutes";
   const HOUR_S = 3600;
   const MUTE_FOR = [["for 1 hour", HOUR_S], ["for 8 hours", 8 * HOUR_S], ["always", 0]];
-  let mutes = null, hasDevices = false;
+  let mutes = null;
+  // hasDevices: some device of this user gets pushes; here: this one does. saves: a list read before a save here is an old one.
+  let hasDevices = false, here = false, saves = 0;
   // This chat's folder and the user's folders, read when the bell is placed.
   let chatFolder = { chat: "", folder: null }, folders = {};
   const muteDeadline = u => {
@@ -797,12 +831,14 @@
   let loadingMutes = null, problemShown = "";
   function loadMutes() {
     if (loadingMutes) return loadingMutes;
-    const a = identity();
-    const pending = loadState().then((v) => {
+    const a = identity(), before = saves;
+    const pending = loadState().then(async (v) => {
       check(a);
+      const list = parse(v.subscriptions, "[]");
+      if (before === saves) await thisDevice(list).catch(() => {});   // before the bell is drawn (mutes): it says so
+      check(a);
+      hasDevices = here || list.length > 0;
       mutes = { [CHATS]: parse(v[CHATS], "{}"), [FOLDERS]: parse(v[FOLDERS], "{}") };
-      hasDevices = parse(v.subscriptions, "[]").length > 0;
-      thisDevice(parse(v.subscriptions, "[]")).catch(() => {});
       // A folder mute covers the folders inside it: the tree, read here and not when an alert comes (nativeChatMuted).
       if (Object.values(mutes[FOLDERS]).some((u) => muteDeadline(u) !== null)) loadFolders().catch(() => {});
       // The function could not send this user's notifications (openclaw_web_push.py
@@ -940,20 +976,29 @@
     return { muted: null, label: "Notifications on" };
   }
 
+  const OFF_STYLE = { width: "auto", padding: "0 6px", gap: "3px", color: "" };
+  const BLOCKED_STYLE = { ...OFF_STYLE, color: "#d97706" };
+  const ON_STYLE = { width: "", padding: "", gap: "", color: "" };
   const needsReconnect = () => cookieUser && store.get(LOGOUT_KEY) && store.get("ocPushUser") !== cookieUser;
   function drawBell() {
     const b = document.getElementById("oc-push-bell");
     if (!b) return;
-    const { muted, label } = hasDevices && !needsReconnect() ? bellState(b.dataset.chat) :
-      { muted: true, label: "Enable notifications on this device" };
+    // Off on this device is not a muted chat (crossed out): the word beside the bell. In the other icons' color, as it may be
+    // what the person wants; only blocked by the browser has a warning's.
+    const off = !here || needsReconnect(), blocked = Notification.permission === DENIED;
+    const why = blocked ? "blocked" : "off";
+    const { muted, label } = off ? { muted: null, label: `Notifications are ${why} on this device` } : bellState(b.dataset.chat);
     b.setAttribute("aria-label", label + ": change");
     b.title = label;
+    b.dataset.off = off ? why : "";
     b.dataset.muted = muted === null ? "" : String(muted);
     b.querySelector("svg").innerHTML = BELL + (muted === null ? "" : SLASH);
+    b.querySelector("span").textContent = off ? "Off" : "";
+    Object.assign(b.style, !off ? ON_STYLE : blocked ? BLOCKED_STYLE : OFF_STYLE);
   }
 
   // The mute menu, under `anchor` (a DOMRect): the chat's own mute and its
-  // folder's (`chat`), or only a folder's (`folder`). It opens in the browser's
+  // folder's (`chat`), or only a folder's (`folder`); `off`: with a way to turn this device on. It opens in the browser's
   // top layer (a popover), so no toast or dialog of Open WebUI can sit over it
   // and take a tap meant for it; elsewhere it gets the highest z-index.
   const GUTTER = 8;   // px kept free at the screen's edges, as Open WebUI's own menus do
@@ -962,7 +1007,7 @@
   const TOP_LAYER = "2147483647";
   const MENU_ID = "oc-push-mute-menu";
   let closedBy = null;   // what the press that last closed the menu landed on
-  function muteMenu(anchor, { chat = null, folder = null } = {}) {
+  function muteMenu(anchor, { chat = null, folder = null, off = false } = {}) {
     document.getElementById(MENU_ID)?.remove();
     const m = document.createElement("div");
     m.id = MENU_ID;
@@ -988,40 +1033,45 @@
       h.style.cssText = "padding:6px 10px;opacity:.6;font-size:12px;overflow-wrap:anywhere";
       m.appendChild(h);
     };
-    const item = (parts, list, target, seconds) => {
+    const item = (parts, act) => {
       const i = line(parts, document.createElement("button"));
       i.setAttribute("role", "menuitem");
       i.style.cssText = "display:block;width:100%;text-align:start;background:none;border:0;color:inherit;font:inherit;padding:8px 10px;border-radius:8px;cursor:pointer;overflow-wrap:anywhere";
-      i.onclick = async () => {
-        close();
-        // The folder the menu names is the one known when the chat opened: the chat may have been moved since.
-        if (chat && folder && list === FOLDERS && !(await chatIsIn(chat, folder))) {
-          drawBell();
-          return notice("This chat is in another folder now: open the bell again.");
-        }
-        await setMute(list, target, seconds).catch(() => notice("Could not change notifications."));
-      };
+      i.onclick = () => { close(); return act(); };
       m.appendChild(i);
     };
+    const muteItem = (parts, list, target, seconds) => item(parts, async () => {
+      // The folder the menu names is the one known when the chat opened: the chat may have been moved since.
+      if (chat && folder && list === FOLDERS && !(await chatIsIn(chat, folder))) {
+        drawBell();
+        return notice("This chat is in another folder now: open the bell again.");
+      }
+      await setMute(list, target, seconds).catch(() => notice("Could not change notifications."));
+    });
+    const separator = () => {
+      const sep = document.createElement("hr");
+      sep.style.cssText = "margin:4px 0;border:0;border-top:1px solid currentColor;opacity:.15";
+      m.appendChild(sep);
+    };
     const name = (id) => ({ name: folderName(id) });
+    if (off) {
+      item(["Enable notifications on this device"], enableHere);
+      separator();
+    }
     if (chat) {
       const own = until(CHATS, chat);
       head(own === null ? "This chat: notifications on" : "This chat: " + fmt(own));
-      for (const [text, s] of MUTE_FOR) item(["Mute " + text], CHATS, chat, s);
-      if (own !== null) item(["Unmute"], CHATS, chat, null);
+      for (const [text, s] of MUTE_FOR) muteItem(["Mute " + text], CHATS, chat, s);
+      if (own !== null) muteItem(["Unmute"], CHATS, chat, null);
     }
     // The folder: mute it (and the folders inside it), or unmute the folder
     // that mutes it, which may be one above.
     if (folder) {
       const by = mutedFolder(folder);
-      if (chat) {
-        const sep = document.createElement("hr");
-        sep.style.cssText = "margin:4px 0;border:0;border-top:1px solid currentColor;opacity:.15";
-        m.appendChild(sep);
-      }
+      if (chat) separator();
       head("Folder ", name(folder), ": ", ...(by ? [fmt(until(FOLDERS, by)), ...(by === folder ? [] : [" (by ", name(by), ")"])] : ["notifications on"]));
-      for (const [text, s] of MUTE_FOR) item(["Mute folder " + text], FOLDERS, folder, s);
-      if (by) item(["Unmute folder ", name(by)], FOLDERS, by, null);
+      for (const [text, s] of MUTE_FOR) muteItem(["Mute folder " + text], FOLDERS, folder, s);
+      if (by) muteItem(["Unmute folder ", name(by)], FOLDERS, by, null);
     }
     const away = (e) => {
       if (e.type === KEYDOWN) { if (e.key === "Escape") close(); }
@@ -1111,7 +1161,7 @@
     b.type = "button";
     b.dataset.chat = id;
     b.className = menuButton?.className || HEADER_BUTTON;
-    b.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"></svg>';
+    b.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"></svg><span style="font:600 12px system-ui,sans-serif"></span>';
     b.firstChild.style.width = b.firstChild.style.height = size ? size + "px" : BELL_SIZE;
     // The menu opens at once, with the folder known from when the chat opened (loadFolder, a kept copy): reading the chat
     // again for its folder is the whole chat, megabytes for a long one (ELI-628). That the chat is still in that folder
@@ -1120,7 +1170,7 @@
       e.stopPropagation();
       if (closedBy && b.contains(closedBy)) { closedBy = null; return; }   // that press closed it
       if (!hasDevices || needsReconnect()) return enableHere();
-      const open = () => muteMenu(b.getBoundingClientRect(), { chat: id, folder: chatFolder.chat === id ? chatFolder.folder : null });
+      const open = () => muteMenu(b.getBoundingClientRect(), { chat: id, folder: chatFolder.chat === id ? chatFolder.folder : null, off: !here });
       if (chatFolder.chat === id) open();
       else loadFolder(id).catch(() => {}).then(open);   // not read yet (the bell was pressed first)
     };
