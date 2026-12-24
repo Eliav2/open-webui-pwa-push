@@ -654,9 +654,15 @@ def test_a_fresh_sign_up_gets_the_offer_without_a_reload(owui, pw):
         ctx.close()
 
 
-# A new browser's first subscription takes a few seconds. With several of the page's requests left open Chrome held it back for
-# a minute: waited for that long, to tell late from lost.
-TAP_QUICK_S, TAP_S = 30, 90
+# A new browser's first subscription takes a few seconds, or half a minute: now and then Google refuses a browser it has just met
+# (chrome://gcm-internals: DEVICE_REGISTRATION_ERROR), and Chrome waits 20 to 30 s before it asks again. That happens on an empty
+# page too (2 of 90), so Chrome's own time is no pass or fail. What is ours: our part of the time (about 1 s), and that no
+# request of ours stays open: with several left open Chrome held the subscription back for a minute.
+OUR_PART_S, TAP_S = 10, 90
+OPEN_AFTER_S = 2   # an answer on its way when subscribe is called is in by then; one nobody reads stays open
+SUBSCRIBE_TIMES = """(() => { const f = PushManager.prototype.subscribe; window.ocE2eSubscribe = [];
+    PushManager.prototype.subscribe = function (...a) { const t = {from: Date.now()}; window.ocE2eSubscribe.push(t);
+        const p = f.apply(this, a); const done = () => { t.to = Date.now(); }; p.then(done, done); return p; }; })()"""
 # From the moment the offer shows, this script's login checks wait for the test.
 CHECKS_WAIT_FOR_OFFER = """(() => { const f = window.fetch; let go; const tapped = new Promise((ok) => { go = ok; });
     window.ocE2eGo = go; window.ocE2eWaiting = 0;
@@ -677,11 +683,38 @@ TAP_CAME_TO = """async (key) => {
         permission: Notification.permission, offer: !!document.getElementById('oc-push-offer'), states: window.ocE2eStates}; }"""
 
 
+def ours_open(before):
+    """Requests of ours asked before that time (s) and still with no whole answer: the page script's, and those the service worker
+    holds, except the ones it passes on for Open WebUI."""
+    old = lambda pending: {r: line for r, line in pending.items() if float(line.split()[0]) < before}   # noqa: E731
+    page = old(PENDING)
+    mine = {r for r in page if "x-oc-own" in r.headers or urllib.parse.urlsplit(r.url).path == "/oc-push-state"}
+    passed_on = collections.Counter((r.method, r.url) for r in page if r not in mine)
+    held = []
+    for r, line in old(SW_PENDING).items():
+        if passed_on[(r.method, r.url)] > 0:
+            passed_on[(r.method, r.url)] -= 1
+        else:
+            held.append("worker " + line)
+    return ["page " + page[r] for r in mine] + held
+
+
+def refused_by_google(ctx):
+    """Chrome's own word on why a subscription took long, for the output."""
+    tab = ctx.new_page()
+    try:
+        tab.goto("chrome://gcm-internals")
+        return [line for line in tab.evaluate("() => document.body.innerText").split("\n") if "\twp:" in line and "SUCCESS" not in line]
+    finally:
+        tab.close()
+
+
 def test_a_tap_on_the_offer_while_the_login_is_checked_again(owui, pw, push_service):
     """Signed up without a load: Open WebUI tells of the sign-in, and the login is checked once more just after the offer
     shows. A tap right then turns notifications on all the same."""
     ctx = chrome(pw)
     ctx.add_init_script(CHECKS_WAIT_FOR_OFFER)
+    ctx.add_init_script(SUBSCRIBE_TIMES)
     try:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(BASE + "/auth")
@@ -703,14 +736,47 @@ def test_a_tap_on_the_offer_while_the_login_is_checked_again(owui, pw, push_serv
             window.ocE2eGo(); }""")
         tapped = time.time()
         end = tapped + TAP_S
+        left_open = None
         while not (came_to := page.evaluate(TAP_CAME_TO, STATE_KEY))["on"]:
+            if left_open is None and page.evaluate("() => window.ocE2eSubscribe.length > 0"):
+                page.wait_for_timeout(OPEN_AFTER_S * 1000)
+                left_open = ours_open(page.evaluate("() => window.ocE2eSubscribe[0].from") / 1000)
+                assert not left_open, left_open
             assert time.time() < end, json.dumps(came_to)
             page.wait_for_timeout(500)
-        took = time.time() - tapped
+        on = time.time()
+        times = page.evaluate("() => window.ocE2eSubscribe")
+        chrome_took = sum(t["to"] - t["from"] for t in times) / 1000
+        ours_took = on - tapped - chrome_took
+        print(f"on after {on - tapped:.1f} s, of it Chrome {chrome_took:.1f} s and ours {ours_took:.1f} s", refused_by_google(ctx))
         page.wait_for_timeout(NOTHING_SENT_S * 1000)   # the states in between do not count, only what it comes to
         came_to = page.evaluate(TAP_CAME_TO, STATE_KEY)
         assert came_to["on"] and came_to["state"] in ("saved", "kept") and not came_to["offer"], json.dumps(came_to)
-        assert took < TAP_QUICK_S, took
+        assert left_open == [], "subscribe was over before anyone looked"
+        assert ours_took < OUR_PART_S, (ours_took, chrome_took)
+    finally:
+        ctx.close()
+
+
+def test_an_answer_the_worker_throws_away_is_not_left_open(owui, pw):
+    """The same fault in the service worker. Of the answers it throws away, only an unread one with status 200 stays an open
+    request (measured: a refused one, and one whose copy was read, end by themselves). Only its icon read can meet that: a 200
+    that is no picture. Unread it stays open until the read's own limit (ICON_WAIT_MS), so it is looked at before that."""
+    ctx = chrome(pw)
+    not_a_picture = "/api/v1/auths/"
+    try:
+        page = sign_in(ctx, owui)
+        page.goto(BASE + "/")
+        page.locator("#chat-input").wait_for(timeout=WAIT_MS)
+        controlled(page)
+        ctx.route("**/manifest.json", lambda route: route.fulfill(json={"name": "Open WebUI", "icons": [{"src": not_a_picture}]}))
+        asked_for = []
+        ctx.on("request", lambda r: asked_for.append(r) if r.service_worker and r.url == BASE + not_a_picture else None)
+        worker = next(w for w in reversed(ctx.service_workers) if "oc-sw" in w.url)
+        assert worker.evaluate("async () => (await ownIcon()) ?? null") is None
+        until(page, "the worker never asked for its icon", lambda: asked_for)
+        page.wait_for_timeout(OPEN_AFTER_S * 1000)
+        assert [r.url for r in asked_for if r in SW_PENDING] == []
     finally:
         ctx.close()
 
