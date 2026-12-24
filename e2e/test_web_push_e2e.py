@@ -3823,7 +3823,8 @@ def test_a_draft_copy_goes_once_its_chat_is_deleted_elsewhere(owui, browser):
 # the network is back, as one message, once.
 
 OUTBOX_ITEM = "#oc-outbox .oc-outbox-item"
-OUTBOX_COUNT = "() => window.ocOutbox ? window.ocOutbox.entries().then((l) => l.length) : -1"
+# Always a promise. -1: the page is loading and its script is not there yet (after a lost send the page reloads itself).
+OUTBOX_COUNT = "async () => window.ocOutbox ? (await window.ocOutbox.entries()).length : -1"
 NOTICE = "#oc-push-notice"
 SEND_FAILED_ON_NETWORK = "internetdisconnected"
 
