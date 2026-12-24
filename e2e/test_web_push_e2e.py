@@ -12,9 +12,9 @@ a saved subscription. None waits on time.
 """
 import base64
 import collections
+import contextlib
 import hashlib
 import http.server
-import contextlib
 import json
 import os
 import re
@@ -144,6 +144,7 @@ def owui():
     for fid, name, path in (("web_push", "Web Push", os.path.join(ROOT, "openclaw_web_push.py")),
                             ("stub", "Stub", os.path.join(HERE, "stub_pipe.py")),
                             ("slow", "Slow", os.path.join(HERE, "slow_pipe.py")),
+                            ("stream", "Stream", os.path.join(HERE, "stream_pipe.py")),
                             ("openclaw_gateway", "OpenClaw", os.path.join(HERE, "fake_openclaw_pipe.py"))):
         form = {"id": fid, "name": name, "content": open(path).read(), "meta": {"description": name}}
         api(f"/api/v1/functions/id/{fid}/update" if fid in have else "/api/v1/functions/create", form, token)
@@ -1751,9 +1752,8 @@ def test_the_mute_menu_on_top_with_a_gutter_and_the_day(owui, browser, subscribe
 OFFLINE_CACHES = "() => caches.keys()"
 
 
-# The message box takes what is typed: the chat's open read is answered, and the box is not locked (oc-push.js locks it,
-# "Updating…", while the chat on screen is its kept copy, and until the page unloads when it reloads into the fresh one).
-# Keys pressed into a locked box are lost.
+# The message box takes what is typed: the chat's open read is answered, and the box is not locked (oc-push.js locks it on a build
+# whose chat view it does not know, "Updating…", while the chat on screen is its kept copy). Keys pressed into a locked box are lost.
 BOX_TAKES_TEXT = """() => { const b = document.getElementById('chat-input'), c = location.pathname.match(/^[/]c[/]([^/]+)/)?.[1];
     return !!b && !b.closest('form')?.inert && (!c || window.ocPushKept?.reading[c] === 0); }"""
 
@@ -2643,7 +2643,8 @@ class HeldRead:
     def release(self):
         # Continued before the unroute: Playwright itself continues what still waits when a route is removed.
         self.held = False
-        for route in self.waiting:
+        waiting, self.waiting = self.waiting, []
+        for route in waiting:
             route.continue_()
         self.ctx.unroute(self.pattern)
 
@@ -2762,7 +2763,7 @@ def test_a_message_sent_after_the_check_hangs_on_the_newest_one_and_none_can_go_
         warm_kept(page, chat)
         gate, newest = reopened_behind(ctx, page, owui, chat, other, tag)
         try:
-            page.wait_for_function("() => document.getElementById('chat-input')?.closest('form')?.inert === true", timeout=WAIT_MS)
+            assert not page.evaluate(COMPOSER_LOCKED), "only the sending waits"
             refused = page.evaluate("""(c) => fetch('/api/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({chat_id: c, model: 'stub', messages: []})}).then((r) => r.status)""", chat)
             assert refused == TOO_EARLY
@@ -2778,6 +2779,246 @@ def test_a_message_sent_after_the_check_hangs_on_the_newest_one_and_none_can_go_
             mine = next((m for m in history(owui, chat)["messages"].values() if m.get("content") == "sent after " + tag), None)
             page.wait_for_timeout(STATE_POLL_S * 1000)
         assert mine and mine["parentId"] == newest, (mine, newest)
+    finally:
+        ctx.close()
+
+
+BOX = "#chat-input"
+DOT_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="   # one pixel
+HELD_BUTTON = "#send-message-button[aria-busy=true]"
+NOTICE = "#oc-push-notice"
+# From now on: every time the box loses the focus, or is another element than now.
+WATCH_BOX = """() => { const box = document.getElementById('chat-input'); window.__ocBox = [];
+  document.addEventListener('focusout', (e) => { if (box.contains(e.target)) window.__ocBox.push('focus lost'); }, true);
+  new MutationObserver(() => { if (document.getElementById('chat-input') !== box) window.__ocBox.push('another box'); })
+    .observe(document.documentElement, {childList: true, subtree: true}); }"""
+
+
+@contextlib.contextmanager
+def on_the_kept_copy(owui, pw, tag):
+    """A chat on screen from its kept copy, behind by one turn, its read held: (ctx, page, chat, another chat, the held read, the
+    newest reply's id)."""
+    chat, answer = new_chat(owui, "stub", "Chat Held " + tag)
+    say(owui, chat, answer, "Kept reply " + tag)
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        warm_kept(page, chat)
+        gate, newest = reopened_behind(ctx, page, owui, chat, other, tag)
+        try:
+            yield ctx, page, chat, other, gate, newest
+        finally:
+            gate.release()
+    finally:
+        ctx.close()
+
+
+def switch(page, chat):
+    """To another chat inside the page, also while a phone's sidebar is still sliding away from the switch before."""
+    page.wait_for_function(f"""(c) => {{ const a = document.querySelector(`#sidebar a[href="/c/${{c}}"]`);
+        (a || {OPEN_SIDEBAR}[0])?.click(); return !!a; }}""", arg=chat, timeout=WAIT_MS, polling=MENU_DRAWN_WAIT_MS)
+    page.wait_for_function("(c) => location.pathname === '/c/' + c", arg=chat, timeout=WAIT_MS)
+
+
+def sent(token, chat, text):
+    return [m for m in history(token, chat)["messages"].values() if m["role"] == "user" and m.get("content") == text]
+
+
+def current(page, tag):
+    """The server's copy is on screen."""
+    page.get_by_text("Away reply " + tag).first.wait_for(timeout=WAIT_MS)
+    page.locator(UPDATING_PILL).wait_for(state="detached", timeout=WAIT_MS)
+
+
+@needs_chats
+@pytest.mark.parametrize("before, across, after", [("typed before ", "and across ", "and after"), ("לפני ", "ובזמן ", "ואחרי")], ids=["English", "Hebrew"])
+def test_typing_goes_on_while_the_newer_copy_replaces_the_old_one(owui, pw, before, across, after):
+    """ELI-364: the box keeps its text, the focus and a word being composed (a phone's keyboard) the whole time, also at the moment
+    the newer copy comes in. Every key pressed meanwhile is there."""
+    tag = uuid.uuid4().hex[:6]
+    with on_the_kept_copy(owui, pw, tag) as (ctx, page, _chat, _other, gate, _newest):
+        page.locator(BOX).click()
+        page.evaluate(WATCH_BOX)
+        page.evaluate(WATCH_LOCKS)
+        page.keyboard.type(before)
+        keyboard = ctx.new_cdp_session(page)
+        for n in range(1, len(across)):   # a word being composed, underlined, not yet in the text for good
+            keyboard.send("Input.imeSetComposition", {"text": across[:n], "selectionStart": n, "selectionEnd": n})
+            if n == 2:
+                gate.release()
+        typed = 0
+        while page.locator(UPDATING_PILL).count():   # keys go on until the newer copy is there
+            typed += 1
+            keyboard.send("Input.imeSetComposition", {"text": across.strip() + "x" * typed, "selectionStart": 1, "selectionEnd": 1})
+        current(page, tag)
+        keyboard.send("Input.insertText", {"text": across})   # the word is done
+        page.keyboard.type(after)
+        shot(page, "web-push-typed-across")
+        assert page.locator(BOX).inner_text().strip() == before + across + after
+        assert page.evaluate("() => window.__ocBox") == [], "the box lost the focus or was replaced"
+        assert page.evaluate("() => window.__ocLocks") == []
+
+
+@needs_chats
+@pytest.mark.parametrize("how", ["Enter twice", "Enter and the button", "with a file"])
+def test_a_message_sent_on_the_kept_copy_waits_for_the_newer_one_and_goes_once(owui, pw, how):
+    """ELI-364: held, shown at the button, the text still in the box; then sent, once, after the newest message."""
+    tag = uuid.uuid4().hex[:6]
+    text = "held " + tag
+    with on_the_kept_copy(owui, pw, tag) as (_ctx, page, chat, _other, gate, newest):
+        if how == "with a file":
+            page.locator("input[type=file]").first.set_input_files({"name": "held.png", "mimeType": "image/png", "buffer": base64.b64decode(DOT_PNG)})
+            page.locator("#message-input-container img").first.wait_for(timeout=WAIT_MS)
+        page.locator(BOX).click()
+        page.keyboard.type(text)
+        page.keyboard.press("Enter")
+        page.locator(HELD_BUTTON).wait_for(timeout=WAIT_MS)
+        shot(page, "web-push-held-send")
+        if how == "Enter and the button":
+            page.locator("#send-message-button").click()
+        elif how == "Enter twice":
+            page.keyboard.press("Enter")
+        assert page.locator(BOX).inner_text().strip() == text
+        assert page.evaluate("() => !!document.activeElement?.closest('#chat-input')") or how == "Enter and the button"
+        assert sent(owui, chat, text) == []
+        gate.release()
+        until(page, "the held message never went", lambda: sent(owui, chat, text))
+        page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)   # a second one would be here
+        mine = sent(owui, chat, text)
+        assert len(mine) == 1 and mine[0]["parentId"] == newest, (mine, newest)
+        assert len(mine[0].get("files") or []) == (1 if how == "with a file" else 0)
+        assert page.locator(BOX).inner_text().strip() == "" and page.locator(HELD_BUTTON).count() == 0
+
+
+@needs_chats
+@pytest.mark.parametrize("what", ["a reload", "another chat", "a changed text", "the check takes long", "the check fails"])
+def test_a_held_message_that_does_not_go_stays_a_draft_in_its_chat(owui, pw, what):
+    """ELI-364: nothing is sent, then or later, and the text is in the box of the chat it was written in, nowhere else."""
+    tag = uuid.uuid4().hex[:6]
+    text = "held " + tag
+    with on_the_kept_copy(owui, pw, tag) as (ctx, page, chat, other, gate, _newest):
+        page.locator(BOX).click()
+        page.keyboard.type(text)
+        page.keyboard.press("Enter")
+        page.locator(HELD_BUTTON).wait_for(timeout=WAIT_MS)
+        if what == "a reload":
+            page.reload()
+            page.locator(BOX).wait_for(timeout=WAIT_MS)
+        elif what == "another chat":
+            switch(page, other)
+        elif what == "a changed text":
+            page.keyboard.type(" more")
+            page.locator(HELD_BUTTON).wait_for(state="detached", timeout=SHOWN_SOON_MS)
+        else:
+            if what == "the check fails":
+                for route in gate.waiting:
+                    route.fulfill(status=502, body="{}", content_type="application/json")
+                gate.waiting.clear()
+            page.locator(NOTICE).get_by_text("Not sent").wait_for(timeout=WAIT_MS)
+            shot(page, "web-push-held-not-sent")
+            assert page.locator(HELD_BUTTON).count() == 0
+        gate.release()
+        if what == "another chat":
+            page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)
+            assert page.locator(BOX).inner_text().strip() == "" and sent(owui, other, text) == []
+            switch(page, chat)
+        elif what == "the check fails":
+            page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")   # looked at again
+        current(page, tag)
+        page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)   # a late send would be here
+        assert page.locator(BOX).inner_text().strip() == text + (" more" if what == "a changed text" else "")
+        assert sent(owui, chat, text) == [] and page.locator(HELD_BUTTON).count() == 0
+
+
+@needs_chats
+def test_a_message_held_in_one_tab_goes_once_with_the_chat_open_in_another(owui, pw):
+    tag = uuid.uuid4().hex[:6]
+    text = "held " + tag
+    with on_the_kept_copy(owui, pw, tag) as (ctx, page, chat, _other, gate, newest):
+        page.locator(BOX).click()
+        page.keyboard.type(text)
+        second = ctx.new_page()
+        second.goto(f"{BASE}/c/{chat}")
+        second.locator(BOX).wait_for(timeout=WAIT_MS)
+        page.bring_to_front()
+        page.keyboard.press("Enter")
+        page.locator(HELD_BUTTON).wait_for(timeout=WAIT_MS)
+        gate.release()
+        until(page, "the held message never went", lambda: sent(owui, chat, text))
+        current(second, tag)
+        page.wait_for_timeout(DRAFT_RESTORE_WAIT_MS)
+        mine = sent(owui, chat, text)
+        assert len(mine) == 1 and mine[0]["parentId"] == newest, (mine, newest)
+
+
+@needs_offline
+@needs_chats
+def test_a_held_message_waits_in_the_outbox_when_the_network_goes(owui, pw):
+    """ELI-364: the same way as one sent offline: it goes by itself, once, when the network is back."""
+    tag = uuid.uuid4().hex[:6]
+    text = "held " + tag
+    with on_the_kept_copy(owui, pw, tag) as (ctx, page, chat, _other, gate, newest):
+        page.locator(BOX).click()
+        page.keyboard.type(text)
+        page.keyboard.press("Enter")
+        page.locator(HELD_BUTTON).wait_for(timeout=WAIT_MS)
+        ctx.set_offline(True)
+        page.locator(OUTBOX_ITEM).first.wait_for(timeout=WAIT_MS)
+        assert page.locator(BOX).inner_text().strip() == "" and page.locator(HELD_BUTTON).count() == 0
+        gate.release()
+        ctx.set_offline(False)
+        try:
+            until(page, "the waiting message never went", lambda: sent(owui, chat, text))
+        except AssertionError:
+            print("where the text is:", page.evaluate(WHERE_IS_THE_TEXT), "| kept:", page.evaluate("() => JSON.stringify(window.ocPushKept)"))
+            raise
+        page.locator(OUTBOX_ITEM).first.wait_for(state="detached", timeout=WAIT_MS)
+        mine = sent(owui, chat, text)
+        assert len(mine) == 1 and mine[0]["parentId"] == newest, (mine, newest)
+
+
+LAST_WORD = """() => Math.max(-1, ...[...(document.getElementById('messages-container')?.innerText || '').matchAll(/word(\\d+)/g)].map((m) => +m[1]))"""
+MORE_WORDS = 4
+
+
+@needs_chats
+def test_a_running_reply_goes_on_streaming_after_a_switch_and_a_message_waits_for_its_end(owui, pw):
+    """ELI-364: a reply that is really running. Left and come back to, it goes on word by word; Open WebUI's Stop is there with an empty
+    box; a message sent meanwhile waits in Open WebUI's own queue, does not cut the reply short, and is answered after it."""
+    tag = uuid.uuid4().hex[:6]
+    chat, answer = new_chat(owui, "stream", "Chat Stream " + tag)
+    say(owui, chat, answer, "Before " + tag)
+    other, _ = new_chat(owui, "stub", "Chat Elsewhere " + tag)
+    text = "meanwhile " + tag
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        warm_kept(page, chat)
+        page.locator(BOX).click()
+        page.keyboard.type("count " + tag)
+        page.keyboard.press("Enter")
+        page.wait_for_function(f"() => ({LAST_WORD})() >= {MORE_WORDS}", timeout=WAIT_MS)
+        switch(page, other)
+        page.locator(BOX).wait_for(timeout=WAIT_MS)
+        switch(page, chat)
+        page.wait_for_function(f"() => ({LAST_WORD})() >= 0", timeout=WAIT_MS)
+        seen = page.evaluate(LAST_WORD)
+        for step in range(1, 4):   # not all at once at its end: more and more
+            page.wait_for_function(f"(n) => ({LAST_WORD})() >= n", arg=seen + step * MORE_WORDS, timeout=WAIT_MS)
+            assert page.get_by_text("STREAM-END").count() == 0
+        assert page.locator("#send-message-button").count() == 0, "Open WebUI's Stop is there while it runs"
+        page.locator(BOX).click()
+        page.keyboard.type(text)
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => !document.getElementById('chat-input').innerText.trim()", timeout=SHOWN_SOON_MS)
+        until(page, "the message never reached the server", lambda: sent(owui, chat, text))
+        reply_id = sent(owui, chat, text)[0]["parentId"]
+        page.wait_for_function(f"(n) => ({LAST_WORD})() >= n", arg=seen + 5 * MORE_WORDS, timeout=WAIT_MS)   # it does not cut the reply short
+        until(page, "the reply never ended", lambda: "STREAM-END" in history(owui, chat)["messages"][reply_id]["content"])
+        until(page, "the message was never answered", lambda: any(m["role"] == "assistant" and m["parentId"] == sent(owui, chat, text)[0]["id"]
+                                                                  and m.get("content") for m in history(owui, chat)["messages"].values()))
+        assert len(sent(owui, chat, text)) == 1
     finally:
         ctx.close()
 

@@ -441,6 +441,24 @@ for (const [why, failed] of [["the kept copy again (no network)", kept()], ["an 
   });
 }
 
+test("ELI-364: a check asked before the network was back and failed after it: asked again at once, no other sign comes", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.read(A, "kept");
+  p.sandbox.ocChatRefresh(A);
+  let fail;
+  p.sandbox.__answer = new Promise((_ok, no) => { fail = () => no(new TypeError("Failed to fetch")); });
+  let got = null;
+  p.sandbox.fetch(url(A)).then((r) => { got = r; });
+  await p.settle();
+  p.event("online");
+  p.sandbox.__answer = network();
+  fail();
+  await p.settle();
+  await p.settle();
+  assert.equal(got?.status, 200);
+});
+
 test("ELI-364: a check's failed answer is not left an open request", async () => {
   const p = page(A);
   chatView(p);

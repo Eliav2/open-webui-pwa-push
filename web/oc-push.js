@@ -58,6 +58,7 @@
   // Push: both given by the proxy, and a browser with Web Push. Without it, the
   // service worker alone (SW-only mode): no offer, no subscription, no mute.
   const PUSH = given(VAPID) && given(FN) && "PushManager" in window && "Notification" in window;
+  const FAILED = "error:";   // and why
   const PUSH_OFF = "push-off";   // window.ocPushState then
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
     (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
@@ -352,7 +353,7 @@
       return save(sub, a);
     };
     const result = await register().catch((error) => {
-      if (lost && current(a)) offer();
+      if (lost && !here && current(a)) offer();   // here: a tap has turned it on meanwhile
       throw error;
     });
     check(a);
@@ -365,7 +366,7 @@
     store.set("ocPushUser", user);
     store.set(WANTED, user);
     if (result === GONE) {   // the new one too: still lost
-      if (lost) offer();
+      if (lost && !here) offer();
       return result;
     }
     store.set(OFFER_KEY, "");
@@ -652,15 +653,17 @@
   // The refresh of a kept chat must bring the server's copy. No answer, an error of the server, or the kept copy again are
   // none: Open WebUI would empty the chat and go home, or take the old copy for current. It waits, still marked, and
   // asks again when the network or Open WebUI's socket is back, or the page is looked at again.
-  let backAgain = [];
-  const back = () => { for (const ok of backAgain.splice(0)) ok(); };
+  let backAgain = [], backs = 0;
+  const back = () => { backs++; for (const ok of backAgain.splice(0)) ok(); };
   const noAnswer = (res) => !res || res.status >= SERVER_ERRORS || res.headers.has(KEPT_HEADER) || res.headers.has(NOT_SAVED_HEADER);
   async function serversCopy(ask, signal) {
     for (;;) {
+      const asked = backs;
       const res = await ask().catch(() => null);
       if (signal?.aborted) throw signal.reason;
       if (!noAnswer(res)) return res;
       res?.body?.cancel().catch(() => {});   // an answer nobody reads stays an open request
+      if (backs !== asked) continue;   // back since this was asked: that sign does not come again
       if (navigator.onLine) endHold(false, NOT_SENT);   // no network: readOnly
       await new Promise((ok, stop) => {
         backAgain.push(ok);
@@ -1483,7 +1486,7 @@
   const run = () => {
     const started = generation;
     return running ||= (ranFor = store.get("token"), ensure())
-    .catch((e) => "error:" + e.message).then((state) => {
+    .catch((e) => FAILED + e.message).then((state) => {
       running = null;
       // Refused at load, before Open WebUI had renewed the login (a phone that slept): it has had answers since.
       if (answered && !store.get("token") && !textUser && !signedOutHere) { answered = false; return run(); }
@@ -1491,7 +1494,7 @@
       // The token changed while this run was on its way: the result is stale.
       const t = store.get("token");
       if (t && t !== ranFor) return run();
-      window.ocPushState = state;
+      if (!here || !state.startsWith(FAILED)) window.ocPushState = state;   // a late failure says nothing about the tap that worked
       if (state === NO_PERMISSION) offer();
       chatPage();
       return state;
