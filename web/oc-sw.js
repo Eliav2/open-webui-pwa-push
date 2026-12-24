@@ -1104,8 +1104,12 @@ async function listedAt(req) {
   try {
     const res = await fetch(CHAT_LIST, { credentials: req.credentials, cache: NO_STORE, redirect: MANUAL,
       headers: auth ? { authorization: auth } : {}, signal: req.signal });
+    if (!keepable(res)) {
+      unused(res);
+      return null;
+    }
     const id = new URL(req.url).pathname.split("/").pop();
-    return keepable(res) ? (await res.json()).find((c) => c.id === id)?.updated_at ?? null : null;
+    return (await res.json()).find((c) => c.id === id)?.updated_at ?? null;
   } catch { return null; }
 }
 // The kept copy is the server's chat as it is now: it ends with a finished reply, the list's time is its own, and it was read

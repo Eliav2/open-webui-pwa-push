@@ -85,7 +85,8 @@ function network() {
     answer(url, body, status = OK) {
       for (const a of waiting(url)) {
         a.done = true;
-        a.resolve(new SiteResponse(body, { status, headers: { "content-type": "application/json" } }));
+        a.answer = new SiteResponse(body, { status, headers: { "content-type": "application/json" } });
+        a.resolve(a.answer);
       }
     },
     fail(url) {
@@ -1239,6 +1240,14 @@ for (const [mode, auth] of [["token", TOKEN_A], ["cookie", null]]) {
     const res = await refresh;
     assert.equal(await text(res), "fresh");
     assert.equal(res.headers.get(KEPT), null);
+  });
+  test(`ELI-364 ${mode}: a list that fails is not left an open request`, async () => {
+    const w = await seeded();
+    const refresh = check(w);
+    await asked(w, LIST, 2);
+    w.net.answer(LIST, "down", BAD_GATEWAY);
+    await until(refresh, () => w.net.answer(chatUrl(CHAT), finished("fresh", SAVED_AT + 1)));
+    assert.equal(w.net.asked.findLast((a) => a.url === LIST).answer.bodyUsed, true);
   });
   test(`ELI-364 ${mode}: a switch inside the page with no server: the kept copy is marked, never the current one`, async () => {
     const w = await seeded();

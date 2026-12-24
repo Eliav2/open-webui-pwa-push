@@ -658,6 +658,7 @@
       const res = await ask().catch(() => null);
       if (signal?.aborted) throw signal.reason;
       if (!noAnswer(res)) return res;
+      res?.body?.cancel().catch(() => {});   // an answer nobody reads stays an open request
       await new Promise((ok, stop) => {
         backAgain.push(ok);
         signal?.addEventListener("abort", () => stop(signal.reason), { once: true });

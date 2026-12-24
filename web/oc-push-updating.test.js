@@ -441,6 +441,20 @@ for (const [why, failed] of [["the kept copy again (no network)", kept()], ["an 
   });
 }
 
+test("ELI-364: a check's failed answer is not left an open request", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.read(A, "kept");
+  p.sandbox.ocChatRefresh(A);
+  const failed = new Response("down", { status: 502 });
+  failed.clone = () => failed;   // the page gets this very one
+  answers(p, failed, network());
+  p.sandbox.fetch(url(A));
+  await p.settle();
+  await p.settle();
+  assert.equal(failed.bodyUsed, true);
+});
+
 test("ELI-364: access lost (401, 403, 404) is Open WebUI's to handle, at once", async () => {
   for (const status of [401, 403, 404]) {
     const p = page(A);
