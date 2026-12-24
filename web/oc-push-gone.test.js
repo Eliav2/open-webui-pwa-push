@@ -590,3 +590,74 @@ test("blocked by the browser: said without a tap; closed, the bell keeps the sig
   allowed.close();
   assert.ok((await load(NONE, {permission:"denied"}, allowed)).bar(), "blocked once more is new");
 });
+
+// --- Registering again by itself fails (ELI-713): the person is told as for any lost address.
+const FAILS = { cookie:true, wanted:"u1", empty:true, onSubscribe: () => { throw new Error("push service error"); } };
+
+test("made again by itself, but that fails: offered once for this loss, one try per load, the × holds", async () => {
+  const lost = {set: {ocPushAddress: fingerprint(OLD)}};
+  const p = await load(NONE, {...FAILS, ...lost});
+  assert.match(p.sandbox.ocPushState, /^error:/);
+  assert.ok(p.bar(), "offered");
+  assert.deepEqual(p.says(), OFF);
+  assert.equal(p.subscribes, 1);
+  assert.ok((await load(NONE, FAILS, p)).bar(), "not closed: still offered on the next load");
+  p.close();
+  const next = await load(NONE, FAILS, p);
+  assert.equal(next.bar(), null, "closed on this loss");
+  assert.equal(next.subscribes, 1, "still tried again by itself, once");
+  const other = await load(NONE, {...FAILS, set: {ocPushAddress: fingerprint(NEW)}}, next);
+  assert.ok(other.bar(), "the next loss");
+});
+
+test("the new address is refused too: offered, and the × holds", async () => {
+  const dead = {subscriptions:"[]", gone: JSON.stringify([fingerprint(OLD), fingerprint(NEW)])};
+  const p = await load(dead, {wanted:"u1", set: {ocPushAddress: fingerprint(OLD)}});
+  assert.equal(p.sandbox.ocPushState, "gone");
+  assert.ok(p.bar());
+  p.close();
+  assert.equal((await load(dead, {wanted:"u1"}, p)).bar(), null);
+});
+
+test("a try that did not get as far as the address is no loss: nothing is offered", async () => {
+  for (const opts of [{cookie:true, wanted:"u1", onRead: () => { throw new Error("no network"); }}, {onRead: () => { throw new Error("no network"); }}]) {
+    const bars = [];
+    const p = page(LISTED, null, opts);
+    p.sandbox.document.body.appendChild = (c) => { bars.push(c.id); return c; };
+    assert.match(await p.sandbox.ocPushReady, /^error:/);
+    await settle();
+    assert.ok(!bars.includes(BAR));
+  }
+});
+
+// Every bar the page put up, also one taken down at once.
+function watched(state, opts) {
+  const bars = [], p = page(state, null, opts), add = p.sandbox.document.body.appendChild;
+  p.sandbox.document.body.appendChild = (c) => { bars.push(c.id); return add(c); };
+  return { p, bars };
+}
+
+test("made again by itself, and the browser never answers: the bell is there and says off, and no bar", async () => {
+  const { p, bars } = watched(NONE, {...FAILS, onSubscribe: () => new Promise(() => {})});
+  await until("the bell", () => p.bell);
+  await settle();
+  assert.equal(p.bell.dataset.off, "off");
+  assert.equal(p.subscribes, 1);
+  assert.deepEqual(bars, []);
+});
+
+test("no bar flashes while the first try is running: none if it works, one after it failed", async () => {
+  for (const works of [true, false]) {
+    let answer;
+    const { p, bars } = watched(NONE, {...FAILS, onSubscribe: () => new Promise((ok, no) => { answer = works ? ok : () => no(new Error("push service error")); })});
+    await until("the bell, with the try on its way", () => p.bell && answer);
+    await settle();
+    assert.deepEqual(bars, []);
+    assert.equal(p.bell.dataset.off, "off");
+    answer();
+    await p.sandbox.ocPushReady;
+    await settle();
+    assert.deepEqual(bars, works ? [] : [BAR]);
+    assert.equal(p.bell.dataset.off, works ? "" : "off");
+  }
+});
