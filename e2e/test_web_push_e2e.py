@@ -4895,9 +4895,10 @@ def stays_hidden(page, chat, text):
 
 
 def chat_answers(ctx, chat, how):
-    """The outbox's own reads of that chat meet `how(route)`."""
+    """Every read of that chat meets `how(route)`: the outbox's own and Open WebUI's, which can share one request (oc-sw.js
+    session.reads). With only the outbox's own met, a shared one brought the server's real answer."""
     def meet(route):
-        return how(route) if route.request.headers.get("x-oc-own") == "fresh" else route.fallback()
+        return how(route)
     ctx.route(f"**/api/v1/chats/{chat}", meet)
     return lambda: ctx.unroute(f"**/api/v1/chats/{chat}", meet)
 
