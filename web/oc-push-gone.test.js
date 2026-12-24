@@ -630,9 +630,34 @@ test("a try that did not get as far as the address is no loss: nothing is offere
   }
 });
 
-test("made again by itself, and the browser never answers: the bell is there and says off", async () => {
-  const p = page(NONE, null, {...FAILS, onSubscribe: () => new Promise(() => {})});
+// Every bar the page put up, also one taken down at once.
+function watched(state, opts) {
+  const bars = [], p = page(state, null, opts), add = p.sandbox.document.body.appendChild;
+  p.sandbox.document.body.appendChild = (c) => { bars.push(c.id); return add(c); };
+  return { p, bars };
+}
+
+test("made again by itself, and the browser never answers: the bell is there and says off, and no bar", async () => {
+  const { p, bars } = watched(NONE, {...FAILS, onSubscribe: () => new Promise(() => {})});
   await until("the bell", () => p.bell);
+  await settle();
   assert.equal(p.bell.dataset.off, "off");
   assert.equal(p.subscribes, 1);
+  assert.deepEqual(bars, []);
+});
+
+test("no bar flashes while the first try is running: none if it works, one after it failed", async () => {
+  for (const works of [true, false]) {
+    let answer;
+    const { p, bars } = watched(NONE, {...FAILS, onSubscribe: () => new Promise((ok, no) => { answer = works ? ok : () => no(new Error("push service error")); })});
+    await until("the bell, with the try on its way", () => p.bell && answer);
+    await settle();
+    assert.deepEqual(bars, []);
+    assert.equal(p.bell.dataset.off, "off");
+    answer();
+    await p.sandbox.ocPushReady;
+    await settle();
+    assert.deepEqual(bars, works ? [] : [BAR]);
+    assert.equal(p.bell.dataset.off, works ? "" : "off");
+  }
 });
