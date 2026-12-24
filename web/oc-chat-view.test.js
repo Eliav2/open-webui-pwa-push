@@ -10,12 +10,13 @@ import vm from "node:vm";
 const source = readFileSync(new URL("oc-sw.js", import.meta.url), "utf8");
 const snippet = source.slice(source.indexOf("const CHAT_LAYOUT ="), source.indexOf("async function cacheFirst"));
 const digest = (s) => createHash("sha256").update(s).digest("hex");
-// The three places in Open WebUI 0.14.3's build (Chat.svelte loadChat and refreshChat), around what the tests drive.
+// The places in Open WebUI 0.14.3's build (Chat.svelte loadChat and refreshChat), around what the tests drive.
 const LOAD = "await(Qt??bi(Tt(),lt,w)).catch(Vt=>", SHOWN = "Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),";
+const MEMORY = "Rt=ye&&!V()[lt]?.length?Of(lt):null;";
 const SAME = "if(ke&&Jr&&!e(la)&&!e(gs)&&_o(e(Ce),Jr)){await br(ye,ke);return}";
 const MERGED = SAME + "Ml(ke.chat.history,ae),await vi(w,!1)}catch";
 const SUBMIT = "Do=async(w,{_raw:ae=!1,bridge:ye=null}={})=>{";
-const BYTES = `import"./x.js";const load=${LOAD}0);${SHOWN}done;try{${MERGED}{}${SUBMIT}}`;
+const BYTES = `import"./x.js";const load=${MEMORY}${LOAD}0);${SHOWN}done;try{${MERGED}{}${SUBMIT}}`;
 
 const SHOW = "Vt=>e(Ce).messages[Vt]&&qi({id:Vt},!1,!1)";
 
@@ -41,6 +42,17 @@ test("the chat view says it swaps kept copies, asks for a queued chat again, and
   assert.ok(js.includes("await vi(w,!1),window.ocChatCurrent?.(w," + SHOW + ")}catch"));
   assert.equal(r.headers.get("cache-control"), "no-store");
   assert.equal(r.headers.has("etag"), false);
+});
+
+test("ELI-732: a tab beside does not start from a copy in Open WebUI's memory that is not the server's; the page's own chat does", async () => {
+  const js = await (await served()).r.text();
+  const at = js.indexOf("Rt="), start = js.slice(at, js.indexOf(";", at));
+  const run = (beside, old) => vm.runInNewContext("var " + start + ";Rt", { window: { ocOldCopy: old === undefined ? undefined : () => old },
+    ye: true, V: () => ({}), lt: "chat", Of: () => "memory", de: () => beside });
+  assert.equal(run(true, true), null);
+  assert.equal(run(true, false), "memory");
+  assert.equal(run(true, undefined), "memory", "no page script");
+  assert.equal(run(false, true), "memory", "marked, and swapped");
 });
 
 test("a branch picked on the kept copy: the server's copy is loaded whole all the same, not only its messages merged in", async () => {

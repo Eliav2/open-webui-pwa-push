@@ -772,7 +772,8 @@ const GUARDED_ALERT = "R&&!I&&!(await window.ocNativeChatMuted?.(t.chat_id,E()?.
 // again first, as its own memory's copy is not used for one: they are sent once it loads. The page script is told when the
 // view asks again (ocChatRefresh) and when the server's copy is the one shown (ocChatCurrent). Not this build: the stock view,
 // which does not say ocChatFromKept, and an open waits for the network.
-// A chat in a tab of the page's panel waits for the server's copy: the page script marks only the page's own chat.
+// A chat in a tab of the page's panel waits for the server's copy: the page script marks only the page's own chat. Nor does it
+// start from Open WebUI's memory when what was left there is an old copy (ocOldCopy).
 // A branch picked on the kept copy (ocChatPicked: its save was refused) does not keep the server's copy from being loaded whole,
 // and is shown again on it (showMessage, without its scrolling and its save).
 // A send (submitPrompt) asks the page script first and may have to wait (ocHoldSend). Open WebUI has dropped its draft of the
@@ -784,6 +785,7 @@ const CHAT_VIEW = {
   path: "/_app/immutable/chunks/DCvcSbur.js",
   hash: "daa9403916235992b0a252513ac16550bfdf22de55ee6e820b3b5edca5f2fad2",
   edits: [
+    ["Rt=ye&&!V()[lt]?.length?Of(lt):null", "Rt=ye&&!V()[lt]?.length&&!(de()&&window.ocOldCopy?.(lt))?Of(lt):null"],
     ["await(Qt??bi(Tt(),lt,w)).catch(", "await(Qt??bi(Tt(),lt,w)).then(Vt=>(V()[lt]?.length||de())&&window.ocKeptChat?.(Vt)?bi(Tt(),lt,w):Vt).catch("],
     ["Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),",
       "Jr=Rt||window.ocKeptChat?.(sa)?{...e(Ce),messages:{...e(Ce).messages}}:null,Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt," + SHOW_PICKED + ")),"],

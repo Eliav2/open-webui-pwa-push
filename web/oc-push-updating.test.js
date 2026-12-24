@@ -589,6 +589,59 @@ test("ELI-364: such a save is refused until the server's copy is on screen, also
   assert.equal((await save(p, A, WHOLE)).status, 200);
 });
 
+// The mark ends before the old copy is gone from the page: at the hard stop's reload, until the page unloads (ELI-732).
+for (const view of ["the chat view that swaps", "the stock one"])
+  test("ELI-732: the old copy is not saved while the hard stop's reload is on its way: " + view, async () => {
+    const p = page(A);
+    if (view === "the chat view that swaps") chatView(p);
+    await p.opened();
+    await p.read(A, "kept");
+    p.sandbox.__answer = new Response("{}");
+    p.advance(HARD_STOP_MS);
+    assert.deepEqual(p.reloads, ["/c/" + A]);
+    assert.equal((await save(p, A, WHOLE)).status, TOO_EARLY);
+    assert.equal((await save(p, B, WHOLE)).status, 200, "another chat's goes");
+  });
+
+test("ELI-732: nor when that reload did not unload the page: the old copy is on screen until the server's comes", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.opened();
+  await p.read(A, "kept");
+  p.sandbox.__answer = new Response("{}");
+  p.advance(HARD_STOP_MS);
+  p.advance(UNLOAD_GRACE_MS);
+  assert.equal((await save(p, A, WHOLE)).status, TOO_EARLY);
+  p.sandbox.ocChatCurrent(A);
+  assert.equal((await save(p, A, WHOLE)).status, 200);
+});
+
+test("ELI-732: a chat left while updating: Open WebUI's memory has the old copy, and it is not saved from beside until the server's is shown", async () => {
+  const p = page(A);
+  chatView(p);
+  await p.opened();
+  assert.equal(p.sandbox.ocOldCopy(A), false);
+  await p.read(A, "kept");
+  p.go(B);
+  p.sandbox.__answer = new Response("{}");
+  assert.equal(p.updating(), false);
+  assert.equal(p.sandbox.ocOldCopy(A), true, "a tab beside does not start from it");
+  assert.equal((await save(p, A, WHOLE)).status, TOO_EARLY);
+  assert.equal((await save(p, A, { chat: { title: "t" } })).status, 200, "what is no copy goes");
+  p.sandbox.ocChatCurrent(A);
+  assert.equal(p.sandbox.ocOldCopy(A), false);
+  assert.equal((await save(p, A, WHOLE)).status, 200);
+});
+
+test("ELI-732: with the stock chat view, which does not say when the server's copy is shown, a chat left can be saved again", async () => {
+  const p = page(A);
+  await p.opened();
+  await p.read(A, "kept");
+  p.go(B);
+  p.sandbox.__answer = new Response("{}");
+  assert.equal((await save(p, A, WHOLE)).status, 200);
+});
+
 test("ELI-364: what carries no history goes from a kept copy too, without the copy's own list of files", async () => {
   const p = page(A);
   chatView(p);
