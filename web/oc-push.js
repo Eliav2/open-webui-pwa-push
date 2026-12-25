@@ -109,6 +109,21 @@
   // went missing is made again without a tap (ELI-713). Emptied by a sign-out, another account, and the person's own switch,
   // the browser's permission taken back.
   const WANTED = "ocPushWanted";
+  // The list of shown notifications is read in turn with the worker's shows (oc-sw.js inTurn): Chrome loses one being shown
+  // meanwhile. After TURN_WAIT_MS without it, or in a browser without locks, it goes on.
+  const TURN_LOCK = "oc-push-shown", TURN_WAIT_MS = 3000;   // oc-sw.js
+  async function inTurn(work) {
+    let started = false;
+    try {
+      return await navigator.locks.request(TURN_LOCK, { signal: AbortSignal.timeout(TURN_WAIT_MS) }, () => {
+        started = true;
+        return work();
+      });
+    } catch (err) {
+      if (started) throw err;
+      return work();
+    }
+  }
   async function revokePush() {
     store.set(LOGOUT_KEY, crypto.randomUUID());
     store.set("ocPushUser", "");
@@ -118,7 +133,7 @@
     await Promise.allSettled([block,
       registration.then(async reg => (await reg?.pushManager?.getSubscription())?.unsubscribe()),
       registration.then(async reg => {
-        for (const n of await reg?.getNotifications() || []) n.close();
+        await inTurn(async () => { for (const n of await reg?.getNotifications() || []) n.close(); });
       }),
     ]);
   }
@@ -640,6 +655,21 @@
     keptMark(id);
     readOnly();
   };
+  // The server's copy of a chat in a tab beside, for a view that has one in its memory (oc-sw.js CHAT_VIEW): `read` is Open
+  // WebUI's own read of it. None (null), and the memory's is shown: no network, a failed read, the kept copy again, or a server
+  // that has not begun to answer after `silent` ms, the worker's own measure of a network that is gone.
+  const heard = new Map();   // chat -> told once the headers of a read of it are in
+  window.ocServersCopy = async (id, read, silent) => {
+    if (!navigator.onLine) return null;
+    if (id !== chatIdNow()) beside.add(id);   // not an open: the kept copy does not answer it
+    const copy = read().then((chat) => (chat && !keptAnswers.has(chat) ? chat : null), () => null);
+    const told = new Promise((ok) => { heard.set(id, ok); });
+    let timer;
+    const gone = new Promise((ok) => { timer = setTimeout(() => ok(true), silent); });
+    const isGone = await Promise.race([gone, told, copy.then(() => false)]);
+    clearTimeout(timer);
+    return isGone ? null : copy;
+  };
   // How many messages Open WebUI draws when the chat's last one changes from `from` to `to` (oc-sw.js CHAT_MESSAGES): for the
   // swap, those that came in on top of its own count, so that none above the reader goes.
   let swapping = "";   // the chat whose swap has not been drawn yet
@@ -991,6 +1021,8 @@
     signal?.addEventListener?.("abort", done, { once: true });
     const ask = () => pageFetch.call(this, input, init);
     return (!open && swaps() && keptChats.has(id) ? serversCopy(ask, signal).then((res) => watched(res, id)) : ask()).then((res) => {
+      heard.get(id)?.(false);
+      heard.delete(id);
       if (res.headers.has(KEPT_HEADER)) done();   // the kept copy's body is local and at once
       else {
         cap = setTimeout(done, BODY_WAIT_MS);
@@ -1560,10 +1592,12 @@
     // Marked as this code's own close first (oc-sw.js OWN_CLOSES): not a swipe. Without
     // Cache Storage the mark is skipped, never the close.
     const own = await caches.open("oc-push-own-closes").catch(() => null);
-    for (const n of (await reg?.getNotifications({ tag: prefix + id })) || []) {
-      await own?.put("/oc-push/closed/" + n.tag + "/" + n.timestamp, new Response("")).catch(() => {});
-      n.close();
-    }
+    await inTurn(async () => {
+      for (const n of (await reg?.getNotifications({ tag: prefix + id })) || []) {
+        await own?.put("/oc-push/closed/" + n.tag + "/" + n.timestamp, new Response("")).catch(() => {});
+        n.close();
+      }
+    });
     window.ocPushRead = id;   // for tests and tools, like ocPushState
   }
 

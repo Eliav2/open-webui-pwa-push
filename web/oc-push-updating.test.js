@@ -61,7 +61,7 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     setTimeout: (f, ms) => { const t = { f, at: now + (ms || 0) }; timers.push(t); return t; },
     clearTimeout: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
     Date: class extends Date { static now() { return clock.ms; } },
-    URL, URLSearchParams, Headers, Request: class {}, Response, ReadableStream, crypto: globalThis.crypto, TextEncoder, atob, queueMicrotask, console,
+    AbortSignal, URL, URLSearchParams, Headers, Request: class {}, Response, ReadableStream, crypto: globalThis.crypto, TextEncoder, atob, queueMicrotask, console,
   };
   sandbox.window = sandbox;
   vm.runInNewContext(fs.readFileSync(PUSH, "utf8").replaceAll("__VAPID_PUBLIC_KEY__", token ? "test-vapid-public-key" : "").replaceAll("__FUNCTION_ID__", "web_push"), sandbox);
@@ -89,12 +89,12 @@ function page(startAt, { reloaded = false, search = "", token = "", store: kept,
     },
     // A read whose headers are in and whose body is still downloading: Open WebUI has the response, json() is pending.
     bodyHeld(id, init) {
-      let release;
+      const waiting = [];   // the page's own reads can get this answer too
       const res = new Response("{}", { status: 200 });
-      res.json = () => new Promise((ok) => { release = () => ok({}); });
+      res.json = () => new Promise((ok) => { waiting.push(ok); });
       sandbox.__answer = res;
       const read = sandbox.fetch("https://chat.example/api/v1/chats/" + id, init);
-      return { read, release: () => release() };
+      return { read, release: () => { for (const ok of waiting) ok({}); } };
     },
     // Open WebUI's socket is up (the server spoke).
     socketUp() { const s = new sandbox.WebSocket("wss://chat.example/ws/socket.io/?EIO=4"); s.on.message?.({}); },
@@ -1022,4 +1022,86 @@ test("ELI-364: another chat's send (a side chat) is not held", async () => {
   const p = await heldPage();
   p.send(B);
   assert.deepEqual(p.sends, [true]);
+});
+
+// ELI-733: a tab beside starts from the server's copy (oc-sw.js CHAT_VIEW asks here, with Open WebUI's read), not from Open WebUI's memory.
+const SILENT_MS = 4200;
+const serversCopy = (p, id = B) => p.sandbox.ocServersCopy(id, async () => (await p.sandbox.fetch("https://chat.example/api/v1/chats/" + id)).json(), SILENT_MS);
+const state = async (p, work) => { const out = { is: "waits" }; work.then((v) => { out.is = v; }); await p.settle(); return () => out.is; };
+const beside = async () => { const p = page(A); chatView(p); await p.opened(); return p; };
+
+test("ELI-733: the tab beside gets the server's copy, and it is no open: the kept copy does not answer it", async () => {
+  const p = await beside();
+  p.sandbox.__answer = Response.json({ id: B });
+  const before = p.asked.length;
+  assert.equal((await serversCopy(p)).id, B);
+  const asked = p.asked.slice(before);
+  assert.ok(asked.length > 0);
+  assert.ok(asked.every((h) => !h.has("x-oc-open")));
+});
+
+test("ELI-733: offline there is none, and nothing is asked", async () => {
+  const p = await beside();
+  p.sandbox.navigator.onLine = false;
+  const before = p.asked.length;
+  assert.equal(await serversCopy(p), null);
+  assert.equal(p.asked.length, before);
+});
+
+for (const [why, answer] of Object.entries({
+  "the read fails": () => Promise.reject(new TypeError("failed")),
+  "the kept copy answers": () => new Response("{}", { headers: { "x-oc-kept": "1" } }),
+  "the answer is no chat": () => new Response("<html>", { status: 502 }),
+})) test("ELI-733: " + why + ": none, at once", async () => {
+  const p = await beside();
+  p.sandbox.__answer = answer();
+  assert.equal(await serversCopy(p), null);
+});
+
+test("ELI-733: a server that says nothing is not waited for longer than the worker does", async () => {
+  const p = await beside();
+  p.hold(B).read.catch(() => {});
+  const now = await state(p, serversCopy(p));
+  p.advance(SILENT_MS - 1);
+  await p.settle();
+  assert.equal(now(), "waits");
+  p.advance(1);
+  await p.settle();
+  assert.equal(now(), null);
+});
+
+test("ELI-733: a server that has begun to answer is waited for, however long the chat takes to come", async () => {
+  const p = await beside();
+  let held;
+  const copy = p.sandbox.ocServersCopy(B, async () => (await (held = p.bodyHeld(B)).read).json(), SILENT_MS);
+  const now = await state(p, copy);
+  p.sandbox.__answer = undefined;   // the page's own requests get theirs
+  p.advance(SILENT_MS * 2);
+  await p.settle();
+  assert.equal(now(), "waits", "its headers are in: it is downloading");
+  held.release();
+  assert.ok(await copy);
+});
+
+test("ELI-721: the page reads the list of shown notifications in its turn with the worker's shows, and goes without after a while", async () => {
+  const turn = [];
+  for (const [how, request] of Object.entries({
+    given: async (_n, _o, work) => { turn.push("start"); await work(); turn.push("end"); },
+    "not given": async () => { throw new DOMException("late", "TimeoutError"); },
+  })) {
+    const p = page(A);
+    const reg = await p.sandbox.navigator.serviceWorker.getRegistration();
+    let closed = 0;
+    reg.getNotifications = async () => { turn.push("list"); return [{ tag: "chat-" + A, timestamp: 1, close: () => { closed++; } }]; };
+    p.sandbox.navigator.locks = { request };
+    await p.opened();
+    turn.length = 0;
+    closed = 0;
+    p.go(B);
+    p.go(A);
+    await p.opened();
+    await p.settle();
+    assert.ok(closed > 0, how);
+    if (how === "given") for (let i = 0; i < turn.length; i++) if (turn[i] === "list") assert.equal(turn.slice(0, i).lastIndexOf("start") > turn.slice(0, i).lastIndexOf("end"), true, turn.join());
+  }
 });

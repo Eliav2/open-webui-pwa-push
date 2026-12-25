@@ -9,7 +9,23 @@ import vm from "node:vm";
 const SW = process.env.OC_SW || new URL("oc-sw.js", import.meta.url);
 const MAX_LINES = 5;
 
-function worker({ site = {}, stores = new Map() } = {}) {
+// Web Locks as the browser gives them to the worker and its pages: one holder at a time, in the order asked.
+function webLocks() {
+  let last = Promise.resolve();
+  return { request(_name, { signal }, work) {
+    const free = last;
+    let started = false;
+    const turn = new Promise((ok, fail) => {
+      signal?.addEventListener("abort", () => started || fail(signal.reason));
+      free.then(() => { if (!signal?.aborted) { started = true; ok(); } });
+    }).then(work);
+    last = Promise.allSettled([free, turn]);
+    return turn;
+  } };
+}
+const HURRY = 100;   // a test of something that hangs: the worker's limits run this many times faster
+
+function worker({ site = {}, stores = new Map(), locks = webLocks(), hurry = 1 } = {}) {
   const listeners = {};
   const shown = new Map();   // tag -> notification
   let clock = 0;             // each notification's timestamp
@@ -73,14 +89,14 @@ function worker({ site = {}, stores = new Map() } = {}) {
     },
   };
   const self = {
-    navigator: { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", maxTouchPoints: 0 },
+    navigator: { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/140", maxTouchPoints: 0, locks },
     location: { origin: "https://chat.example" },
     registration,
     clients: { matchAll: async () => [], claim: async () => {}, openWindow: async (url) => { opened.push(url); } },
     addEventListener: (type, fn) => { listeners[type] = fn; },
   };
-  vm.runInNewContext(fs.readFileSync(SW, "utf8"), { self, URL, console, setTimeout, clearTimeout, caches, WebSocket, fetch,
-    Response, AbortSignal, queueMicrotask, btoa });
+  vm.runInNewContext(fs.readFileSync(SW, "utf8"), { self, URL, console, clearTimeout, caches, WebSocket, fetch,
+    setTimeout: (work, ms) => setTimeout(work, ms / hurry), AbortSignal: { timeout: (ms) => AbortSignal.timeout(ms / hurry) }, Response, queueMicrotask, btoa });
   async function push(payload) {
     let done;
     listeners.push({ data: { json: () => payload }, waitUntil: (pr) => { done = pr; } });
@@ -94,7 +110,7 @@ function worker({ site = {}, stores = new Map() } = {}) {
   }
   // A swipe: Android removes the notification, then Chrome fires notificationclose.
   const swipe = (n) => { n.close(); return fire("notificationclose", n); };
-  return { registration, push, shown, tag: (id) => shown.get("chat-" + id), channel: (id) => shown.get("channel-" + id), fire, swipe, reads, caches, fetched, calls, server, opened };
+  return { registration, push, shown, tag: (id) => shown.get("chat-" + id), channel: (id) => shown.get("channel-" + id), fire, swipe, reads, caches, fetched, calls, server, opened, clients: self.clients };
 }
 
 const reply = (chat, body, title = "Trip plan") => ({ chat_id: chat, title, body, url: "/c/" + chat });
@@ -394,4 +410,103 @@ test("subscription change after signout never renews, and drops a browser replac
     newSubscription:{unsubscribe: async () => revoked++}});
   assert.equal(renewals, 0);
   assert.equal(revoked, 1);
+});
+
+// ELI-721. Desktop Chrome forgets a notification that is being shown while the list is read: it stays on screen, a tap does nothing.
+function forgetful(w) {
+  const { showNotification: show, getNotifications: list } = w.registration;
+  const showing = new Set(), forgotten = [];
+  w.registration.showNotification = async (title, options) => {
+    showing.add(options.tag);
+    await new Promise(setImmediate);
+    if (showing.delete(options.tag)) await show(title, options);
+    else forgotten.push(options.tag);
+  };
+  w.registration.getNotifications = async (o) => {
+    showing.clear();
+    return list(o);
+  };
+  return forgotten;
+}
+
+test("ELI-721: pushes at the same moment are shown one after the other: none is forgotten, and one chat's stack counts them all", async () => {
+  const w = worker(), forgotten = forgetful(w);
+  await Promise.all([w.push(reply("a", "one")), w.push(reply("b", "other")), w.push(reply("a", "two")), w.push(reply("a", "three"))]);
+  assert.deepEqual(forgotten, []);
+  assert.equal(w.shown.size, 2);
+  assert.equal(w.tag("a").body, "one\ntwo\nthree");
+});
+
+test("ELI-721: a sign-out during a show leaves nothing on screen", async () => {
+  const w = worker(), forgotten = forgetful(w);
+  const work = w.push(reply("a", "private"));
+  await new Promise(setImmediate);
+  await Promise.all([logout(w), work]);
+  assert.deepEqual(forgotten, []);
+  assert.equal(w.shown.size, 0);
+});
+
+const never = () => new Promise(() => {}), refused = async () => { throw new Error("refused"); };
+const LIMIT = { timeout: 5000 };   // red, not stuck, on a worker that waits for ever
+for (const [how, broken] of Object.entries({ fails: refused, hangs: never })) {
+  const shows = async (w, body = "one") => {
+    await w.push(reply("a", body));
+    assert.equal(w.tag("a")?.body, body);
+  };
+  test(`ELI-721: the list of shown notifications ${how}: the push is shown, without the stack`, LIMIT, async () => {
+    const w = worker({ hurry: HURRY });
+    await w.push(reply("a", "before"));
+    w.registration.getNotifications = broken;
+    await shows(w);
+  });
+  test(`ELI-721: the storage of the close marks ${how}: the push is shown`, LIMIT, async () => {
+    const w = worker({ hurry: HURRY });
+    const open = w.caches.open;
+    w.caches.open = (name) => (name === "oc-push-own-closes" ? broken() : open(name));
+    await shows(w);
+  });
+  test(`ELI-721: the storage of the icon ${how}: the push is shown, without its picture`, LIMIT, async () => {
+    const w = worker({ hurry: HURRY });
+    const open = w.caches.open;
+    w.caches.open = (name) => (name === "oc-push-icon" ? broken() : open(name));
+    await shows(w);
+    assert.equal(w.tag("a").icon, undefined);
+  });
+  test(`ELI-721: the list of windows ${how}: the push is shown`, LIMIT, async () => {
+    const w = worker({ hurry: HURRY });
+    w.clients.matchAll = broken;
+    await shows(w);
+  });
+  test(`ELI-721: a show that ${how} does not keep the next push back`, LIMIT, async () => {
+    const w = worker({ hurry: HURRY });
+    const show = w.registration.showNotification;
+    w.registration.showNotification = broken;
+    w.push(reply("a", "lost")).catch(() => {});
+    await new Promise(setImmediate);
+    w.registration.showNotification = show;
+    await w.push(reply("b", "next"));
+    assert.equal(w.tag("b").body, "next");
+  });
+  test(`ELI-721: the sign-out mark ${how}: not shown (it could be the wrong person's), and the next push is not kept back`, LIMIT, async () => {
+    const w = worker({ hurry: HURRY });
+    const open = w.caches.open;
+    w.caches.open = (name) => (name === "oc-push-signed-out" ? broken() : open(name));
+    const work = w.push(reply("a", "private"));
+    await new Promise(setImmediate);
+    w.caches.open = open;
+    await w.push(reply("b", "next"));
+    await work;
+    assert.equal(w.tag("a"), undefined);
+    assert.equal(w.tag("b").body, "next");
+  });
+}
+
+test("ELI-721: a page that keeps the turn and never gives it back does not keep a push back; nor does a browser without locks", LIMIT, async () => {
+  const locks = webLocks();
+  locks.request("held", {}, never);
+  for (const l of [locks, undefined, { request: refused }]) {
+    const w = worker({ locks: l === undefined ? null : l, hurry: HURRY });
+    await w.push(reply("a", "one"));
+    assert.equal(w.tag("a").body, "one");
+  }
 });
