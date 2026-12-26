@@ -11,7 +11,7 @@ const source = readFileSync(new URL("oc-sw.js", import.meta.url), "utf8");
 const snippet = source.slice(source.indexOf("const CHAT_LAYOUT ="), source.indexOf("async function cacheFirst"));
 const digest = (s) => createHash("sha256").update(s).digest("hex");
 // The places in Open WebUI 0.14.3's build (Chat.svelte loadChat and refreshChat), around what the tests drive.
-const LOAD = "await(Qt??bi(Tt(),lt,w)).catch(Vt=>", SHOWN = "Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),";
+const LOAD = "sa=ae??Rt??await(Qt??bi(Tt(),lt,w)).catch(Vt=>", SHOWN = "Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),";
 const MEMORY = "Rt=ye&&!V()[lt]?.length?Of(lt):null;";
 const SAME = "if(ke&&Jr&&!e(la)&&!e(gs)&&_o(e(Ce),Jr)){await br(ye,ke);return}";
 const MERGED = SAME + "Ml(ke.chat.history,ae),await vi(w,!1)}catch";
@@ -37,7 +37,7 @@ test("the chat view says it swaps kept copies, asks for a queued chat again, and
   assert.deepEqual(errors, []);
   assert.ok(js.startsWith("window.ocChatFromKept=!0;"));
   assert.ok(js.includes("(V()[lt]?.length||de())&&window.ocKeptChat?.(Vt)?bi(Tt(),lt,w):Vt"), "queued messages and a chat in a panel's tab wait for the server's copy");
-  assert.ok(js.includes("Jr=Rt||window.ocKeptChat?.(sa)?{"));
+  assert.ok(js.includes("Jr=Rt&&sa===Rt||window.ocKeptChat?.(sa)?{"));
   assert.ok(js.includes("Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt," + SHOW + ")),"), "at the bottom: follows");
   assert.ok(js.includes("await vi(w,!1),window.ocChatCurrent?.(w," + SHOW + ")}catch"));
   assert.equal(r.headers.get("cache-control"), "no-store");
@@ -53,6 +53,24 @@ test("ELI-732: a tab beside does not start from a copy in Open WebUI's memory th
   assert.equal(run(true, false), "memory");
   assert.equal(run(true, undefined), "memory", "no page script");
   assert.equal(run(false, true), "memory", "marked, and swapped");
+});
+
+test("ELI-733: a tab beside starts from the server's copy, and from Open WebUI's memory only when there is none; the page's own chat as before", async () => {
+  const js = await (await served()).r.text();
+  const at = js.indexOf("sa=ae??"), start = js.slice(at, js.indexOf(".catch(Vt=>", at));
+  const kept = js.slice(js.indexOf("Jr=Rt"), js.indexOf("?{...e(Ce)"));
+  const run = async ({ beside = true, memory = "memory", server, script = true, given = null }) => {
+    let asked = 0;
+    const w = { window: script ? { ocServersCopy: async (id, read) => { await read(); return server; } } : {}, ae: given, Rt: memory, Qt: null, lt: "chat", w: {}, V: () => ({}),
+      Tt: () => "t", de: () => beside, bi: async () => { asked++; return "read"; } };
+    return JSON.parse(await vm.runInNewContext("(async()=>{var " + start + ",Jr;" + kept + ";return JSON.stringify([sa,!!Jr])})()", w)).concat(asked);
+  };
+  assert.deepEqual(await run({ server: "server" }), ["server", false, 1], "the server's: shown as current, no second read");
+  assert.deepEqual(await run({ server: null }), ["memory", true, 1], "none: the memory's, and asked again");
+  assert.deepEqual(await run({ script: false }), ["memory", true, 0], "no page script");
+  assert.deepEqual(await run({ beside: false, server: "server" }), ["memory", true, 0], "the page's own chat");
+  assert.deepEqual(await run({ memory: null }), ["read", false, 1]);
+  assert.deepEqual(await run({ memory: null, given: "given" }), ["given", false, 0]);
 });
 
 test("a branch picked on the kept copy: the server's copy is loaded whole all the same, not only its messages merged in", async () => {

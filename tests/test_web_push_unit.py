@@ -845,10 +845,8 @@ class NotificationImageTests(unittest.TestCase):
         self.assertEqual((v.NOTIFICATION_ICON, v.NOTIFICATION_BADGE), ("/static/team.png", ""))
 
     def test_the_service_worker_carries_no_picture_of_its_own(self):
-        src = open(os.path.join(ROOT, "web", "oc-sw.js")).read()
-        self.assertNotIn("data:image/", src)
-        self.assertIn("const icon = p.icon || await ownIcon();", src)
-        self.assertRegex(src, r"showNotification\(s.title, \{[^}]*\bicon,")
+        # Which picture a notification gets (the push's, else the site's, else none) is tested by running it: web/oc-sw.test.js.
+        self.assertNotIn("data:image/", open(os.path.join(ROOT, "web", "oc-sw.js")).read())
 
 
 class SubjectValveTests(unittest.TestCase):

@@ -43,7 +43,8 @@ const OWN_ICON = "oc-push-icon";
 const OWN_ICON_KEY = "/oc-push/icon";
 const MANIFEST = "/manifest.json";
 const FALLBACK_ICON = "/static/favicon.png";   // Open WebUI's, for a manifest without icons
-const ICON_WAIT_MS = 3000;   // the notification does not wait longer for its picture
+// The notification does not wait longer for its picture; nor for anything else it can do without, nor for its turn (inTurn).
+const ICON_WAIT_MS = 3000;
 const BYTES_PER_CALL = 8192;   // String.fromCharCode takes the bytes in pieces
 
 const BUTTONS = {
@@ -58,6 +59,32 @@ const DRAFTS = "oc-push-drafts";
 // time: one shown later with the same tag is another notification.
 const OWN_CLOSES = "oc-push-own-closes";
 const ownCloseKey = (n) => "/oc-push/closed/" + n.tag + "/" + n.timestamp;
+// One at a time, in the order they came: what reads the list of shown notifications, or shows one. Desktop Chrome loses a
+// notification that is being shown while the list is read (it stays on screen, a tap does nothing), and two pushes of one chat
+// at the same moment would not see each other's stack (ELI-721). The open pages read the list too: a lock they share with this
+// worker (oc-push.js). It goes when its holder ends. A holder that hangs says nothing, so only then is it a matter of time: after
+// ICON_WAIT_MS this goes on without its turn. A browser without locks: the same.
+const TURN_LOCK = "oc-push-shown";   // oc-push.js
+async function inTurn(work) {
+  let started = false;
+  try {
+    return await self.navigator.locks.request(TURN_LOCK, { signal: AbortSignal.timeout(ICON_WAIT_MS) }, () => {
+      started = true;
+      return work();
+    });
+  } catch (err) {
+    if (started) throw err;
+    return work();
+  }
+}
+// What a push can do without: `otherwise` when it fails, or hangs.
+async function within(work, otherwise) {
+  let timer;
+  const late = new Promise((ok) => { timer = setTimeout(() => ok(otherwise), ICON_WAIT_MS); });
+  try { return await Promise.race([work(), late]); }
+  catch { return otherwise; }
+  finally { clearTimeout(timer); }
+}
 async function closeOwn(n) {
   await (await caches.open(OWN_CLOSES)).put(ownCloseKey(n), new Response(""));
   n.close();
@@ -129,8 +156,10 @@ async function suppressed(epoch = signOuts) {
   try {
     const keys = await (await caches.open(PUSH_BLOCK)).keys();
     return revoking || epoch !== signOuts || keys.length;
+  // Silent on purpose, the one failure that is: a sign-out that cannot be ruled out, so showing could reach the wrong person.
   } catch { return true; }
 }
+// (In its turn: inTurn.)
 async function closeShown() {
   const all = await self.registration.getNotifications();
   await Promise.allSettled(all.map((n) => closeOwn(n).catch(() => n.close())));
@@ -140,7 +169,7 @@ async function revokePush() {
   try {
     await Promise.allSettled([
       caches.open(PUSH_BLOCK).then((c) => c.put("/logout/" + Date.now() + "-" + Math.random(), new Response(""))),
-      closeShown(),
+      inTurn(closeShown),
       (async () => (await self.registration.pushManager?.getSubscription())?.unsubscribe())(),
     ]);
   } finally { revoking--; }
@@ -151,43 +180,54 @@ self.addEventListener("push", (e) => {
   try { p = e.data ? e.data.json() : {}; } catch (_) {}
   e.waitUntil((async () => {
     const epoch = signOuts;
-    if (await suppressed(epoch)) return;
-    const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    // Open WebUI is in front of the user on this device, whatever chat is open:
-    // nothing to tell, as in a messaging app (the page has its own cues).
-    const inFront = wins.some((c) => c.focused && c.visibilityState === VISIBLE);
-    const shown = MUST_SHOW || !inFront;
-    if (shown) {
-      const tag = p.channel_id ? CHANNEL_TAG_PREFIX + p.channel_id : TAG_PREFIX + (p.chat_id || "none");
-      const [prev] = p.chat_id || p.channel_id ? await self.registration.getNotifications({ tag }) : [];
-      // The marks of this tag's earlier notifications: no close of theirs is coming any more.
-      const own = await caches.open(OWN_CLOSES);
-      for (const k of await own.keys()) if (new URL(k.url).pathname.startsWith("/oc-push/closed/" + tag + "/")) await own.delete(k);
-      // The one showing is replaced by this one: this code's close, not a swipe.
-      if (prev) await own.put(ownCloseKey(prev), new Response(""));
-      const s = stacked(prev?.data?.stack, p, p.channel_id ? CHANNEL_BODY : DEFAULT_BODY);
-      const icon = p.icon || await ownIcon();
-      if (await suppressed(epoch)) return;
-      await self.registration.showNotification(s.title, {
-        body: s.body,
-        tag,   // one per chat or channel: a newer one replaces it (oc-push.js closes it when it is opened)
-        renotify: true,   // each new reply sounds once
-        icon,
-        badge: p.badge || undefined,   // Android's small icon: only its alpha is drawn
-        data: { url: p.url || "/", chat_id: p.chat_id || "", fn: p.fn || "", stack: { count: s.count, lines: s.lines },
-                // The user's swipe_read valve (an older function sends none: on).
-                swipe_read: p.swipe_read !== false },
-        // The function's NOTIFICATION_ACTIONS, in order; a push without them gets
-        // no buttons. Android Chrome shows two (Notification.maxActions) and adds
-        // its own "Unsubscribe" after them.
-        actions: p.chat_id ? (p.actions || []).filter((a) => BUTTONS[a]).map((a) => BUTTONS[a]) : [],
-      });
-    }
-    if (await suppressed(epoch)) { await closeShown(); return; }
+    const { wins, shown, show } = await inTurn(() => showPush(p, epoch));
+    if (!wins) return;
+    await show;   // one that took longer than its turn
+    if (await suppressed(epoch)) { await inTurn(closeShown); return; }
     // Each decision, once acted on, to the open pages (`oc-push` messages), for tests and tools.
     for (const c of wins) c.postMessage({ type: "oc-push", shown, payload: p });
   })());
 });
+
+const SIGNED_OUT = {};   // no windows: nothing shown, nobody told
+async function showPush(p, epoch) {
+  const silent = () => within(() => suppressed(epoch), true);
+  if (await silent()) return SIGNED_OUT;
+  const wins = await within(() => self.clients.matchAll({ type: "window", includeUncontrolled: true }), []);
+  // Open WebUI is in front of the user on this device, whatever chat is open:
+  // nothing to tell, as in a messaging app (the page has its own cues).
+  const inFront = wins.some((c) => c.focused && c.visibilityState === VISIBLE);
+  if (!MUST_SHOW && inFront) return { wins, shown: false };
+  const tag = p.channel_id ? CHANNEL_TAG_PREFIX + p.channel_id : TAG_PREFIX + (p.chat_id || "none");
+  // From here to the show nothing is worth the notification: without the list no stack, without the storage no marks or picture.
+  const [prev] = p.chat_id || p.channel_id ? await within(() => self.registration.getNotifications({ tag }), []) : [];
+  await within(async () => {
+    // The marks of this tag's earlier notifications: no close of theirs is coming any more.
+    const own = await caches.open(OWN_CLOSES);
+    for (const k of await own.keys()) if (new URL(k.url).pathname.startsWith("/oc-push/closed/" + tag + "/")) await own.delete(k);
+    // The one showing is replaced by this one: this code's close, not a swipe.
+    if (prev) await own.put(ownCloseKey(prev), new Response(""));
+  });
+  const s = stacked(prev?.data?.stack, p, p.channel_id ? CHANNEL_BODY : DEFAULT_BODY);
+  const icon = p.icon || await within(ownIcon);
+  if (await silent()) return SIGNED_OUT;
+  const show = self.registration.showNotification(s.title, {
+    body: s.body,
+    tag,   // one per chat or channel: a newer one replaces it (oc-push.js closes it when it is opened)
+    renotify: true,   // each new reply sounds once
+    icon,
+    badge: p.badge || undefined,   // Android's small icon: only its alpha is drawn
+    data: { url: p.url || "/", chat_id: p.chat_id || "", fn: p.fn || "", stack: { count: s.count, lines: s.lines },
+            // The user's swipe_read valve (an older function sends none: on).
+            swipe_read: p.swipe_read !== false },
+    // The function's NOTIFICATION_ACTIONS, in order; a push without them gets
+    // no buttons. Android Chrome shows two (Notification.maxActions) and adds
+    // its own "Unsubscribe" after them.
+    actions: p.chat_id ? (p.actions || []).filter((a) => BUTTONS[a]).map((a) => BUTTONS[a]) : [],
+  });
+  await within(() => show);
+  return { wins, shown: true, show };
+}
 
 // Open WebUI's own API with the session cookie (same origin; Open WebUI reads
 // its `token` cookie when there is no Authorization header).
@@ -773,7 +813,9 @@ const GUARDED_ALERT = "R&&!I&&!(await window.ocNativeChatMuted?.(t.chat_id,E()?.
 // view asks again (ocChatRefresh) and when the server's copy is the one shown (ocChatCurrent). Not this build: the stock view,
 // which does not say ocChatFromKept, and an open waits for the network.
 // A chat in a tab of the page's panel waits for the server's copy: the page script marks only the page's own chat. Nor does it
-// start from Open WebUI's memory when what was left there is an old copy (ocOldCopy).
+// start from Open WebUI's memory when what was left there is an old copy (ocOldCopy), nor from a good one while the server can
+// give its own (ocServersCopy, ELI-733): an edit saved before the refresh is in would put the memory's whole chat back over what
+// another device added. No network, a failed read, a silent server: the memory's, and the refresh, as Open WebUI does it.
 // A branch picked on the kept copy (ocChatPicked: its save was refused) does not keep the server's copy from being loaded whole,
 // and is shown again on it (showMessage, without its scrolling and its save).
 // A send (submitPrompt) asks the page script first and may have to wait (ocHoldSend). Open WebUI has dropped its draft of the
@@ -786,9 +828,10 @@ const CHAT_VIEW = {
   hash: "daa9403916235992b0a252513ac16550bfdf22de55ee6e820b3b5edca5f2fad2",
   edits: [
     ["Rt=ye&&!V()[lt]?.length?Of(lt):null", "Rt=ye&&!V()[lt]?.length&&!(de()&&window.ocOldCopy?.(lt))?Of(lt):null"],
+    ["sa=ae??Rt??await(Qt??", "sa=ae??(Rt&&de()?await window.ocServersCopy?.(lt,()=>bi(Tt(),lt,w)," + LIE_FI_MS + "):null)??Rt??await(Qt??"],
     ["await(Qt??bi(Tt(),lt,w)).catch(", "await(Qt??bi(Tt(),lt,w)).then(Vt=>(V()[lt]?.length||de())&&window.ocKeptChat?.(Vt)?bi(Tt(),lt,w):Vt).catch("],
     ["Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),",
-      "Jr=Rt||window.ocKeptChat?.(sa)?{...e(Ce),messages:{...e(Ce).messages}}:null,Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt," + SHOW_PICKED + ")),"],
+      "Jr=Rt&&sa===Rt||window.ocKeptChat?.(sa)?{...e(Ce),messages:{...e(Ce).messages}}:null,Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt," + SHOW_PICKED + ")),"],
     ["_o(e(Ce),Jr)", "_o(window.ocChatPicked?.(w)?{...e(Ce),currentId:Jr.currentId}:e(Ce),Jr)"],
     ["Ml(ke.chat.history,ae),await vi(w,!1)}catch", "Ml(ke.chat.history,ae),await vi(w,!1),window.ocChatCurrent?.(w," + SHOW_PICKED + ")}catch"],
     [SUBMIT, SUBMIT + "const ob=Mr(),od=d(),oc=window.ocHoldSend?.(od,()=>JSON.stringify([Mr(),Ka().length]));" +
