@@ -3233,6 +3233,102 @@ def test_a_chat_left_while_updating_is_not_shown_beside_from_its_old_copy(owui, 
         ctx.close()
 
 
+def beside_changed_elsewhere(page, token, tag):
+    """A chat this page has shown (it is in Open WebUI's memory, whole) was changed on another device since: its first reply, and
+    a turn more. The page is on another chat; `parent` has the changed one in a tab of its panel. Returns (parent, the chat, its
+    first reply's id, its second's)."""
+    parent, answer = new_chat(token, "stub", "Chat Parent " + tag)
+    say(token, parent, answer, "Parent reply " + tag)
+    side, first = side_chat(token, parent, "a side question " + tag)
+    say(token, side, first, "First reply " + tag)
+    second = add_turn(token, side, "Second question " + tag, "Second reply " + tag)
+    other, msg = new_chat(token, "stub", "Chat Elsewhere " + tag)
+    say(token, other, msg, "Elsewhere reply " + tag)
+    page.set_viewport_size({"width": 1400, "height": 900})
+    warm_kept(page, side)
+    # The parent too is in Open WebUI's memory: with no network and the cookie sign-in it could not be opened otherwise. Not by
+    # warm(): that waits for the page's own box, and here the tab beside is the one on screen, the parent's chat and box behind it.
+    switch(page, parent)
+    page.locator("[id^='chat-panel-']").get_by_text("Second reply " + tag).filter(visible=True).first.wait_for(timeout=WAIT_MS)
+    page.get_by_text("Parent reply " + tag).first.wait_for(state="attached", timeout=WAIT_MS)
+    switch(page, side)
+    page.get_by_text("Second reply " + tag).filter(visible=True).first.wait_for(timeout=WAIT_MS)
+    page.wait_for_function("(c) => !window.ocPushKept.kept.includes(c) && !window.ocOldCopy(c)", arg=side, timeout=WAIT_MS)
+    switch(page, other)
+    page.get_by_text("Elsewhere reply " + tag).first.wait_for(timeout=WAIT_MS)
+    say(token, side, first, "Changed elsewhere " + tag)
+    add_turn(token, side, "Third question " + tag, "Third reply " + tag)
+    return parent, side, first, second
+
+
+@needs_chats
+def test_an_edit_in_a_tab_beside_keeps_what_another_device_changed(owui, pw):
+    """ELI-733: Open WebUI starts a tab beside from its memory and saves the whole chat it shows with an edit. Before the server's
+    copy was in, that put the old chat back over another device's change."""
+    tag = uuid.uuid4().hex[:6]
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        parent, side, first, second = beside_changed_elsewhere(page, owui, tag)
+        gate = HeldRead(ctx, re.compile(rf"/api/v1/chats/{side}$"))
+        try:
+            switch(page, parent)
+            page.wait_for_function("(c) => window.ocPushKept.reading[c] > 0", arg=side, timeout=WAIT_MS)
+            # Less than the time after which a silent server counts as gone (oc-sw.js LIE_FI_MS); the old copy would be there at once.
+            page.wait_for_timeout(BESIDE_HELD_MS)
+            assert page.get_by_text("First reply " + tag).count() == 0, "the tab beside shows the memory's copy: an edit would save it"
+        finally:
+            gate.release()
+        page.get_by_text("Third reply " + tag).first.wait_for(timeout=WAIT_MS)
+        reply = page.locator(f"#message-{second}").last
+        reply.hover()
+        reply.locator("button[aria-label=Edit]").click(force=True)
+        reply.locator("textarea").fill("Second edited " + tag)
+        page.locator("#confirm-edit-message-button").click()
+        until(page, "the edit was not saved", lambda: "Second edited" in json.dumps(history(owui, side)))
+        assert history(owui, side)["messages"][first]["content"] == "Changed elsewhere " + tag
+        assert "Third reply " + tag in json.dumps(history(owui, side))
+    finally:
+        ctx.close()
+
+
+BESIDE_HELD_MS = 2000
+
+
+@needs_chats
+@pytest.mark.parametrize("why", ["no network", "the read fails", "a silent server"])
+def test_a_tab_beside_still_shows_its_chat_without_the_server(owui, pw, why):
+    """ELI-733: waiting for the server's copy is only for a server that can be reached. Otherwise the chat in Open WebUI's memory is
+    shown, stays, and the server's comes in when it can."""
+    tag = uuid.uuid4().hex[:6]
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        parent, side, _first, _second = beside_changed_elsewhere(page, owui, tag)
+        the_chat, gate = re.compile(rf"/api/v1/chats/{side}$"), None
+        if why == "no network":
+            ctx.set_offline(True)
+        elif why == "the read fails":
+            ctx.route(the_chat, lambda route: route.abort() if route.request.method == "GET" else route.continue_())
+        else:
+            gate = HeldRead(ctx, the_chat)
+        switch(page, parent)
+        page.get_by_text("First reply " + tag).first.wait_for(timeout=2 * SHOWN_SOON_MS if gate else SHOWN_SOON_MS)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        shot(page, "web-push-beside-" + why.replace(" ", "-"))
+        assert page.get_by_text("First reply " + tag).count(), "the refresh that got nothing took the chat away"
+        if gate:
+            gate.release()
+        elif why == "no network":
+            ctx.set_offline(False)
+        else:
+            ctx.unroute(the_chat)
+        page.get_by_text("Third reply " + tag).first.wait_for(timeout=WAIT_MS)
+        assert page.get_by_text("First reply " + tag).count() == 0
+    finally:
+        ctx.close()
+
+
 DRIPS, DRIP_S = 14, 0.5   # 7 s in all: longer than the page waits for a silent answer (oc-push.js SEND_STALL_MS), never silent that long
 
 
