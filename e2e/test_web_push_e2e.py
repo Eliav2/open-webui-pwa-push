@@ -3270,6 +3270,14 @@ def beside_changed_elsewhere(page, token, tag):
     return parent, side, first, second
 
 
+def edit_reply(page, message, text):
+    reply = page.locator(f"#message-{message}").last
+    reply.hover()
+    reply.locator("button[aria-label=Edit]").click(force=True)
+    reply.locator("textarea").fill(text)
+    page.locator("#confirm-edit-message-button").click()
+
+
 @needs_chats
 def test_an_edit_in_a_tab_beside_keeps_what_another_device_changed(owui, pw):
     """ELI-733: Open WebUI starts a tab beside from its memory and saves the whole chat it shows with an edit. Before the server's
@@ -3289,11 +3297,7 @@ def test_an_edit_in_a_tab_beside_keeps_what_another_device_changed(owui, pw):
         finally:
             gate.release()
         page.get_by_text("Third reply " + tag).first.wait_for(timeout=WAIT_MS)
-        reply = page.locator(f"#message-{second}").last
-        reply.hover()
-        reply.locator("button[aria-label=Edit]").click(force=True)
-        reply.locator("textarea").fill("Second edited " + tag)
-        page.locator("#confirm-edit-message-button").click()
+        edit_reply(page, second, "Second edited " + tag)
         until(page, "the edit was not saved", lambda: "Second edited" in json.dumps(history(owui, side)))
         assert history(owui, side)["messages"][first]["content"] == "Changed elsewhere " + tag
         assert "Third reply " + tag in json.dumps(history(owui, side))
@@ -3308,12 +3312,13 @@ BESIDE_HELD_MS = 2000
 @pytest.mark.parametrize("why", ["no network", "the read fails", "a silent server"])
 def test_a_tab_beside_still_shows_its_chat_without_the_server(owui, pw, why):
     """ELI-733: waiting for the server's copy is only for a server that can be reached. Otherwise the chat in Open WebUI's memory is
-    shown, stays, and the server's comes in when it can."""
+    shown and stays. The server's comes in by itself when it can, after a time without a network at the next open; until then an
+    edit is refused, and what another device changed is kept."""
     tag = uuid.uuid4().hex[:6]
     ctx = chrome(pw)
     try:
         page = sign_in(ctx, owui)
-        parent, side, _first, _second = beside_changed_elsewhere(page, owui, tag)
+        parent, side, first, second = beside_changed_elsewhere(page, owui, tag)
         the_chat, gate = re.compile(rf"/api/v1/chats/{side}$"), None
         if why == "no network":
             ctx.set_offline(True)
@@ -3330,6 +3335,13 @@ def test_a_tab_beside_still_shows_its_chat_without_the_server(owui, pw, why):
             gate.release()
         elif why == "no network":
             ctx.set_offline(False)
+            page.wait_for_function("() => navigator.onLine", timeout=WAIT_MS)
+            edit_reply(page, second, "Second edited " + tag)
+            page.get_by_text("Not saved: this chat was still updating").first.wait_for(timeout=WAIT_MS)
+            messages = history(owui, side)["messages"]
+            assert (messages[first]["content"], messages[second]["content"]) == ("Changed elsewhere " + tag, "Second reply " + tag)
+            switch(page, side)
+            switch(page, parent)
         else:
             ctx.unroute(the_chat)
         page.get_by_text("Third reply " + tag).first.wait_for(timeout=WAIT_MS)
