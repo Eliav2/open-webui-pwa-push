@@ -12,11 +12,18 @@ const snippet = source.slice(source.indexOf("const CHAT_LAYOUT ="), source.index
 const digest = (s) => createHash("sha256").update(s).digest("hex");
 // The places in Open WebUI 0.14.3's build (Chat.svelte loadChat and refreshChat), around what the tests drive.
 const LOAD = "sa=ae??Rt??await(Qt??bi(Tt(),lt,w)).catch(Vt=>", SHOWN = "Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),";
-const MEMORY = "Rt=ye&&!V()[lt]?.length?Of(lt):null;";
+const MEMORY = "Rt=ye&&!V()[lt]?.length?Of(lt):null;jf.delete(lt);const Qt=null;";
 const SAME = "if(ke&&Jr&&!e(la)&&!e(gs)&&_o(e(Ce),Jr)){await br(ye,ke);return}";
 const MERGED = SAME + "Ml(ke.chat.history,ae),await vi(w,!1)}catch";
 const SUBMIT = "Do=async(w,{_raw:ae=!1,bridge:ye=null}={})=>{";
-const BYTES = `import"./x.js";const load=${MEMORY}${LOAD}0);${SHOWN}done;try{${MERGED}{}${SUBMIT}}`;
+const BYTES = `import"./x.js";const ${MEMORY}const ${LOAD}0);${SHOWN}done;try{${MERGED}{}${SUBMIT}}`;
+
+// loadChat as served, from what it takes out of Open WebUI's memory to the chat it goes on with: runs it, gives [that chat, the memory's].
+async function loads(w) {
+  const js = await (await served()).r.text();
+  const at = js.indexOf("Rt="), load = js.slice(at, js.indexOf(".catch(Vt=>", at));
+  return vm.runInNewContext("(async()=>{const " + load + ";return[sa,Rt]})()", { ye: true, V: () => ({}), lt: "chat", w: {}, Tt: () => "t", ae: null, ...w });
+}
 
 const SHOW = "Vt=>e(Ce).messages[Vt]&&qi({id:Vt},!1,!1)";
 
@@ -45,25 +52,22 @@ test("the chat view says it swaps kept copies, asks for a queued chat again, and
 });
 
 test("ELI-732: a tab beside does not start from a copy in Open WebUI's memory that is not the server's; the page's own chat does", async () => {
-  const js = await (await served()).r.text();
-  const at = js.indexOf("Rt="), start = js.slice(at, js.indexOf(";", at));
-  const run = (beside, old) => vm.runInNewContext("var " + start + ";Rt", { window: { ocOldCopy: old === undefined ? undefined : () => old },
-    ye: true, V: () => ({}), lt: "chat", Of: () => "memory", de: () => beside });
-  assert.equal(run(true, true), null);
-  assert.equal(run(true, false), "memory");
-  assert.equal(run(true, undefined), "memory", "no page script");
-  assert.equal(run(false, true), "memory", "marked, and swapped");
+  const run = async (beside, old) => (await loads({ window: { ocOldCopy: old === undefined ? undefined : () => old },
+    Of: () => "memory", jf: new Map(), de: () => beside, bi: async () => "read" }))[1];
+  assert.equal(await run(true, true), null);
+  assert.equal(await run(true, false), "memory");
+  assert.equal(await run(true, undefined), "memory", "no page script");
+  assert.equal(await run(false, true), "memory", "marked, and swapped");
 });
 
 test("ELI-733: a tab beside starts from the server's copy, and from Open WebUI's memory only when there is none; the page's own chat as before", async () => {
   const js = await (await served()).r.text();
-  const at = js.indexOf("sa=ae??"), start = js.slice(at, js.indexOf(".catch(Vt=>", at));
-  const kept = js.slice(js.indexOf("Jr=Rt"), js.indexOf("?{...e(Ce)"));
+  const kept = js.slice(js.indexOf("Jr=Rt") + 3, js.indexOf("?{...e(Ce)"));
   const run = async ({ beside = true, memory = "memory", server, script = true, given = null }) => {
     let asked = 0;
-    const w = { window: script ? { ocServersCopy: async (id, read) => { await read(); return server; } } : {}, ae: given, Rt: memory, Qt: null, lt: "chat", w: {}, V: () => ({}),
-      Tt: () => "t", de: () => beside, bi: async () => { asked++; return "read"; } };
-    return JSON.parse(await vm.runInNewContext("(async()=>{var " + start + ",Jr;" + kept + ";return JSON.stringify([sa,!!Jr])})()", w)).concat(asked);
+    const window = script ? { ocServersCopy: async (id, read) => { await read(); return server; } } : {};
+    const [sa, Rt] = await loads({ window, ae: given, Of: () => memory, jf: new Map(), de: () => beside, bi: async () => { asked++; return "read"; } });
+    return [sa, !!vm.runInNewContext(kept, { window, sa, Rt }), asked];
   };
   assert.deepEqual(await run({ server: "server" }), ["server", false, 1], "the server's: shown as current, no second read");
   assert.deepEqual(await run({ server: null }), ["memory", true, 1], "none: the memory's, and asked again");
@@ -71,6 +75,20 @@ test("ELI-733: a tab beside starts from the server's copy, and from Open WebUI's
   assert.deepEqual(await run({ beside: false, server: "server" }), ["memory", true, 0], "the page's own chat");
   assert.deepEqual(await run({ memory: null }), ["read", false, 1]);
   assert.deepEqual(await run({ memory: null, given: "given" }), ["given", false, 0]);
+});
+
+test("ELI-733: a tab beside left while it waits: Open WebUI's memory still has the chat; after the wait it is dropped, as Open WebUI does at the start", async () => {
+  const run = async ({ beside = true, given = null, script = true, during = () => {} }) => {
+    const signal = { aborted: false }, jf = new Map([["chat", "memory"]]);
+    let waiting;
+    const ocServersCopy = async () => { waiting = jf.get("chat"); during(jf, signal); return null; };
+    await loads({ window: script ? { ocServersCopy } : {}, ae: given, Of: (id) => jf.get(id), jf, w: signal, de: () => beside, bi: async () => "read" });
+    return [waiting, jf.get("chat")];
+  };
+  assert.deepEqual(await run({}), ["memory", undefined]);
+  assert.deepEqual(await run({ during: (_m, s) => { s.aborted = true; } }), ["memory", "memory"], "left");
+  assert.deepEqual(await run({ during: (m) => m.set("chat", "newer") }), ["memory", "newer"], "put there meanwhile, by the page's own view");
+  for (const at of [{ beside: false }, { given: "given" }, { script: false }]) assert.deepEqual(await run(at), [undefined, undefined], "at the start: " + JSON.stringify(at));
 });
 
 test("a branch picked on the kept copy: the server's copy is loaded whole all the same, not only its messages merged in", async () => {

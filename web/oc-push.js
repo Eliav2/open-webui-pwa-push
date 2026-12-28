@@ -657,18 +657,26 @@
   };
   // The server's copy of a chat in a tab beside, for a view that has one in its memory (oc-sw.js CHAT_VIEW): `read` is Open
   // WebUI's own read of it. None (null), and the memory's is shown: no network, a failed read, the kept copy again, or a server
-  // that has not begun to answer after `silent` ms, the worker's own measure of a network that is gone.
-  const heard = new Map();   // chat -> told once the headers of a read of it are in
+  // silent for `silent` ms, the worker's own measure of a network that is gone. Each piece of the answer that arrives starts
+  // that time again: a big chat on a slow line is waited for, an answer that stops in the middle is not.
+  const heard = new Map();   // chat -> told of each piece of a read of it, headers included, while its copy is waited for
   window.ocServersCopy = async (id, read, silent) => {
     if (!navigator.onLine) return null;
     if (id !== chatIdNow()) beside.add(id);   // not an open: the kept copy does not answer it
     const copy = read().then((chat) => (chat && !keptAnswers.has(chat) ? chat : null), () => null);
-    const told = new Promise((ok) => { heard.set(id, ok); });
-    let timer;
-    const gone = new Promise((ok) => { timer = setTimeout(() => ok(true), silent); });
-    const isGone = await Promise.race([gone, told, copy.then(() => false)]);
+    let timer, piece;
+    const gone = new Promise((ok) => {
+      piece = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => ok(null), silent);
+      };
+    });
+    piece();
+    heard.set(id, piece);
+    const first = await Promise.race([gone, copy]);
     clearTimeout(timer);
-    return isGone ? null : copy;
+    if (heard.get(id) === piece) heard.delete(id);   // left and opened again: the later wait's stays
+    return first;
   };
   // How many messages Open WebUI draws when the chat's last one changes from `from` to `to` (oc-sw.js CHAT_MESSAGES): for the
   // swap, those that came in on top of its own count, so that none above the reader goes.
@@ -833,7 +841,7 @@
     clearTimeout(holding.stop);
     holding.stop = setTimeout(() => endHold(false, NOT_SENT), SEND_STALL_MS);
   }
-  // The check's answer, telling of each piece that arrives and of a break.
+  // An answer that is waited for (the check's, a tab beside's copy), telling of each piece that arrives and of a break.
   function watched(res, id) {
     if (!res.body) return res;
     const from = res.body.getReader();
@@ -841,6 +849,7 @@
       async pull(to) {
         try {
           const { done, value } = await from.read();
+          heard.get(id)?.();
           if (id === chatIdNow()) stillComing();
           if (done) to.close();
           else to.enqueue(value);
@@ -1020,9 +1029,10 @@
     const signal = init?.signal || req?.signal;
     signal?.addEventListener?.("abort", done, { once: true });
     const ask = () => pageFetch.call(this, input, init);
-    return (!open && swaps() && keptChats.has(id) ? serversCopy(ask, signal).then((res) => watched(res, id)) : ask()).then((res) => {
-      heard.get(id)?.(false);
-      heard.delete(id);
+    const checks = !open && swaps() && keptChats.has(id);
+    return (checks ? serversCopy(ask, signal) : ask()).then((answer) => {
+      heard.get(id)?.();
+      const res = checks || heard.has(id) ? watched(answer, id) : answer;
       if (res.headers.has(KEPT_HEADER)) done();   // the kept copy's body is local and at once
       else {
         cap = setTimeout(done, BODY_WAIT_MS);

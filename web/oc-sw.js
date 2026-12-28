@@ -816,6 +816,8 @@ const GUARDED_ALERT = "R&&!I&&!(await window.ocNativeChatMuted?.(t.chat_id,E()?.
 // start from Open WebUI's memory when what was left there is an old copy (ocOldCopy), nor from a good one while the server can
 // give its own (ocServersCopy, ELI-733): an edit saved before the refresh is in would put the memory's whole chat back over what
 // another device added. No network, a failed read, a silent server: the memory's, and the refresh, as Open WebUI does it.
+// Open WebUI drops a chat from its memory when it starts to load it. For this wait it does so when the wait is over: left
+// before that, the chat is still there for the next open. What the page's own view put there meanwhile is newer, and stays.
 // A branch picked on the kept copy (ocChatPicked: its save was refused) does not keep the server's copy from being loaded whole,
 // and is shown again on it (showMessage, without its scrolling and its save).
 // A send (submitPrompt) asks the page script first and may have to wait (ocHoldSend). Open WebUI has dropped its draft of the
@@ -828,7 +830,9 @@ const CHAT_VIEW = {
   hash: "daa9403916235992b0a252513ac16550bfdf22de55ee6e820b3b5edca5f2fad2",
   edits: [
     ["Rt=ye&&!V()[lt]?.length?Of(lt):null", "Rt=ye&&!V()[lt]?.length&&!(de()&&window.ocOldCopy?.(lt))?Of(lt):null"],
-    ["sa=ae??Rt??await(Qt??", "sa=ae??(Rt&&de()?await window.ocServersCopy?.(lt,()=>bi(Tt(),lt,w)," + LIE_FI_MS + "):null)??Rt??await(Qt??"],
+    ["null;jf.delete(lt);", "null,ocWait=!ae&&Rt&&de();ocWait||jf.delete(lt);"],
+    ["sa=ae??Rt??await(Qt??", "ocCopy=ocWait?await window.ocServersCopy?.(lt,()=>bi(Tt(),lt,w)," + LIE_FI_MS + "):null," +
+      "sa=(ocWait&&!w.aborted&&jf.get(lt)===Rt&&jf.delete(lt),ae??ocCopy??Rt)??await(Qt??"],
     ["await(Qt??bi(Tt(),lt,w)).catch(", "await(Qt??bi(Tt(),lt,w)).then(Vt=>(V()[lt]?.length||de())&&window.ocKeptChat?.(Vt)?bi(Tt(),lt,w):Vt).catch("],
     ["Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),",
       "Jr=Rt&&sa===Rt||window.ocKeptChat?.(sa)?{...e(Ce),messages:{...e(Ce).messages}}:null,Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt," + SHOW_PICKED + ")),"],

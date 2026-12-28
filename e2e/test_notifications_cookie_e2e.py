@@ -91,7 +91,10 @@ def sign_in(ctx, token):
         page.locator("#email").fill(cred["email"])
         page.locator("#password").fill(cred["password"])
         before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
-        page.locator("button[type=submit]").first.click()
+        with page.expect_response(lambda r: urllib.parse.urlsplit(r.url).path == SIGN_PATHS[0], timeout=WAIT_MS) as answer:
+            page.locator("button[type=submit]").first.click()
+        # Refused (429: too many in these minutes, also by another run on this stack): said here, not as a page that never comes.
+        assert answer.value.ok, f"sign-in refused: {answer.value.status} {answer.value.text()}"
         page.wait_for_url(lambda url: "/auth" not in url, timeout=WAIT_MS)
         signed_in_now(cred["email"])
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)

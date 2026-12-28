@@ -15,6 +15,7 @@ import collections
 import contextlib
 import hashlib
 import http.server
+import itertools
 import json
 import os
 import re
@@ -111,7 +112,10 @@ def sign_in(ctx, token):
         page.locator("#email").fill(cred["email"])
         page.locator("#password").fill(cred["password"])
         before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
-        page.locator("button[type=submit]").first.click()
+        with page.expect_response(lambda r: urllib.parse.urlsplit(r.url).path == SIGN_PATHS[0], timeout=WAIT_MS) as answer:
+            page.locator("button[type=submit]").first.click()
+        # Refused (429: too many in these minutes, also by another run on this stack): said here, not as a page that never comes.
+        assert answer.value.ok, f"sign-in refused: {answer.value.status} {answer.value.text()}"
         page.wait_for_url(lambda url: "/auth" not in url, timeout=WAIT_MS)
         signed_in_now(cred["email"])
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
@@ -3238,6 +3242,128 @@ def test_a_chat_left_while_updating_is_not_shown_beside_from_its_old_copy(owui, 
             gate.release()
         page.get_by_text("Away reply " + tag).first.wait_for(timeout=WAIT_MS)
         assert page.evaluate("(c) => window.ocOldCopy(c)", side) is False
+    finally:
+        ctx.close()
+
+
+def panel_waits(page, parent, side, gate):
+    """To `parent`, whose tab beside asks the server for `side`: the page has the read on its way and `gate` holds it. The page alone
+    is not enough: the worker checks the account first, and a gate let go before the read is there holds and redirects nothing."""
+    switch(page, parent)
+    page.wait_for_function("(c) => window.ocPushKept.reading[c] > 0", arg=side, timeout=WAIT_MS)
+    until(page, "the read never came to the gate", lambda: gate.waiting)
+
+
+@needs_chats
+@pytest.mark.parametrize("then", ["stays silent", "goes offline", "answers late"])
+def test_a_tab_beside_left_while_it_waits_shows_its_chat_when_opened_again(owui, pw, then):
+    """ELI-733: Open WebUI drops a chat from its memory when it starts to load it and puts it back once it is shown. Left while the
+    tab beside still waited for the server's copy, the chat was in neither, and nothing was shown on coming back."""
+    tag = uuid.uuid4().hex[:6]
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        parent, side, first, _second = beside_changed_elsewhere(page, owui, tag)
+        elsewhere = page.evaluate("() => location.pathname.split('/').pop()")   # a third chat
+        gate = HeldRead(ctx, re.compile(rf"/api/v1/chats/{side}$"))
+        for _ in range(2):   # there, away, and again before anything came
+            panel_waits(page, parent, side, gate)
+            switch(page, elsewhere)
+        if then == "goes offline":
+            ctx.set_offline(True)
+        switch(page, parent)
+        old = page.get_by_text("First reply " + tag)
+        if then == "answers late":
+            page.wait_for_function("(c) => window.ocPushKept.reading[c] > 0", arg=side, timeout=WAIT_MS)
+            gate.release()
+        else:
+            old.first.wait_for(timeout=2 * SHOWN_SOON_MS)
+            shot(page, "web-push-beside-again-" + then.replace(" ", "-"))
+            ctx.set_offline(False)
+            gate.release()
+            if then == "goes offline":   # the server's copy comes at the next open
+                switch(page, elsewhere)
+                switch(page, parent)
+        page.get_by_text("Third reply " + tag).first.wait_for(timeout=WAIT_MS)
+        assert old.count() == 0
+        assert history(owui, side)["messages"][first]["content"] == "Changed elsewhere " + tag
+    finally:
+        ctx.close()
+
+
+# What reaches the page of each read of a chat, below the page script: the time of every piece, and whether the answer is over.
+CHAT_PIECES = """(() => {
+  const real = window.fetch, reads = window.__chatPieces = [];
+  window.fetch = async function (input, init) {
+    const res = await real.apply(this, arguments);
+    const id = new URL(input?.url || input, location.href).pathname.match(/^\\/api\\/v1\\/chats\\/([^/]+)$/)?.[1];
+    if (id && (init?.method || input?.method || "GET") === "GET" && res.body) {
+      const read = {id, at: [], bytes: 0, over: false};
+      reads.push(read);
+      const from = res.clone().body.getReader();
+      const next = () => from.read().then(({done, value}) => {
+        if (done) { read.over = true; return; }
+        read.at.push(performance.now());
+        read.bytes += value.length;
+        return next();
+      });
+      next().catch(() => { read.over = true; });
+    }
+    return res;
+  };
+})()"""
+
+
+@needs_chats
+@pytest.mark.parametrize("line", ["slow", "silent after a part"])
+def test_a_tab_beside_waits_for_a_slow_line_and_not_for_a_silent_one(owui, pw, line):
+    """ELI-733: the server's answer has begun. While pieces of it come it is waited for, however long the whole takes; silent for as
+    long as a server that is taken for gone (oc-sw.js LIE_FI_MS), the chat in Open WebUI's memory is shown."""
+    tag = uuid.uuid4().hex[:6]
+    ctx = chrome(pw)
+    ctx.add_init_script(CHAT_PIECES)
+    try:
+        page = sign_in(ctx, owui)
+        parent, side, _first, _second = beside_changed_elsewhere(page, owui, tag)
+        elsewhere = page.evaluate("() => location.pathname.split('/').pop()")
+        old, new = page.get_by_text("First reply " + tag), page.get_by_text("Third reply " + tag)
+        gate = HeldRead(ctx, re.compile(rf"/api/v1/chats/{side}$"))
+        page.evaluate("() => { window.__chatPieces.length = 0; }")
+
+        def came():
+            """The reads of the chat that have an answer. Before anything is judged: it is the one that drips, and only that."""
+            reads = [r for r in page.evaluate("() => window.__chatPieces") if r["id"] == side]
+            assert len(reads) <= 1, f"harness: another read was answered: {reads}"
+            return reads[0] if reads and reads[0]["at"] else None
+
+        with dripping(owui, side, stops_after=3 if line != "slow" else None) as url:
+            panel_waits(page, parent, side, gate)
+            assert came() is None, "harness: answered before the line was let go"
+            gate.release(url)
+            until(page, "harness: no piece reached the page", came)
+            if line == "slow":
+                until(page, "harness: the line went silent", lambda: came()["over"] or came()["at"][-1] - came()["at"][0] > LIE_FI_MS)
+                shown = old.count(), new.count()
+                read = came()
+                print("PIECES", line, [round(t - read["at"][0]) for t in read["at"]], "over:", read["over"])
+                assert not read["over"], "harness: the line was not slow"
+                assert max(b - a for a, b in itertools.pairwise(read["at"])) < LIE_FI_MS, "harness: silent in between"
+                assert shown == (0, 0), "cut off while pieces came"
+                new.first.wait_for(timeout=WAIT_MS)
+                assert old.count() == 0
+            else:
+                page.wait_for_timeout(LIE_FI_MS)   # what the page may wait; here only to see the line silent for it
+                read = came()
+                print("PIECES", line, [round(t - read["at"][0]) for t in read["at"]], "over:", read["over"])
+                assert not read["over"], "harness: the answer ended"
+                assert new.count() == 0, "harness: the whole answer came"
+                old.first.wait_for(timeout=SHOWN_SOON_MS)
+                shot(page, "web-push-beside-silent-after-a-part")
+        if line != "slow":   # the stopped answer has ended: the server's copy comes at the next open
+            switch(page, elsewhere)
+            switch(page, parent)
+            new.first.wait_for(timeout=WAIT_MS)
+            assert old.count() == 0
     finally:
         ctx.close()
 

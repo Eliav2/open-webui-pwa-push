@@ -1070,17 +1070,70 @@ test("ELI-733: a server that says nothing is not waited for longer than the work
   assert.equal(now(), null);
 });
 
-test("ELI-733: a server that has begun to answer is waited for, however long the chat takes to come", async () => {
+// The answer to a chat's read in pieces, sent by hand.
+function copyInPieces(p, id) {
+  let to;
+  const res = new Response(new ReadableStream({ start(c) { to = c; } }));
+  res.itself = true;   // not a clone of it
+  p.sandbox.__answer = res;
+  const copy = serversCopy(p, id);
+  const send = async (text) => { if (text === null) to.close(); else to.enqueue(new TextEncoder().encode(text)); await p.settle(); await p.settle(); };
+  return { copy, send };
+}
+
+test("ELI-733: a long chat on a slow line is waited for while pieces of it come; a server silent in the middle of it is not", async () => {
+  for (const ends of ["whole", "silent"]) {
+    const p = await beside();
+    const { copy, send } = copyInPieces(p, B);
+    p.asked.length = 0;
+    const now = await state(p, copy);
+    p.sandbox.__answer = undefined;   // the page's own requests get theirs
+    await send('{"id":');
+    for (let i = 0; i < 5; i++) {
+      p.advance(SILENT_MS - 1);
+      await send(" ");
+      assert.equal(now(), "waits", "a piece came in time");
+    }
+    if (ends === "whole") {
+      await send('"' + B + '"}');
+      await send(null);
+      assert.equal((await copy).id, B);
+      continue;
+    }
+    p.advance(SILENT_MS - 1);
+    await p.settle();
+    assert.equal(now(), "waits");
+    p.advance(1);
+    await p.settle();
+    assert.equal(now(), null);
+  }
+});
+
+test("ELI-733: headers and then nothing: no longer than a server that says nothing at all", async () => {
   const p = await beside();
-  let held;
-  const copy = p.sandbox.ocServersCopy(B, async () => (await (held = p.bodyHeld(B)).read).json(), SILENT_MS);
+  const { copy } = copyInPieces(p, B);
   const now = await state(p, copy);
-  p.sandbox.__answer = undefined;   // the page's own requests get theirs
-  p.advance(SILENT_MS * 2);
+  p.advance(SILENT_MS);
   await p.settle();
-  assert.equal(now(), "waits", "its headers are in: it is downloading");
-  held.release();
-  assert.ok(await copy);
+  assert.equal(now(), null);
+});
+
+test("ELI-733: left and opened again: the first wait's end does not end the second one's", async () => {
+  const p = await beside();
+  let fail;
+  const first = p.sandbox.ocServersCopy(B, () => new Promise((_ok, no) => { fail = no; }), SILENT_MS);
+  const { copy, send } = copyInPieces(p, B);
+  const now = await state(p, copy);
+  p.sandbox.__answer = undefined;
+  fail(new DOMException("left", "AbortError"));
+  assert.equal(await first, null);
+  p.advance(SILENT_MS - 1);
+  await send('{"id":');
+  p.advance(SILENT_MS - 1);
+  await send('"' + B + '"}');
+  assert.equal(now(), "waits");
+  await send(null);
+  assert.equal((await copy).id, B);
 });
 
 test("ELI-721: the page reads the list of shown notifications in its turn with the worker's shows, and goes without after a while", async () => {
