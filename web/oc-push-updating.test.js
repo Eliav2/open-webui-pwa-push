@@ -1026,7 +1026,8 @@ test("ELI-364: another chat's send (a side chat) is not held", async () => {
 
 // ELI-733: a tab beside starts from the server's copy (oc-sw.js CHAT_VIEW asks here, with Open WebUI's read), not from Open WebUI's memory.
 const SILENT_MS = 4200;
-const serversCopy = (p, id = B) => p.sandbox.ocServersCopy(id, async () => (await p.sandbox.fetch("https://chat.example/api/v1/chats/" + id)).json(), SILENT_MS);
+const serversCopy = (p, id = B, signal = new AbortController().signal) =>
+  p.sandbox.ocServersCopy(id, async () => (await p.sandbox.fetch("https://chat.example/api/v1/chats/" + id, { signal })).json(), SILENT_MS, signal);
 const state = async (p, work) => { const out = { is: "waits" }; work.then((v) => { out.is = v; }); await p.settle(); return () => out.is; };
 const beside = async () => { const p = page(A); chatView(p); await p.opened(); return p; };
 
@@ -1156,5 +1157,21 @@ test("ELI-721: the page reads the list of shown notifications in its turn with t
     await p.settle();
     assert.ok(closed > 0, how);
     if (how === "given") for (let i = 0; i < turn.length; i++) if (turn[i] === "list") assert.equal(turn.slice(0, i).lastIndexOf("start") > turn.slice(0, i).lastIndexOf("end"), true, turn.join());
+  }
+});
+
+test("ELI-733: progress on one read cannot extend another wait for the same chat", async () => {
+  for (const active of [0, 1]) {
+    const p = await beside();
+    const reads = [copyInPieces(p, B), copyInPieces(p, B)];
+    const silent = await state(p, reads[1 - active].copy);
+    p.advance(SILENT_MS - 1);
+    await reads[active].send('{"id":');
+    p.advance(1);
+    await p.settle();
+    assert.equal(silent(), null);
+    await reads[active].send('1}');
+    await reads[active].send(null);
+    assert.equal((await reads[active].copy).id, 1);
   }
 });

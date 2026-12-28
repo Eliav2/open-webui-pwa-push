@@ -816,8 +816,35 @@ const GUARDED_ALERT = "R&&!I&&!(await window.ocNativeChatMuted?.(t.chat_id,E()?.
 // start from Open WebUI's memory when what was left there is an old copy (ocOldCopy), nor from a good one while the server can
 // give its own (ocServersCopy, ELI-733): an edit saved before the refresh is in would put the memory's whole chat back over what
 // another device added. No network, a failed read, a silent server: the memory's, and the refresh, as Open WebUI does it.
-// Open WebUI drops a chat from its memory when it starts to load it. For this wait it does so when the wait is over: left
-// before that, the chat is still there for the next open. What the page's own view put there meanwhile is newer, and stays.
+// Take the fallback out immediately, as stock does. Only overlapping side loads share it. Abort releases the
+// borrow synchronously (a return can precede the failed fetch); the last borrower alone may put it back.
+// The build's Of filters out unfinished answers; prefer a newer usable copy without consuming it on fallback.
+const SIDE_LOAD = `
+const ocSideLoads = new Map();
+async function ocSideRead(id, initial, signal, read) {
+  const slot = ocSideLoads.get(id) ?? { users: 0 };
+  slot.copy = initial;
+  slot.users++;
+  ocSideLoads.set(id, slot);
+  let released = false;
+  function release() {
+    if (released) return;
+    released = true;
+    signal.removeEventListener("abort", release);
+    if (--slot.users) return;
+    ocSideLoads.delete(id);
+    if (signal.aborted && !jf.has(id)) jf.set(id, slot.copy);
+  }
+  signal.addEventListener("abort", release);
+  try {
+    const current = signal.aborted ? null : await window.ocServersCopy?.(id, read, ${LIE_FI_MS}, signal);
+    return { current, slot };
+  } finally {
+    slot.copy = Of(id) ?? slot.copy;
+    release();
+  }
+}
+`;
 // A branch picked on the kept copy (ocChatPicked: its save was refused) does not keep the server's copy from being loaded whole,
 // and is shown again on it (showMessage, without its scrolling and its save).
 // A send (submitPrompt) asks the page script first and may have to wait (ocHoldSend). Open WebUI has dropped its draft of the
@@ -829,10 +856,10 @@ const CHAT_VIEW = {
   path: "/_app/immutable/chunks/DCvcSbur.js",
   hash: "daa9403916235992b0a252513ac16550bfdf22de55ee6e820b3b5edca5f2fad2",
   edits: [
-    ["Rt=ye&&!V()[lt]?.length?Of(lt):null", "Rt=ye&&!V()[lt]?.length&&!(de()&&window.ocOldCopy?.(lt))?Of(lt):null"],
-    ["null;jf.delete(lt);", "null,ocWait=!ae&&Rt&&de();ocWait||jf.delete(lt);"],
-    ["sa=ae??Rt??await(Qt??", "ocCopy=ocWait?await window.ocServersCopy?.(lt,()=>bi(Tt(),lt,w)," + LIE_FI_MS + "):null," +
-      "sa=(ocWait&&!w.aborted&&jf.get(lt)===Rt&&jf.delete(lt),ae??ocCopy??Rt)??await(Qt??"],
+    ["Rt=ye&&!V()[lt]?.length?Of(lt):null",
+      "ocInitial=ye&&!V()[lt]?.length&&!(de()&&window.ocOldCopy?.(lt))?(Of(lt)??(de()?ocSideLoads.get(lt)?.copy:null)):null"],
+    ["sa=ae??Rt??await(Qt??", "ocSide=!ae&&ocInitial&&de()?await ocSideRead(lt,ocInitial,w,()=>bi(Tt(),lt,w)):null," +
+      "Rt=ocSide?(Of(lt)??ocSide.slot.copy):ocInitial,sa=ae??ocSide?.current??Rt??await(Qt??"],
     ["await(Qt??bi(Tt(),lt,w)).catch(", "await(Qt??bi(Tt(),lt,w)).then(Vt=>(V()[lt]?.length||de())&&window.ocKeptChat?.(Vt)?bi(Tt(),lt,w):Vt).catch("],
     ["Jr=Rt?{...e(Ce),messages:{...e(Ce).messages}}:null,Rt&&Ao(),",
       "Jr=Rt&&sa===Rt||window.ocKeptChat?.(sa)?{...e(Ce),messages:{...e(Ce).messages}}:null,Jr?(window.ocChatRefresh?.(lt),Ao()):(ae&&zs(),window.ocChatCurrent?.(lt," + SHOW_PICKED + ")),"],
@@ -841,7 +868,7 @@ const CHAT_VIEW = {
     [SUBMIT, SUBMIT + "const ob=Mr(),od=d(),oc=window.ocHoldSend?.(od,()=>JSON.stringify([Mr(),Ka().length]));" +
       "if(oc){fl({...Nd(),prompt:ob||w},od,!1);if(!await oc){if(!ob&&w&&d()===od)Gt()?.setText(Mr()?Mr()+\"\\n\"+w:w);return{status:\"rejected\"}}pu(od)}"],
   ],
-  prefix: "window.ocChatFromKept=!0;",
+  prefix: "window.ocChatFromKept=!0;" + SIDE_LOAD,
 };
 // Its message list (Messages.svelte) draws the last 8 messages: two that come in drop two at the top, and the lines of who
 // reads there move. For the swap of a kept copy it draws as many more as came in (ocShownCount, oc-push.js).

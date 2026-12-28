@@ -19,10 +19,14 @@ const SUBMIT = "Do=async(w,{_raw:ae=!1,bridge:ye=null}={})=>{";
 const BYTES = `import"./x.js";const ${MEMORY}const ${LOAD}0);${SHOWN}done;try{${MERGED}{}${SUBMIT}}`;
 
 // loadChat as served, from what it takes out of Open WebUI's memory to the chat it goes on with: runs it, gives [that chat, the memory's].
+const modules = new WeakMap();
 async function loads(w) {
   const js = await (await served()).r.text();
-  const at = js.indexOf("Rt="), load = js.slice(at, js.indexOf(".catch(Vt=>", at));
-  return vm.runInNewContext("(async()=>{const " + load + ";return[sa,Rt]})()", { ye: true, V: () => ({}), lt: "chat", w: {}, Tt: () => "t", ae: null, ...w });
+  const at = js.indexOf("ocInitial="), load = js.slice(at, js.indexOf(".catch(Vt=>", at));
+  if (!modules.has(w.jf)) modules.set(w.jf, vm.runInNewContext(js.slice(0, js.indexOf('import"./x.js"')) +
+    "({ocSideLoads,ocSideRead})", w));
+  return vm.runInNewContext("(async()=>{const " + load + ";return[sa,Rt]})()", {
+    ye: true, V: () => ({}), lt: "chat", w: new AbortController().signal, Tt: () => "t", ae: null, ...w, ...modules.get(w.jf) });
 }
 
 const SHOW = "Vt=>e(Ce).messages[Vt]&&qi({id:Vt},!1,!1)";
@@ -77,17 +81,89 @@ test("ELI-733: a tab beside starts from the server's copy, and from Open WebUI's
   assert.deepEqual(await run({ memory: null, given: "given" }), ["given", false, 0]);
 });
 
-test("ELI-733: a tab beside left while it waits: Open WebUI's memory still has the chat; after the wait it is dropped, as Open WebUI does at the start", async () => {
+// Each load runs the patched Chat.svelte expression, with one shared Open WebUI cache.
+function views() {
+  const jf = new Map([["chat", "old"]]), window = {};
+  const open = (beside, w = new AbortController().signal) => loads({ jf, window, w, Of: id => jf.get(id), de: () => beside, bi: async () => "fresh" });
+  const start = async () => {
+    const entered = Promise.withResolvers(), reply = Promise.withResolvers(), controller = new AbortController();
+    window.ocServersCopy = () => { entered.resolve(); return reply.promise; };
+    const result = open(true, controller.signal);
+    await Promise.race([entered.promise, result.then(() => assert.fail("no wait"))]);
+    return { result, finish: reply.resolve, leave: () => controller.abort() };
+  };
+  return { jf, start, open, window };
+}
+
+test("ELI-733: the main view cannot take the waiting side tab's old fallback", async () => {
+  const { start, open } = views();
+  const side = await start();
+  assert.equal((await open(false))[0], "fresh");
+  side.finish(null);
+  assert.equal((await side.result)[0], "old");
+});
+
+test("ELI-733: a newer copy wins on failure and survives cancellation", async () => {
+  for (const leave of [false, true]) {
+    const { start, jf } = views();
+    const side = await start();
+    jf.set("chat", "new");
+    if (leave) side.leave();
+    side.finish(null);
+    const [shown, refresh] = await side.result;
+    if (!leave) assert.deepEqual([shown, refresh], ["new", "new"]);
+    assert.equal(jf.get("chat"), "new");
+  }
+});
+
+test("ELI-733: leave after 300 ms and reopen offline before the cancelled read settles", async () => {
+  const { start, open, window, jf } = views();
+  const side = await start();
+  await new Promise(ok => setTimeout(ok, 300));
+  assert.equal(jf.has("chat"), false);
+  side.leave();
+  assert.equal(jf.get("chat"), "old");
+  window.ocServersCopy = async () => null;
+  assert.equal((await open(true))[0], "old");
+  side.finish(null);
+  await side.result;
+  assert.equal(jf.has("chat"), false, "late cleanup cannot restore the old copy again");
+});
+
+test("ELI-733: two side tabs can wait; one leaving does not expose or lose the other's fallback", async () => {
+  const { start, jf } = views();
+  const first = await start(), second = await start();
+  first.leave();
+  first.finish(null);
+  await first.result;
+  assert.equal(jf.has("chat"), false);
+  second.finish(null);
+  assert.equal((await second.result)[0], "old");
+});
+
+test("ELI-733: the last waiter keeps the newer fallback taken by another side tab", async () => {
+  const { start, jf } = views();
+  const first = await start();
+  jf.set("chat", "new");
+  const second = await start();
+  second.leave();
+  second.finish(null);
+  await second.result;
+  first.finish(null);
+  assert.equal((await first.result)[0], "new");
+});
+
+test("ELI-733: only cancellation restores a private fallback to empty memory", async () => {
   const run = async ({ beside = true, given = null, script = true, during = () => {} }) => {
-    const signal = { aborted: false }, jf = new Map([["chat", "memory"]]);
+    const controller = new AbortController(), signal = controller.signal, jf = new Map([["chat", "memory"]]);
     let waiting;
-    const ocServersCopy = async () => { waiting = jf.get("chat"); during(jf, signal); return null; };
+    const ocServersCopy = async () => { waiting = jf.get("chat"); during(jf, controller); return null; };
     await loads({ window: script ? { ocServersCopy } : {}, ae: given, Of: (id) => jf.get(id), jf, w: signal, de: () => beside, bi: async () => "read" });
     return [waiting, jf.get("chat")];
   };
-  assert.deepEqual(await run({}), ["memory", undefined]);
-  assert.deepEqual(await run({ during: (_m, s) => { s.aborted = true; } }), ["memory", "memory"], "left");
-  assert.deepEqual(await run({ during: (m) => m.set("chat", "newer") }), ["memory", "newer"], "put there meanwhile, by the page's own view");
+  assert.deepEqual(await run({}), [undefined, undefined]);
+  assert.deepEqual(await run({ during: (_m, s) => { s.abort(); } }), [undefined, "memory"], "left");
+  assert.deepEqual(await run({ during: (m) => m.set("chat", "newer") }), [undefined, "newer"], "put there meanwhile, by the page's own view");
   for (const at of [{ beside: false }, { given: "given" }, { script: false }]) assert.deepEqual(await run(at), [undefined, undefined], "at the start: " + JSON.stringify(at));
 });
 
