@@ -450,7 +450,7 @@ async function latePush(caches) {
     registration: {getNotifications: async () => [], showNotification: async () => delivered.push("shown")},
     addEventListener: (name, handler) => { listeners[name] = handler; },
   };
-  vm.runInNewContext(fs.readFileSync(new URL("oc-sw.js", import.meta.url), "utf8"), {self, caches, URL, Response});
+  vm.runInNewContext(fs.readFileSync(new URL("oc-sw.js", import.meta.url), "utf8"), {self, caches, URL, Response, AbortSignal, setTimeout, clearTimeout});
   let work;
   listeners.push({data:{json:()=>({chat_id:"other",icon:"/fake.png"})},waitUntil:p=>{work=p;}});
   await work;

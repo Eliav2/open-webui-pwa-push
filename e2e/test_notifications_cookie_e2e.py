@@ -73,6 +73,12 @@ def before_sign_in(email, sleep=time.sleep):
         sleep(1)
 
 
+def signed_in_now(email):
+    """That sign-in has been answered: the server counted it in this minute at the latest. Counted by when it was sent, one sent
+    at the end of a minute would be forgotten here a minute before the server forgets it, and one too many would go."""
+    SIGN_INS[email][-1] = int(time.time()) // MINUTE_S
+
+
 def sign_in(ctx, token):
     """Signs this browser in as that user the way a person does: Open WebUI's own form. Without our two scripts, so a
     test still sees their first load. Returns the page, empty."""
@@ -85,8 +91,12 @@ def sign_in(ctx, token):
         page.locator("#email").fill(cred["email"])
         page.locator("#password").fill(cred["password"])
         before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
-        page.locator("button[type=submit]").first.click()
+        with page.expect_response(lambda r: urllib.parse.urlsplit(r.url).path == SIGN_PATHS[0], timeout=WAIT_MS) as answer:
+            page.locator("button[type=submit]").first.click()
+        # Refused (429: too many in these minutes, also by another run on this stack): said here, not as a page that never comes.
+        assert answer.value.ok, f"sign-in refused: {answer.value.status} {answer.value.text()}"
         page.wait_for_url(lambda url: "/auth" not in url, timeout=WAIT_MS)
+        signed_in_now(cred["email"])
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
         page.goto("about:blank")
     finally:
@@ -102,6 +112,8 @@ def request_api(path, body=None, token=None, method=None):
                                  headers={"Content-Type": "application/json",
                                           **({"Authorization": "Bearer " + token} if token else {})})
     with urllib.request.urlopen(req, timeout=120) as r:
+        if path == SIGN_PATHS[0]:
+            signed_in_now(body["email"])
         return json.loads(r.read() or "null")
 
 

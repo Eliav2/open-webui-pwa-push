@@ -15,6 +15,7 @@ import collections
 import contextlib
 import hashlib
 import http.server
+import itertools
 import json
 import os
 import re
@@ -93,6 +94,12 @@ def before_sign_in(email, sleep=time.sleep):
         sleep(1)
 
 
+def signed_in_now(email):
+    """That sign-in has been answered: the server counted it in this minute at the latest. Counted by when it was sent, one sent
+    at the end of a minute would be forgotten here a minute before the server forgets it, and one too many would go."""
+    SIGN_INS[email][-1] = int(time.time()) // MINUTE_S
+
+
 def sign_in(ctx, token):
     """Signs this browser in as that user the way a person does: Open WebUI's own form. Without our two scripts, so a
     test still sees their first load. Returns the page, empty."""
@@ -105,8 +112,12 @@ def sign_in(ctx, token):
         page.locator("#email").fill(cred["email"])
         page.locator("#password").fill(cred["password"])
         before_sign_in(cred["email"], lambda s: page.wait_for_timeout(s * 1000))
-        page.locator("button[type=submit]").first.click()
+        with page.expect_response(lambda r: urllib.parse.urlsplit(r.url).path == SIGN_PATHS[0], timeout=WAIT_MS) as answer:
+            page.locator("button[type=submit]").first.click()
+        # Refused (429: too many in these minutes, also by another run on this stack): said here, not as a page that never comes.
+        assert answer.value.ok, f"sign-in refused: {answer.value.status} {answer.value.text()}"
         page.wait_for_url(lambda url: "/auth" not in url, timeout=WAIT_MS)
+        signed_in_now(cred["email"])
         page.locator("#chat-input").wait_for(timeout=WAIT_MS)
         page.goto("about:blank")
     finally:
@@ -122,6 +133,8 @@ def request_api(path, body=None, token=None, method=None):
                                  headers={"Content-Type": "application/json",
                                           **({"Authorization": "Bearer " + token} if token else {})})
     with urllib.request.urlopen(req, timeout=120) as r:
+        if path == SIGN_PATHS[0]:
+            signed_in_now(body["email"])
         return json.loads(r.read() or "null")
 
 
@@ -3229,6 +3242,236 @@ def test_a_chat_left_while_updating_is_not_shown_beside_from_its_old_copy(owui, 
             gate.release()
         page.get_by_text("Away reply " + tag).first.wait_for(timeout=WAIT_MS)
         assert page.evaluate("(c) => window.ocOldCopy(c)", side) is False
+    finally:
+        ctx.close()
+
+
+def panel_waits(page, parent, side, gate):
+    """To `parent`, whose tab beside asks the server for `side`: the page has the read on its way and `gate` holds it. The page alone
+    is not enough: the worker checks the account first, and a gate let go before the read is there holds and redirects nothing."""
+    switch(page, parent)
+    page.wait_for_function("(c) => window.ocPushKept.reading[c] > 0", arg=side, timeout=WAIT_MS)
+    until(page, "the read never came to the gate", lambda: gate.waiting)
+
+
+@needs_chats
+@pytest.mark.parametrize("then", ["stays silent", "goes offline", "answers late"])
+def test_a_tab_beside_left_while_it_waits_shows_its_chat_when_opened_again(owui, pw, then):
+    """ELI-733: Open WebUI drops a chat from its memory when it starts to load it and puts it back once it is shown. Left while the
+    tab beside still waited for the server's copy, the chat was in neither, and nothing was shown on coming back."""
+    tag = uuid.uuid4().hex[:6]
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        parent, side, first, _second = beside_changed_elsewhere(page, owui, tag)
+        elsewhere = page.evaluate("() => location.pathname.split('/').pop()")   # a third chat
+        gate = HeldRead(ctx, re.compile(rf"/api/v1/chats/{side}$"))
+        for _ in range(2):   # there, away, and again before anything came
+            panel_waits(page, parent, side, gate)
+            switch(page, elsewhere)
+        if then == "goes offline":
+            ctx.set_offline(True)
+        switch(page, parent)
+        old = page.get_by_text("First reply " + tag)
+        if then == "answers late":
+            page.wait_for_function("(c) => window.ocPushKept.reading[c] > 0", arg=side, timeout=WAIT_MS)
+            gate.release()
+        else:
+            old.first.wait_for(timeout=2 * SHOWN_SOON_MS)
+            shot(page, "web-push-beside-again-" + then.replace(" ", "-"))
+            ctx.set_offline(False)
+            gate.release()
+            if then == "goes offline":   # the server's copy comes at the next open
+                switch(page, elsewhere)
+                switch(page, parent)
+        page.get_by_text("Third reply " + tag).first.wait_for(timeout=WAIT_MS)
+        assert old.count() == 0
+        assert history(owui, side)["messages"][first]["content"] == "Changed elsewhere " + tag
+    finally:
+        ctx.close()
+
+
+# What reaches the page of each read of a chat, below the page script: the time of every piece, and whether the answer is over.
+CHAT_PIECES = """(() => {
+  const real = window.fetch, reads = window.__chatPieces = [];
+  window.fetch = async function (input, init) {
+    const res = await real.apply(this, arguments);
+    const id = new URL(input?.url || input, location.href).pathname.match(/^\\/api\\/v1\\/chats\\/([^/]+)$/)?.[1];
+    if (id && (init?.method || input?.method || "GET") === "GET" && res.body) {
+      const read = {id, at: [], bytes: 0, over: false};
+      reads.push(read);
+      const from = res.clone().body.getReader();
+      const next = () => from.read().then(({done, value}) => {
+        if (done) { read.over = true; return; }
+        read.at.push(performance.now());
+        read.bytes += value.length;
+        return next();
+      });
+      next().catch(() => { read.over = true; });
+    }
+    return res;
+  };
+})()"""
+
+
+@needs_chats
+@pytest.mark.parametrize("line", ["slow", "silent after a part"])
+def test_a_tab_beside_waits_for_a_slow_line_and_not_for_a_silent_one(owui, pw, line):
+    """ELI-733: the server's answer has begun. While pieces of it come it is waited for, however long the whole takes; silent for as
+    long as a server that is taken for gone (oc-sw.js LIE_FI_MS), the chat in Open WebUI's memory is shown."""
+    tag = uuid.uuid4().hex[:6]
+    ctx = chrome(pw)
+    ctx.add_init_script(CHAT_PIECES)
+    try:
+        page = sign_in(ctx, owui)
+        parent, side, _first, _second = beside_changed_elsewhere(page, owui, tag)
+        elsewhere = page.evaluate("() => location.pathname.split('/').pop()")
+        old, new = page.get_by_text("First reply " + tag), page.get_by_text("Third reply " + tag)
+        gate = HeldRead(ctx, re.compile(rf"/api/v1/chats/{side}$"))
+        page.evaluate("() => { window.__chatPieces.length = 0; }")
+
+        def came():
+            """The reads of the chat that have an answer. Before anything is judged: it is the one that drips, and only that."""
+            reads = [r for r in page.evaluate("() => window.__chatPieces") if r["id"] == side]
+            assert len(reads) <= 1, f"harness: another read was answered: {reads}"
+            return reads[0] if reads and reads[0]["at"] else None
+
+        with dripping(owui, side, stops_after=3 if line != "slow" else None) as url:
+            panel_waits(page, parent, side, gate)
+            assert came() is None, "harness: answered before the line was let go"
+            gate.release(url)
+            until(page, "harness: no piece reached the page", came)
+            if line == "slow":
+                until(page, "harness: the line went silent", lambda: came()["over"] or came()["at"][-1] - came()["at"][0] > LIE_FI_MS)
+                shown = old.count(), new.count()
+                read = came()
+                print("PIECES", line, [round(t - read["at"][0]) for t in read["at"]], "over:", read["over"])
+                assert not read["over"], "harness: the line was not slow"
+                assert max(b - a for a, b in itertools.pairwise(read["at"])) < LIE_FI_MS, "harness: silent in between"
+                assert shown == (0, 0), "cut off while pieces came"
+                new.first.wait_for(timeout=WAIT_MS)
+                assert old.count() == 0
+            else:
+                page.wait_for_timeout(LIE_FI_MS)   # what the page may wait; here only to see the line silent for it
+                read = came()
+                print("PIECES", line, [round(t - read["at"][0]) for t in read["at"]], "over:", read["over"])
+                assert not read["over"], "harness: the answer ended"
+                assert new.count() == 0, "harness: the whole answer came"
+                old.first.wait_for(timeout=SHOWN_SOON_MS)
+                shot(page, "web-push-beside-silent-after-a-part")
+        if line != "slow":   # the stopped answer has ended: the server's copy comes at the next open
+            switch(page, elsewhere)
+            switch(page, parent)
+            new.first.wait_for(timeout=WAIT_MS)
+            assert old.count() == 0
+    finally:
+        ctx.close()
+
+
+def beside_changed_elsewhere(page, token, tag):
+    """A chat this page has shown (it is in Open WebUI's memory, whole) was changed on another device since: its first reply, and
+    a turn more. The page is on another chat; `parent` has the changed one in a tab of its panel. Returns (parent, the chat, its
+    first reply's id, its second's)."""
+    parent, answer = new_chat(token, "stub", "Chat Parent " + tag)
+    say(token, parent, answer, "Parent reply " + tag)
+    side, first = side_chat(token, parent, "a side question " + tag)
+    say(token, side, first, "First reply " + tag)
+    second = add_turn(token, side, "Second question " + tag, "Second reply " + tag)
+    other, msg = new_chat(token, "stub", "Chat Elsewhere " + tag)
+    say(token, other, msg, "Elsewhere reply " + tag)
+    page.set_viewport_size({"width": 1400, "height": 900})
+    warm_kept(page, side)
+    # The parent too is in Open WebUI's memory: with no network and the cookie sign-in it could not be opened otherwise. Not by
+    # warm(): that waits for the page's own box, and here the tab beside is the one on screen, the parent's chat and box behind it.
+    switch(page, parent)
+    page.locator("[id^='chat-panel-']").get_by_text("Second reply " + tag).filter(visible=True).first.wait_for(timeout=WAIT_MS)
+    page.get_by_text("Parent reply " + tag).first.wait_for(state="attached", timeout=WAIT_MS)
+    switch(page, side)
+    page.get_by_text("Second reply " + tag).filter(visible=True).first.wait_for(timeout=WAIT_MS)
+    page.wait_for_function("(c) => !window.ocPushKept.kept.includes(c) && !window.ocOldCopy(c)", arg=side, timeout=WAIT_MS)
+    switch(page, other)
+    page.get_by_text("Elsewhere reply " + tag).first.wait_for(timeout=WAIT_MS)
+    say(token, side, first, "Changed elsewhere " + tag)
+    add_turn(token, side, "Third question " + tag, "Third reply " + tag)
+    return parent, side, first, second
+
+
+def edit_reply(page, message, text):
+    reply = page.locator(f"#message-{message}").last
+    reply.hover()
+    reply.locator("button[aria-label=Edit]").click(force=True)
+    reply.locator("textarea").fill(text)
+    page.locator("#confirm-edit-message-button").click()
+
+
+@needs_chats
+def test_an_edit_in_a_tab_beside_keeps_what_another_device_changed(owui, pw):
+    """ELI-733: Open WebUI starts a tab beside from its memory and saves the whole chat it shows with an edit. Before the server's
+    copy was in, that put the old chat back over another device's change."""
+    tag = uuid.uuid4().hex[:6]
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        parent, side, first, second = beside_changed_elsewhere(page, owui, tag)
+        gate = HeldRead(ctx, re.compile(rf"/api/v1/chats/{side}$"))
+        try:
+            switch(page, parent)
+            page.wait_for_function("(c) => window.ocPushKept.reading[c] > 0", arg=side, timeout=WAIT_MS)
+            # Less than the time after which a silent server counts as gone (oc-sw.js LIE_FI_MS); the old copy would be there at once.
+            page.wait_for_timeout(BESIDE_HELD_MS)
+            assert page.get_by_text("First reply " + tag).count() == 0, "the tab beside shows the memory's copy: an edit would save it"
+        finally:
+            gate.release()
+        page.get_by_text("Third reply " + tag).first.wait_for(timeout=WAIT_MS)
+        edit_reply(page, second, "Second edited " + tag)
+        until(page, "the edit was not saved", lambda: "Second edited" in json.dumps(history(owui, side)))
+        assert history(owui, side)["messages"][first]["content"] == "Changed elsewhere " + tag
+        assert "Third reply " + tag in json.dumps(history(owui, side))
+    finally:
+        ctx.close()
+
+
+BESIDE_HELD_MS = 2000
+
+
+@needs_chats
+@pytest.mark.parametrize("why", ["no network", "the read fails", "a silent server"])
+def test_a_tab_beside_still_shows_its_chat_without_the_server(owui, pw, why):
+    """ELI-733: waiting for the server's copy is only for a server that can be reached. Otherwise the chat in Open WebUI's memory is
+    shown and stays. The server's comes in by itself when it can, after a time without a network at the next open; until then an
+    edit is refused, and what another device changed is kept."""
+    tag = uuid.uuid4().hex[:6]
+    ctx = chrome(pw)
+    try:
+        page = sign_in(ctx, owui)
+        parent, side, first, second = beside_changed_elsewhere(page, owui, tag)
+        the_chat, gate = re.compile(rf"/api/v1/chats/{side}$"), None
+        if why == "no network":
+            ctx.set_offline(True)
+        elif why == "the read fails":
+            ctx.route(the_chat, lambda route: route.abort() if route.request.method == "GET" else route.continue_())
+        else:
+            gate = HeldRead(ctx, the_chat)
+        switch(page, parent)
+        page.get_by_text("First reply " + tag).first.wait_for(timeout=2 * SHOWN_SOON_MS if gate else SHOWN_SOON_MS)
+        page.wait_for_timeout(NOTHING_SENT_S * 1000)
+        shot(page, "web-push-beside-" + why.replace(" ", "-"))
+        assert page.get_by_text("First reply " + tag).count(), "the refresh that got nothing took the chat away"
+        if gate:
+            gate.release()
+        elif why == "no network":
+            ctx.set_offline(False)
+            page.wait_for_function("() => navigator.onLine", timeout=WAIT_MS)
+            edit_reply(page, second, "Second edited " + tag)
+            page.get_by_text("Not saved: this chat was still updating").first.wait_for(timeout=WAIT_MS)
+            messages = history(owui, side)["messages"]
+            assert (messages[first]["content"], messages[second]["content"]) == ("Changed elsewhere " + tag, "Second reply " + tag)
+            switch(page, side)
+            switch(page, parent)
+        else:
+            ctx.unroute(the_chat)
+        page.get_by_text("Third reply " + tag).first.wait_for(timeout=WAIT_MS)
+        assert page.get_by_text("First reply " + tag).count() == 0
     finally:
         ctx.close()
 
