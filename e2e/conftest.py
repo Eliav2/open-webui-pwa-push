@@ -21,6 +21,26 @@ def pytest_runtest_makereport(item, call):
     setattr(item, "rep_" + rep.when, rep)
 
 
+# pytest prints a failure at the end of the run, which a CI job cancelled at its time limit never reaches: printed here when it
+# happens too. The error at once, what the test and its fixtures printed (page_trace among it) once its teardown is through.
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_logreport(report):
+    if report.failed:
+        FAILED.add(report.nodeid)
+        say_now(f"FAILED NOW {report.nodeid} ({report.when})", report.longreprtext)
+    if report.when == "teardown" and report.nodeid in FAILED:
+        FAILED.discard(report.nodeid)
+        for title, text in report.sections:
+            say_now(title, text)
+
+
+FAILED = set()
+
+
+def say_now(title, text):
+    print(f"\n--- {title}\n{text}", flush=True)   # pytest captures nothing while it hands out a report
+
+
 def our_chromes():
     """Every Chrome process under this test run: pid -> (its parent, its age and CPU time in seconds, state, type)."""
     procs = {}
